@@ -25,6 +25,7 @@ What it does when LOOM_INBOX=1:
                  `done` with the pass id as `run_ref`.
   Consumer.close always: give the inbox lease up. Events a pass claimed and
                  did not finish become claimable by the next pass at once.
+                 A known GitHub outage gives back the attempt for those events.
 
 The two leases. The inbox lease is never held without the station lease:
 begin() takes it only after checking the station lease, under the same
@@ -84,6 +85,14 @@ RENEW = ("UPDATE inbox_lease SET expires_at = now() + make_interval(secs => %s) 
          "WHERE inbox = %s AND holder = %s AND epoch = %s")
 RELEASE = ("UPDATE inbox_lease SET expires_at = now() - interval '1 millisecond' "
            "WHERE inbox = %s AND holder = %s AND epoch = %s")
+# Expire the live lease and refund its events in one statement. Keeping the
+# rows claimed lets the next pass retake them without waking station-wait
+# immediately on the same pending event throughout an outage.
+RELEASE_AFTER_OUTAGE = (
+    "WITH released AS (" + RELEASE + " AND expires_at > now() RETURNING epoch) "
+    "UPDATE inbox_event SET attempts = attempts - 1 WHERE id = ANY(CAST(%s AS bigint[])) "
+    "AND instance = %s AND inbox = %s AND status = 'claimed' AND claimed_by = %s "
+    "AND claim_epoch = (SELECT epoch FROM released) AND attempts > 0")
 _HELD = ("EXISTS (SELECT 1 FROM inbox_lease WHERE inbox = %s AND holder = %s "
          "AND epoch = %s AND expires_at > now())")
 # An event a lost consumer held that already used every attempt is dead, so
@@ -274,13 +283,19 @@ class Consumer:
                      % (count, len(ids)))
         return count
 
-    def close(self) -> None:
-        """Give the inbox lease up and close the connection."""
+    def close(self, *, github_outage: bool = False) -> None:
+        """Give up the inbox lease, refunding its claims on a GitHub outage."""
         if self.conn is None:
             return
         try:
             if self.epoch is not None:
-                self._run(RELEASE, (self.cfg.inbox, self.lease.holder, self.epoch))
+                held = (self.cfg.inbox, self.lease.holder, self.epoch)
+                if github_outage and self.claimed and self._station_lease_held():
+                    ids = [c.id for c in self.claimed]
+                    self._run(RELEASE_AFTER_OUTAGE, held + (
+                        ids, self.cfg.instance, self.cfg.inbox, self.lease.holder))
+                else:
+                    self._run(RELEASE, held)
                 self.conn.commit()
         except Exception as err:  # noqa: BLE001 - the lease then expires with its TTL
             self.say("inbox: could not give the lease up: %s: %s" % (type(err).__name__, err))
