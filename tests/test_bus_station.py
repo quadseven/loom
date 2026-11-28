@@ -16780,6 +16780,56 @@ class PaceTest(Base):
         planned = pace.read(self.home)["providers"]["codex"]
         self.assertEqual((planned["window"], planned["used"], planned["max"]), ("weekly", 42, 2))
 
+    def test_opencode_go_subscription_uses_legacy_meter_without_changing_the_plan(self):
+        from bus import pace
+
+        now = 1_800_000_000
+        runner = station.Station(GitHub("token", transport=self.fake), self.settings, now=now)
+        reset = now + 1_313_280  # Half a 30.4-day window.
+        windows = [
+            {"window": "rolling", "used_pct": 8, "resets_at": now + 3600, "unit": "percent"},
+            {"window": "weekly", "used_pct": 12, "resets_at": now + 86_400, "unit": "percent"},
+            {"window": "monthly", "used_pct": 37, "resets_at": reset, "unit": "percent"},
+        ]
+        self.write(os.path.join(self.home, "state", "usage", "opencode-go.meter.json"),
+                   json.dumps({"at": now - 10, "source": "OpenCode Go plan", "windows": windows}))
+        with mock.patch.object(station.labels, "LANES", ["opencode-go"]), \
+                mock.patch.dict(os.environ, LOOM_PACE_SLACK="10", LOOM_PACE_MAX_OPENCODE_GO="1"), \
+                mock.patch.object(runner, "_refresh_model_catalogue"), \
+                mock.patch.object(runner, "post_chain"), \
+                mock.patch.object(runner, "upload_usage_limits") as upload:
+            runner._tend_usage()
+            body = runner._lanes_body([])
+
+        self.assertIn(f"| opencode-go | monthly | 37% | 50% | {station.usage._iso(reset)} | behind |", body)
+        [shown] = [row["subscription_pace"] for row in upload.call_args.args[0]
+                   if row["provider"] == "opencode-go" and "subscription_pace" in row]
+        self.assertEqual((shown["window"], shown["used_pct"], shown["elapsed_pct"], shown["verdict"]),
+                         ("monthly", 37, 50, "behind"))
+        self.assertEqual([row["window_minutes"] for row in station.usage.read_snapshot(self.home)],
+                         [None, None, None])
+        self.assertNotIn("opencode-go", pace.read(self.home)["providers"])
+
+    def test_opencode_go_subscription_keeps_explicit_lengths_and_unknown_readings(self):
+        now = 1_800_000_000
+        runner = station.Station(GitHub("token", transport=self.fake), self.settings, now=now)
+        reset = now + 1_313_280
+        path = os.path.join(self.home, "state", "usage", "opencode-go.meter.json")
+        monthly = {"window": "monthly", "used_pct": 37, "resets_at": reset, "unit": "percent"}
+        samples = (
+            ("explicit duration", now - 10, dict(monthly, window_minutes=43_200), "37% | 49%"),
+            ("stale", now - station.usage.STALE_AFTER - 1, monthly, "no reading"),
+            ("reset", now - 10, dict(monthly, resets_at=now), "no reading"),
+            ("missing usage", now - 10, dict(monthly, used_pct=None), "no reading"),
+            ("fresh zero", now - 10, dict(monthly, used_pct=0), "0% | 50%"),
+        )
+        for label, observed, window, expected in samples:
+            with self.subTest(label=label), mock.patch.object(station.labels, "LANES", ["opencode-go"]):
+                self.write(path, json.dumps({"at": observed, "windows": [window]}))
+                records = station.usage.collect(self.home, env={}, now=now)
+                station.usage.write(self.home, records)
+                self.assertIn(f"| opencode-go | monthly | {expected} |", runner._lanes_body([]))
+
     def test_codex_displays_use_a_current_forwarded_reading_for_an_unusable_weekly_window(self):
         from bus import pace
         from dashboard import usage as usage_page
