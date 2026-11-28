@@ -78,17 +78,19 @@ def _codex_limits(item: Any, now: float) -> Dict[str, Dict[str, Any]]:
         used = window.get("used_percent")
         if isinstance(used, (int, float)) and not isinstance(used, bool):
             minutes = _minutes(window.get("window_minutes"))
-            reported_label = _CODEX_WINDOW_BY_MINUTES.get(minutes)
-            label = reported_label or label
-            if label in found and reported_label is None:
-                continue
             reset = window.get("resets_at")
             relative = reset is None
             if reset is None:
                 reset = window.get("resets_in_seconds")
-            found[label] = {"used": float(used), "reset": _utc_epoch(reset, anchor, relative),
-                            "minutes": minutes,
-                            "observed": observed}
+            reading = {"used": float(used), "reset": _utc_epoch(reset, anchor, relative),
+                       "minutes": minutes, "observed": observed}
+            reported_label = _CODEX_WINDOW_BY_MINUTES.get(minutes)
+            # AI-REVIEW 2026-11-28 [claude-haiku-5-5] 7245907095 (Elder, PR #3711):
+            # A positional fallback fills an empty window, while a reported length takes precedence.
+            if reported_label is None:
+                found.setdefault(label, reading)
+            else:
+                found[reported_label] = reading
     return found
 
 

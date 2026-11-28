@@ -307,20 +307,23 @@ class CodexMeterTests(unittest.TestCase):
                          [r["note"] for r in rows if r["provider"] == "codex"])
 
     def test_primary_weekly_window_is_forwarded_as_weekly(self):
-        (self.sessions / "rollout.jsonl").write_text(json.dumps({
-            "timestamp": "2026-10-18T11:50:00Z", "type": "event_msg", "payload": {
-                "type": "token_count", "rate_limits": {
-                    "primary": {"used_percent": 41, "window_minutes": 10080,
-                                "resets_at": NOW + 6 * 86400},
-                    "secondary": None}}}) + "\n")
+        reset = NOW + 6 * 86400
+        for secondary in (None, {"used_percent": 7, "resets_at": reset}):
+            with self.subTest(secondary=secondary):
+                (self.sessions / "rollout.jsonl").write_text(json.dumps({
+                    "timestamp": "2026-10-18T11:50:00Z", "type": "event_msg", "payload": {
+                        "type": "token_count", "rate_limits": {
+                            "primary": {"used_percent": 41, "window_minutes": 10080,
+                                        "resets_at": reset},
+                            "secondary": secondary}}}) + "\n")
 
-        self.assertEqual(self.run_meter(), 0)
-        written = json.loads(Path(self.out).read_text())
-        self.assertEqual([(w["window"], w["window_minutes"]) for w in written["windows"]],
-                         [("weekly", 10080)])
-        rows = usage.collect(self.home, env={}, now=NOW + 60, lane_names=["codex"],
-                             sessions=Path(self.home) / "station-has-no-sessions")
-        self.assertEqual([(r["window"], r["used_pct"]) for r in rows], [("weekly", 41)])
+                self.assertEqual(self.run_meter(NOW, "--refresh"), 0)
+                written = json.loads(Path(self.out).read_text())
+                self.assertEqual([(w["window"], w["window_minutes"]) for w in written["windows"]],
+                                 [("weekly", 10080)])
+                rows = usage.collect(self.home, env={}, now=NOW + 60, lane_names=["codex"],
+                                     sessions=Path(self.home) / "station-has-no-sessions")
+                self.assertEqual([(r["window"], r["used_pct"]) for r in rows], [("weekly", 41)])
 
     def test_legacy_misnamed_meter_fills_weekly_without_displacing_current_five_hour(self):
         meter.write(self.out, {"at": NOW - 60, "windows": [
