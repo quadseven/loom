@@ -518,7 +518,7 @@ class FetchProxyTest(unittest.TestCase):
 
 class DashboardUrlTest(unittest.TestCase):
     """The dashboard is reached over https, or over plain http only at an
-    in-cluster Service name (the cluster station, infra#7591)."""
+    in-cluster Service name (the cluster station)."""
 
     def test_https_and_in_cluster_services_are_allowed(self):
         for url in ("https://dashboard.example.com/api/transcripts",
