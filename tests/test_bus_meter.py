@@ -306,6 +306,41 @@ class CodexMeterTests(unittest.TestCase):
         self.assertNotIn("no codex session logs on this machine",
                          [r["note"] for r in rows if r["provider"] == "codex"])
 
+    def test_primary_weekly_window_is_forwarded_as_weekly(self):
+        reset = NOW + 6 * 86400
+        for secondary in (None, {"used_percent": 7, "resets_at": reset}):
+            with self.subTest(secondary=secondary):
+                (self.sessions / "rollout.jsonl").write_text(json.dumps({
+                    "timestamp": "2026-10-18T11:50:00Z", "type": "event_msg", "payload": {
+                        "type": "token_count", "rate_limits": {
+                            "primary": {"used_percent": 41, "window_minutes": 10080,
+                                        "resets_at": reset},
+                            "secondary": secondary}}}) + "\n")
+
+                self.assertEqual(self.run_meter(NOW, "--refresh"), 0)
+                written = json.loads(Path(self.out).read_text())
+                self.assertEqual([(w["window"], w["window_minutes"]) for w in written["windows"]],
+                                 [("weekly", 10080)])
+                rows = usage.collect(self.home, env={}, now=NOW + 60, lane_names=["codex"],
+                                     sessions=Path(self.home) / "station-has-no-sessions")
+                self.assertEqual([(r["window"], r["used_pct"]) for r in rows], [("weekly", 41)])
+
+    def test_legacy_misnamed_meter_fills_weekly_without_displacing_current_five_hour(self):
+        meter.write(self.out, {"at": NOW - 60, "windows": [
+            {"window": "5-hour", "window_minutes": 10080,
+             "used_pct": 41, "resets_at": NOW + 6 * 86400}]})
+        station_sessions = Path(self.home) / "station-sessions"
+        station_sessions.mkdir()
+        (station_sessions / "rollout.jsonl").write_text(json.dumps({
+            "timestamp": "2026-10-18T12:00:00Z", "payload": {"rate_limits": {
+                "primary": {"used_percent": 24, "window_minutes": 300,
+                            "resets_at": NOW + 3600}}}}) + "\n")
+
+        rows = usage.collect(self.home, env={}, now=NOW + 60, lane_names=["codex"],
+                             sessions=station_sessions)
+        self.assertEqual([(r["window"], r["used_pct"]) for r in rows],
+                         [("5-hour", 24), ("weekly", 41)])
+
     def test_an_empty_station_sessions_directory_still_uses_the_lane_meter(self):
         self.write_session(weekly_used=7)
         self.run_meter()
