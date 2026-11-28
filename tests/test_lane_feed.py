@@ -57,6 +57,8 @@ class FeedDb:
         self.epoch = None
         self.setup_done = False
         self.sent = []         # (role, sql)
+        self.roles = {self.OWNER, "lane_pod_a", "lane_pod_b"}  # the roles that exist
+        self.rights = set()    # (grantee, table, right) the owner granted
 
     def connect(self, role):
         return FakeConnection(self, role)
@@ -76,7 +78,28 @@ class FeedDb:
             return handler(role, params)
         if sql in (lane_feed.PUT_GRANT, lane_feed.DROP_GRANTS, lane_feed.DROP_ALL_GRANTS):
             return self.change_grants(role, sql, params)
+        if sql == lane_feed.HELD_RIGHTS:
+            return sorted(self.rights), 0
+        if sql == lane_feed.ROLES_PRESENT:
+            return [(r,) for r in sorted(self.roles & set(params[0]))], 0
+        if sql.startswith(("GRANT ", "REVOKE ")):
+            return self.change_rights(role, sql)
         self.refuse("permission denied: %s" % sql[:40])
+
+    def change_rights(self, role, sql):
+        """GRANT <rights> ON <table> TO "<role>" and REVOKE ALL ON lane_feed,
+        lane_feed_grant FROM "<role>", the two shapes the station sends."""
+        if role != self.OWNER:
+            self.refuse("must be owner of table lane_feed")
+        grantee = sql.rsplit('"', 2)[1]
+        if grantee not in self.roles:
+            self.refuse('role "%s" does not exist' % grantee)
+        if sql.startswith("REVOKE ALL ON lane_feed, lane_feed_grant FROM "):
+            self.rights = {r for r in self.rights if r[0] != grantee}
+        else:
+            rights, table = sql[len("GRANT "):].split(" TO ")[0].split(" ON ")
+            self.rights |= {(grantee, table, right.strip()) for right in rights.split(",")}
+        return [], 0
 
     def setup(self, role):
         if role != self.OWNER:
@@ -130,6 +153,9 @@ class FakeCursor:
 
     def fetchone(self):
         return self.rows[0] if self.rows else None
+
+    def fetchall(self):
+        return list(self.rows)
 
 
 class FakeConnection:
@@ -660,7 +686,47 @@ class PostgresFeedTest(RemoteLaneClaimsBeatsFinishesTest):
         self.assertEqual(self.db.grants, {SLOT: self.POD})
         self.station_pass({})
         self.assertEqual(self.db.grants, {})
+        self.assertEqual(self.db.rights, set())
         self.assertIsNone(self.pod_rows().read(SLOT, "offer"))
+
+    POD_RIGHTS = {("lane_feed", "SELECT"), ("lane_feed", "INSERT"), ("lane_feed", "UPDATE"),
+                  ("lane_feed_grant", "SELECT")}
+
+    def rights_of(self, role):
+        return {(t, r) for g, t, r in self.db.rights if g == role}
+
+    def test_the_station_grants_the_pods_role_its_two_tables_and_nothing_more(self):
+        # loom#3622: the operator makes only the role; the table rights follow the setting.
+        self.station_pass(self.env)
+        self.assertEqual(self.rights_of(self.POD), self.POD_RIGHTS)
+        self.assertEqual({g for g, _, _ in self.db.rights}, {self.POD})
+
+    def test_a_steady_pass_sends_no_grant(self):
+        self.station_pass(self.env)
+        self.db.sent.clear()
+        self.station_pass(self.env)
+        self.assertFalse([sql for _, sql in self.db.sent if sql.startswith(("GRANT", "REVOKE"))])
+
+    def test_moving_a_slot_to_another_role_moves_the_rights(self):
+        self.station_pass(self.env)
+        self.station_pass({lane_feed.SLOTS_SETTING: "%s=lane_pod_b" % SLOT})
+        self.assertEqual(self.rights_of(self.POD), set())
+        self.assertEqual(self.rights_of("lane_pod_b"), self.POD_RIGHTS)
+
+    def test_a_right_beyond_the_two_tables_is_taken_back(self):
+        self.db.rights |= {(self.POD, "lane_feed", "DELETE"), ("lane_pod_b", "lane_feed", "SELECT")}
+        self.station_pass(self.env)
+        self.assertEqual(self.rights_of(self.POD), self.POD_RIGHTS)
+        self.assertEqual(self.rights_of("lane_pod_b"), set())
+
+    def test_a_role_not_made_yet_is_skipped_until_it_exists(self):
+        self.db.roles.discard(self.POD)
+        self.station_pass(self.env)
+        self.assertEqual(self.db.grants, {SLOT: self.POD})
+        self.assertEqual(self.db.rights, set())
+        self.db.roles.add(self.POD)
+        self.station_pass(self.env)
+        self.assertEqual(self.rights_of(self.POD), self.POD_RIGHTS)
 
     def test_a_bad_setting_revokes_every_grant(self):
         self.station_pass(self.env)

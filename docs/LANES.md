@@ -3140,8 +3140,13 @@ before.
 - Lane pods run agent code, so they are trusted less than the station. A
   pod connects as a role of its own (`LOOM_LANE_DB_HOST`, `LOOM_LANE_DB_NAME`,
   `LOOM_LANE_DB_USER`, `LOOM_LANE_DB_PASSWORD`), never the station's, and
-  that role is granted `SELECT, INSERT, UPDATE` on `lane_feed` and `SELECT`
-  on `lane_feed_grant` only, never `loom_state` or `station_lease`. The
+  that role holds `SELECT, INSERT, UPDATE` on `lane_feed` and `SELECT` on
+  `lane_feed_grant` only, never `loom_state` or `station_lease`. The station
+  keeps those rights itself (loom#3622): each pass it grants them to every
+  role in its setting that exists, takes back any other right on the two
+  tables it granted, and revokes every right of a role no longer in the
+  setting, so the operator makes only the role and its password. A role
+  not made yet is skipped and picked up on the pass after it exists. The
   station owns both tables and makes them on first use, with row-level
   security on `lane_feed`: a role reads only the rows of the slots
   `lane_feed_grant` gives it, and writes only their `claim`, `beat` and
