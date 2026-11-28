@@ -9,6 +9,8 @@ fleet database; nothing connects anywhere."""
 from __future__ import annotations
 
 import collections
+import contextlib
+import io
 import os
 import sys
 import tempfile
@@ -19,6 +21,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from bus import event_inbox, station, station_lease  # noqa: E402
+from bus.github import GitHub  # noqa: E402
 
 INSTANCE = "example"
 CONFIG = event_inbox.config
@@ -81,6 +84,7 @@ class FakeDb:
             event_inbox.ACQUIRE: self._acquire,
             event_inbox.RENEW: self._renew,
             event_inbox.RELEASE: self._release,
+            event_inbox.RELEASE_AFTER_OUTAGE: self._release_after_outage,
             event_inbox.BURY: self._bury,
             event_inbox.CLAIM: self._claim,
             event_inbox.COMPLETE: self._complete,
@@ -117,6 +121,21 @@ class FakeDb:
             row["expires"] = self.now - 0.001
             return [], 1
         return [], 0
+
+    def _release_after_outage(self, p):
+        inbox, holder, epoch, ids, instance, claim_inbox, claim_holder = p
+        if not self._held(inbox, holder, epoch):
+            return [], 0
+        self._release((inbox, holder, epoch))
+        n = 0
+        for eid in ids:
+            ev = self.events.get(eid)
+            if (ev and ev["instance"] == instance and ev["inbox"] == claim_inbox
+                    and ev["status"] == "claimed" and ev["claimed_by"] == claim_holder
+                    and ev["claim_epoch"] == epoch and ev["attempts"] > 0):
+                ev["attempts"] -= 1
+                n += 1
+        return [], n
 
     def _bury(self, p):
         _, instance, inbox, epoch, limit, l_inbox, holder, l_epoch = p
@@ -349,9 +368,11 @@ class LeaseTieTest(InboxTestCase):
         consumer.begin()
         lease.lost = True
         self.assertEqual(consumer.finish("pass-1"), 0)
-        consumer.close()
+        consumer.close(github_outage=True)
         self.assertNotIn(event_inbox.COMPLETE, self.db.sent)
+        self.assertNotIn(event_inbox.RELEASE_AFTER_OUTAGE, self.db.sent)
         self.assertEqual(self.db.status(eid), "claimed")
+        self.assertEqual(self.db.events[eid]["attempts"], 1)
         self.assertLess(self.db.lease[INBOX]["expires"], self.db.now)
 
     def test_a_peers_live_inbox_lease_means_no_events_this_pass(self):
@@ -372,8 +393,20 @@ class LeaseTieTest(InboxTestCase):
         self.assertEqual([c.id for c in peer.begin()], [eid])
         self.assertEqual(consumer.finish("pass-old"), 0)
         self.assertEqual(self.db.status(eid), "claimed")
+        consumer.close(github_outage=True)
+        self.assertEqual(self.db.events[eid]["attempts"], 2)
         self.assertEqual(peer.finish("pass-new"), 1)
         self.assertEqual(self.db.events[eid]["run_ref"], "pass-new")
+
+    def test_an_expired_inbox_lease_cannot_refund_an_outage(self):
+        eid = self.db.append(ref("example-owner/one", 5))
+        consumer = self.consumer()
+        consumer.begin()
+        self.db.now += TTL + 1
+        consumer.close(github_outage=True)
+        self.assertEqual(self.db.events[eid]["attempts"], 1)
+        self.assertEqual([c.id for c in self.consumer().begin()], [eid])
+        self.assertEqual(self.db.events[eid]["attempts"], 2)
 
 
 class PassTest(InboxTestCase):
@@ -433,6 +466,93 @@ class PassTest(InboxTestCase):
         self.assertEqual(self.db.status(eid), "done")
         self.assertTrue(self.db.events[eid]["run_ref"].startswith("loom-pass:station-a:7:"))
         self.assertLess(self.db.lease[INBOX]["expires"], self.db.now)
+
+    def test_github_outages_do_not_spend_event_attempts_before_recovery(self):
+        repo = "example-owner/one"
+        fresh = self.db.append(ref(repo, 5))
+        retried = self.db.append(ref(repo, 6))
+        prior_attempts = event_inbox.MAX_ATTEMPTS - 1
+        self.db.events[retried]["attempts"] = prior_attempts
+        lease = FakeLease()
+        lease.acquire = mock.Mock(return_value=True)
+        transport = mock.Mock(return_value=(500, {}, b"[]"))
+        gh = GitHub("test-token", transport=transport)
+        gh._sleep = lambda _seconds: None
+        priorities = []
+        errors = io.StringIO()
+
+        def read_repo(st):
+            st.gh.rest("GET", "/repos/%s/issues" % repo)
+            priorities.append(st.priority_repos)
+
+        self.addCleanup(station.state_store.use, station.state_store.active())
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.dict(os.environ, ENV, clear=True), \
+                mock.patch.object(station.station_lease, "select", return_value=lease), \
+                mock.patch.object(event_inbox, "config", side_effect=self.fake_config), \
+                mock.patch.object(station.Station, "run_pass", read_repo), \
+                contextlib.redirect_stderr(errors):
+            settings = station.Settings(home, [repo], [], [])
+            outages = event_inbox.MAX_ATTEMPTS + 1
+            for _ in range(outages):
+                self.assertEqual(station.run(settings, gh), 0)
+            before_recovery = [(self.db.status(eid), self.db.events[eid]["attempts"])
+                               for eid in (fresh, retried)]
+            transport.return_value = (200, {}, b"[]")
+            self.assertEqual(station.run(settings, gh), 0)
+
+        self.assertEqual(before_recovery, [("claimed", 0), ("claimed", prior_attempts)])
+        self.assertEqual([self.db.status(eid) for eid in (fresh, retried)], ["done", "done"])
+        self.assertEqual([self.db.events[eid]["attempts"] for eid in (fresh, retried)],
+                         [1, event_inbox.MAX_ATTEMPTS])
+        self.assertEqual(priorities, [[repo]])
+        self.assertEqual(errors.getvalue().count("GitHub outage:"), outages)
+        self.assertEqual({call.args[0] for call in transport.call_args_list}, {"GET"})
+
+    def test_outage_release_refunds_the_same_unfinished_claims_only_once(self):
+        unfinished, completed, moved = [self.db.append(ref("example-owner/one", n))
+                                         for n in (5, 6, 7)]
+        self.db.events[unfinished]["attempts"] = 2
+        consumer = self.consumer()
+        consumer.begin()
+        self.db.events[completed].update(status="done", run_ref="completed")
+        self.db.events[moved].update(claimed_by="station-b", claim_epoch=consumer.epoch + 1)
+        duplicate = self.consumer()
+        duplicate.epoch = consumer.epoch
+        duplicate.claimed = list(consumer.claimed)
+        duplicate.conn = duplicate.cfg.connect()
+
+        consumer.close(github_outage=True)
+        duplicate.close(github_outage=True)
+
+        self.assertEqual(self.db.events[unfinished]["attempts"], 2)
+        self.assertEqual(self.db.events[completed]["attempts"], 1)
+        self.assertEqual(self.db.events[completed]["run_ref"], "completed")
+        self.assertEqual(self.db.events[moved]["attempts"], 1)
+
+    def test_cleanup_error_preserves_an_already_classified_outage(self):
+        repo = "example-owner/one"
+        original_write = station._write_json
+
+        def write_json(path, payload):
+            if os.path.basename(path) == "budget.json":
+                raise station.StateError("test budget store error")
+            return original_write(path, payload)
+
+        for status, attempts in ((500, 0), (200, 1)):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as home, \
+                    mock.patch.dict(os.environ, ENV, clear=True), \
+                    mock.patch.object(event_inbox, "config", side_effect=self.fake_config), \
+                    mock.patch.object(station.Station, "run_pass",
+                                      lambda st: st.gh.rest("GET", "/repos/%s/issues" % repo)), \
+                    mock.patch.object(station, "_write_json", side_effect=write_json):
+                eid = self.db.append(ref(repo, status))
+                gh = GitHub("test-token", transport=mock.Mock(return_value=(status, {}, b"[]")))
+                gh._sleep = lambda _seconds: None
+                settings = station.Settings(home, [repo], [], [])
+                with self.assertRaisesRegex(station.StateError, "test budget store error"):
+                    station._inbox_pass(settings, os.path.join(home, "state"), gh, {}, FakeLease())
+                self.assertEqual(self.db.events[eid]["attempts"], attempts)
 
     def test_an_event_that_kills_every_pass_ends_dead(self):
         eid = self.db.append(ref("example-owner/one", 5))

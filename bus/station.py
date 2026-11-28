@@ -20009,18 +20009,18 @@ def _inbox_pass(settings: Settings, state: str, gh: Optional[GitHub],
     consumer = event_inbox.select(os.environ, lease, _say)
     if consumer is None:
         return _locked_pass(settings, state, gh, hooks)
+    outcome: Dict[str, Any] = {}
     try:
         claimed = consumer.begin()
         priority = event_inbox.priority_repos([c.subject for c in claimed], settings.repos)
         if priority:
             _say("inbox: reading first: %s" % " ".join(priority))
-        outcome: Dict[str, Any] = {}
         code = _locked_pass(settings, state, gh, hooks, priority, outcome)
         if outcome.get("passed"):
             consumer.finish(event_inbox.run_ref(lease, time.time()))
         return code
     finally:
-        consumer.close()
+        consumer.close(github_outage=outcome.get("github_outage", False))
 
 
 def _locked_pass(settings: Settings, state: str, gh: Optional[GitHub],
@@ -20080,6 +20080,8 @@ def _locked_pass(settings: Settings, state: str, gh: Optional[GitHub],
             outcome["passed"] = True
     except GitHubOutage as err:
         paused = True
+        if outcome is not None:
+            outcome["github_outage"] = True
         _say("GitHub outage: %s; the pass paused, nothing parked or failed" % err)
     except (RateLimited, TargetReached) as err:
         _say("%s; the pass stopped there" % err)
