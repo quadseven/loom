@@ -230,7 +230,8 @@ def cause_ticket(ref: str, body: Any) -> Tuple[str, str]:
             "Failing check and errors the incident records:\n\n%stext\n%s\n%s\n\n"
             "## What\nFind why the check fails on the default branch and fix it, so the "
             "incident closes.\n\n## Acceptance criteria\n- [ ] The repo's validation check "
-            "passes on the default branch.\n\n## Size\nS\n"
+            "passes on the default branch.\n\n## Out of scope\n- The held tickets "
+            "themselves: they resume once the base check passes.\n\n## Size\nS\n"
             % (ref, fence, detail.replace(fence, "'''"), fence))
     return CAUSE_TITLE, text
 
