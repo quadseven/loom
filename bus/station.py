@@ -20029,6 +20029,10 @@ def _locked_pass(settings: Settings, state: str, gh: Optional[GitHub],
     """The pass run() starts once it holds the lock. `priority` are the
     repos the inbox named; `outcome["passed"]` is set once run_pass returned,
     so the inbox marks its events done only after a pass that ran."""
+    # AI-REVIEW 2026-11-28 [claude-haiku-5-5/subscription] 3727-Elder-complexity (PR #3727):
+    # Create a local outcome only for callers without one, reducing two guards to one.
+    if outcome is None:
+        outcome = {}
     use_launchd = gh is None
     if gh is None:
         # The station calls GitHub only as its App (loom#3083).
@@ -20076,12 +20080,10 @@ def _locked_pass(settings: Settings, state: str, gh: Optional[GitHub],
         if isinstance(writers, set):
             writers.update(settings.authors)
         st.run_pass()
-        if outcome is not None:
-            outcome["passed"] = True
+        outcome["passed"] = True
     except GitHubOutage as err:
         paused = True
-        if outcome is not None:
-            outcome["github_outage"] = True
+        outcome["github_outage"] = True
         _say("GitHub outage: %s; the pass paused, nothing parked or failed" % err)
     except (RateLimited, TargetReached) as err:
         _say("%s; the pass stopped there" % err)
