@@ -2305,8 +2305,11 @@ def _check_brief_args(title: str, body: str, lane: Optional[str],
     if len(title) > naming.TICKET_TITLE_MAX:
         raise ValueError("a ticket title is one outcome sentence of at most %d characters "
                          "(docs/NAMING.md)" % naming.TICKET_TITLE_MAX)
-    if any(section not in body for section in SECTIONS if section != "## Size") \
-            or hunt_plan.stated_size(body) is None:
+    missing = [section for section in SECTIONS if section != "## Size" and section not in body]
+    if missing:
+        raise ValueError("body must contain all required sections (missing %s)"
+                         % ", ".join(missing))
+    if hunt_plan.stated_size(body) is None:
         raise ValueError("body must contain all required sections (Size as %s)"
                          % hunt_plan.SIZE_FORMS)
     found = plan_problems(body)
