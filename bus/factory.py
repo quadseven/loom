@@ -5763,6 +5763,10 @@ class Factory:
                 or self._no_area(repo, issue) or self._superseded_or_blocked(repo, issue))
         if held:
             return "waits: " + held
+        if "needs-brain" in _labels(issue):
+            reason = "waits for the brain (needs-brain)"
+            self._waiting(repo, issue["number"], reason)
+            return "waits: " + reason
         # A ticket held by After: is never briefed: the station refuses the
         # claim each pass, and the lane it was given counts it as load and
         # sits idle until the other ticket merges (2026-10-22).

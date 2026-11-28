@@ -434,6 +434,32 @@ class StationClaim(unittest.TestCase):
                       fake.writes)
         self.assertFalse(any("needs:human" in str(b) for _, _, b in fake.writes))
 
+    def test_a_stale_ticket_posts_its_hold_note_once(self):
+        issue = ticket()
+        fake = self.routes(issue)
+        self.assertTrue(self.station(fake)._brief_holds(REPO, issue, []))
+        notes = [b["body"] for m, p, b in fake.writes if m == "POST" and p.endswith("/comments")]
+        self.assertEqual(len(notes), 1)
+        prior = [comment(notes[0], login="loom-station[bot]", bot=True)]
+        fake2 = self.routes(ticket())
+        self.assertTrue(self.station(fake2)._brief_holds(REPO, ticket(), prior))
+        self.assertIn(["loom:ticket", "lane:codex", "loom:queued"], self.labels_put(fake2))
+        self.assertIn(("POST", "/repos/%s/issues/206/labels" % REPO, {"labels": ["needs-brain"]}),
+                      fake2.writes)
+        notes2 = [b["body"] for m, p, b in fake2.writes if m == "POST" and p.endswith("/comments")]
+        self.assertEqual(notes2, [])
+
+    def test_an_untrusted_hold_note_does_not_suppress_the_station_note(self):
+        issue = ticket()
+        fake = self.routes(issue)
+        self.assertTrue(self.station(fake)._brief_holds(REPO, issue, []))
+        notes = [b["body"] for m, p, b in fake.writes if m == "POST" and p.endswith("/comments")]
+        spoofed = [comment(notes[0], login="stranger-example", bot=False)]
+        fake2 = self.routes(ticket())
+        self.assertTrue(self.station(fake2)._brief_holds(REPO, ticket(), spoofed))
+        notes2 = [b["body"] for m, p, b in fake2.writes if m == "POST" and p.endswith("/comments")]
+        self.assertEqual(len(notes2), 1)
+
     def test_a_health_ticket_with_no_cause_goes_to_the_brain(self):
         issue = ticket(body=HEALTH_INTAKE)
         fake = self.routes(issue)
@@ -522,6 +548,14 @@ class FactoryQueue(unittest.TestCase):
         self.assertEqual(worker.waits["%s#8" % self.repo], "waits for a person (needs:human)")
         self.assertEqual((self.lane_of(7), self.lane_of(8)), ([], []))
         self.assertNotIn("%s#9" % self.repo, worker.waits)
+
+    def test_a_queued_ticket_with_needs_brain_gets_no_lane(self):
+        self.queued(7, "Difficulty: medium\n\n" + Split.SINGLE, extra=("needs-brain",))
+        worker = factory.Factory(self.gh, [self.repo], NOW, trusted=["alice-example"])
+        worker.assign_queued()
+        self.assertEqual(worker.waits["%s#7" % self.repo], "waits for the brain (needs-brain)")
+        self.assertEqual(self.lane_of(7), [])
+        self.assertIn("needs-brain", factory._labels(self.gh.issues[7]))
 
     def test_a_queued_two_platform_brief_gains_needs_brain_and_one_note(self):
         # loom#2929: the split hold (loom#1651) at the factory queue gate.

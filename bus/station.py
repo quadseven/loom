@@ -6515,7 +6515,7 @@ class Station:
             return True
         if self._move_ticked_merged(repo, issue, found):
             return True
-        return self._apply_brief_hold(repo, number, found)
+        return self._apply_brief_hold(repo, number, found, comments)
 
     def _move_ticked_merged(self, repo: str, issue: Dict[str, Any],
                             found: brief_check.Verdict) -> bool:
@@ -6568,7 +6568,16 @@ class Station:
              % (repo, number))
         return True
 
-    def _apply_brief_hold(self, repo: str, number: int, found: brief_check.Verdict) -> bool:
+    def _stale_hold_posted(self, comments: Sequence[Any], note: str) -> bool:
+        """Whether a trusted login already posted this exact stale-brief hold note."""
+        allowed = {author.lower() for author in self.s.authors}
+        return any(isinstance(c, dict)
+                   and tickets._login(c.get("user")) in allowed
+                   and str(c.get("body") or "").strip() == note
+                   for c in comments)
+
+    def _apply_brief_hold(self, repo: str, number: int, found: brief_check.Verdict,
+                          comments: Sequence[Any] = ()) -> bool:
         """Send a brief that needs review back to the brain."""
         try:
             brain.move(self.gh, repo, number, "queued")
@@ -6606,9 +6615,11 @@ class Station:
                 self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
                              {"labels": ["needs-brain"]})
                 # Keep the evidence note outside the body the stale gate checks.
-                notify.post(self.gh, repo, number, brief_check.HEALTH_NOTE % (
+                note = brief_check.HEALTH_NOTE % (
                     found.reason, "Check what shipped and rewrite the brief around "
-                    "any remaining work."), notify.HELD)
+                    "any remaining work.")
+                if not self._stale_hold_posted(comments, note):
+                    notify.post(self.gh, repo, number, note, notify.HELD)
         except ValueError as err:
             _say("%s#%d gets no lane (%s), but holding it failed: %s"
                  % (repo, number, found.reason, err))
