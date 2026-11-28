@@ -1949,8 +1949,9 @@ sleeps exactly `LOOM_STATION_INTERVAL` seconds.
   `run_ref`, after it checks the station lease again. Every write is fenced by
   the inbox lease's epoch. The pass then gives the inbox lease up.
 - A pass that stops early marks nothing done, and the next pass claims those
-  events again. A pass that dies leaves the inbox lease to expire with its TTL.
-  An event claimed 5 times without finishing is `dead`.
+  events again. A pass paused by a GitHub outage gives back the attempt while
+  it still holds both leases. A pass that dies leaves the inbox lease to expire
+  with its TTL. An event that uses five attempts without finishing is `dead`.
 - Between passes, `python3 -m bus station-wait` LISTENs for up to
   `LOOM_STATION_INTERVAL` seconds. A NOTIFY for this inbox ends the wait
   `LOOM_INBOX_DEBOUNCE` seconds (default 15) after the first pending event, so
