@@ -3494,6 +3494,49 @@ class TriageTest(Base):
         self.run_at(60)
         self.assertEqual(len(self.triage_reads()), 1)
 
+    def stamp_triaged(self, number=30):
+        """The goal home was triaged a minute ago, so the hourly triage skips it."""
+        path = os.path.join(self.home, "state", "station", "triage.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            json.dump({"%s#%d" % (REPO, number): self.start - 60, "_scanned": self.start - 60}, fh)
+
+    def test_a_ready_issue_is_queued_in_the_pass_that_takes_it_in(self):
+        # loom#3594: the hourly triage ran a minute ago, so before this the
+        # intake's loom:triage waited up to an hour for the next triage.
+        self.enterContext(mock.patch.object(brain.tickets, "brief_author_trusted", return_value=True))
+        self.fake.add_goal(30, title="Backlog: every open issue in %s" % REPO)
+        self.stamp_triaged()
+        self.fake.add_open_issue(100, body=READY_BODY)
+        self.fake.issues[100]["labels"] = [{"name": "ready-for-agent"}]
+        with mock.patch.object(brain, "triage", wraps=brain.triage) as triage:
+            err = self.run_at()
+        self.assertEqual([c.args[2] for c in triage.call_args_list], [30])
+        self.assertIn("loom:queued", self.fake.names(100))
+        self.assertIn("ready-for-agent intake: 1 issue to loom:triage", err)
+        self.assertIn("triage %s#30: 1 queued, 0 triage, 0 held" % REPO, err)
+        # The run stamps the goal's hour: the next pass in the hour does not triage it again.
+        with mock.patch.object(brain, "triage", wraps=brain.triage) as again:
+            self.run_at(60)
+        again.assert_not_called()
+
+    def test_an_incomplete_ready_issue_stays_for_the_brain(self):
+        self.enterContext(mock.patch.object(brain.tickets, "brief_author_trusted", return_value=True))
+        self.fake.add_goal(30, title="Backlog: every open issue in %s" % REPO)
+        self.stamp_triaged()
+        self.fake.add_open_issue(100, body="It is slow.")
+        self.fake.issues[100]["labels"] = [{"name": "ready-for-agent"}]
+        self.run_at()
+        self.assertIn("loom:triage", self.fake.names(100))
+        self.assertNotIn("loom:queued", self.fake.names(100))
+
+    def test_an_intake_that_labels_nothing_triages_nothing(self):
+        self.fake.add_goal(30, title="Backlog: every open issue in %s" % REPO)
+        self.stamp_triaged()
+        with mock.patch.object(brain, "triage", wraps=brain.triage) as triage:
+            self.run_at()
+        triage.assert_not_called()
+
     def test_a_backlog_goal_is_triaged_again_after_an_hour(self):
         self.fake.add_goal(30, title="Backlog: every open issue in %s" % REPO)
         self.fake.add_open_issue(100, body=READY_BODY)

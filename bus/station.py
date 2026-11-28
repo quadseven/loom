@@ -13037,14 +13037,20 @@ class Station:
         _say("triage %s: %d queued, %d triage, %d held" % (
             key, queued, triage_count, held))
 
-    def triage_backlogs(self) -> None:
+    def triage_backlogs(self, repos: Optional[Set[str]] = None) -> None:
         """Run brain.triage once an hour on every backlog goal home.
 
         A backlog goal is the goal home onboard opens: labelled loom:backlog,
         or titled "Backlog: ..." when opened before that label existed
         (docs/NAMING.md). The last run time per goal is kept in triage.json so a
         restart does not repeat a run. Goal homes are re-read at most once an
-        hour, so a pass that does no triage costs no extra GitHub calls."""
+        hour, so a pass that does no triage costs no extra GitHub calls.
+
+        With `repos`, only the goal homes of those repos are triaged, now,
+        whatever their hour: the intake calls it for the repos it just
+        labeled, so a ready issue is queued in the same pass (loom#3594).
+        brain.triage makes no model call, and the run stamps the goal's hour
+        as an hourly one does."""
         path = os.path.join(self.state, "triage.json")
         state = _read_json(path, {}, strict=False)
         if not isinstance(state, dict):
@@ -13054,7 +13060,9 @@ class Station:
             return
         fallback = set(state.get("_fallback", []))
         for key, (repo, number, last) in goals.items():
-            if self._triage_recent(last):
+            if repos is not None and repo not in repos:
+                continue
+            if repos is None and self._triage_recent(last):
                 continue
             try:
                 if key in fallback:
@@ -13077,7 +13085,8 @@ class Station:
                 continue
             state[key] = self.now
         _write_json(path, state)
-        self.file_validation_contracts()
+        if repos is None:
+            self.file_validation_contracts()
 
     # -- agent rewrites of loom:triage issues ----------------------------
     def _rewrite_goals(self) -> List[Tuple[str, str, int]]:
@@ -14346,6 +14355,7 @@ class Station:
             return
         cap = self.s.intake_per_run
         left, failed = cap, False
+        labeled: Set[str] = set()
         listings = [self._ready_issues] + ([self._open_issues] if self.s.intake_all else [])
         try:
             for listing in listings:
@@ -14353,7 +14363,10 @@ class Station:
                     if left <= 0 or self._deferred():
                         break
                     try:
-                        left -= self._intake_ready_repo(repo, left, listing)
+                        done = self._intake_ready_repo(repo, left, listing)
+                        left -= done
+                        if done:
+                            labeled.add(repo)
                     except RateLimited:
                         raise
                     except GitHubError as err:
@@ -14366,6 +14379,12 @@ class Station:
             done = cap - left
             _say("ready-for-agent intake: %d issue%s to loom:triage"
                  % (done, "" if done == 1 else "s"))
+        # Same pass (loom#3594): triage the repos just labeled now, so a ready
+        # issue with a complete brief is a loom:queued ticket before the pass
+        # ends, not an hour later. The budget check stands: deferred, it waits
+        # for the hourly triage as before.
+        if labeled and not self._deferred():
+            self.triage_backlogs(repos=labeled)
 
     def _intake_ready_repo(self, repo: str, left: int,
                            listing: Optional[Callable[[str], Iterator[Any]]] = None) -> int:
