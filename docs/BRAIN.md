@@ -518,8 +518,10 @@ when its body is ready and its author trusted, and `loom:triage` comes off.
 One still not ready is left as it is, with no write, and does not count
 against `--limit`. So an issue an intake labelled without reading it
 (`ready-for-agent`, or any unseen issue, docs/LANES.md), or one whose body
-was completed later, becomes a ticket at the station's hourly triage with
-no model call, and the station gives the queued ticket the first free
+was completed later, becomes a ticket at the station's triage with no
+model call: in the same pass for an issue the intake has just labelled (the
+intake triages the repos it labelled right away, loom#3594), else at the
+hourly triage. Then the station gives the queued ticket the first free
 serving lane, cheapest first (the Sparks, then the free providers, then
 opencode-go, as in docs/MUSE.md, Lane choice), never an anthropic slot that
 is parked under the spend floor. A ticket with no acceptance box, or any

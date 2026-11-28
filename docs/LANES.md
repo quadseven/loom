@@ -1406,6 +1406,12 @@ everything else; the reads are one request per 100 open issues of a repo.
 At 60 an hour, 375 unseen issues are labelled in about 7 hours. It writes
 no comment and logs one line a run with the count. A run in which a repo
 read failed does not count toward the hour, so the next pass retries.
+When a run labels any issue, the station then triages those repos' backlog
+goal homes in the same pass, whatever their hour (loom#3594), so a labelled
+issue whose brief is complete is a `loom:queued` ticket before the pass ends
+instead of waiting up to an hour for the next triage. Triage makes no model
+call, and that run stamps the goal's hour as the hourly one does. When the
+pass's request budget is spent, it waits for the hourly triage as before.
 
 Labelling is not triage. The issues it labels wait for the agent rewrites
 (at most 6 an hour across the station, `REWRITE_STATION_PER_HOUR`; Agent
