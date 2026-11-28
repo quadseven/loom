@@ -1695,7 +1695,9 @@ OpenAI, AWS and Cloudflare key shapes and bearer tokens replaced by
 `[redacted]`; each event is cut at 20,000 characters (a log keeps its tail)
 and the body at 8 MB, dropping the oldest tool results first.
 
-The station POSTs the body as JSON to `LOOM_TRANSCRIPT_URL` (https only) with
+The station POSTs the body as JSON to `LOOM_TRANSCRIPT_URL` (https, or plain
+http only to an in-cluster Service host such as
+`http://loom-dashboard.loom.svc:8080/api/transcripts`) with
 `Authorization: Bearer <token>`, the token read from the SSM parameter named
 by `LOOM_TRANSCRIPT_TOKEN_SSM` (in `LOOM_AWS_REGION`) with the webhook's
 reader, which gives up after 30 seconds. Set both when running

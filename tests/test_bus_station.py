@@ -13723,6 +13723,16 @@ class PostTranscriptTest(unittest.TestCase):
             station.post_transcript("http://dashboard.example.com/x?key=Q", UPLOAD_TOKEN, {})
         self.assertNotIn("dashboard", str(ctx.exception))
 
+    def test_an_in_cluster_http_dashboard_takes_the_upload(self):
+        resp = mock.MagicMock()
+        resp.status = 201
+        resp.__enter__.return_value = resp
+        with mock.patch.object(station._OPENER, "open", return_value=resp) as opened:
+            station.post_transcript("http://loom-dashboard.loom.svc:8080/api/transcripts",
+                                    UPLOAD_TOKEN, {"events": []})
+        self.assertEqual(opened.call_args[0][0].full_url,
+                         "http://loom-dashboard.loom.svc:8080/api/transcripts")
+
     def test_a_refused_upload_names_only_the_status(self):
         import urllib.error
 
