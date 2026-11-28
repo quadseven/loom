@@ -5,7 +5,7 @@ import math
 import re
 from typing import Callable, Optional
 
-from . import labels, pace, usage
+from . import labels, model_pick, pace, usage
 
 
 SUBSCRIPTIONS = frozenset(("agy", "codex", "copilot", "opencode-go"))
@@ -25,10 +25,15 @@ def _longest(records, providers):
     for record in records:
         provider = record.get("provider")
         window = record.get("window")
-        minutes = pace._number(record.get("window_minutes"))
         if (not isinstance(provider, str) or provider not in providers
-                or not isinstance(window, str) or not _WINDOW.fullmatch(window)
-                or minutes is None or minutes <= 0):
+                or not isinstance(window, str) or not _WINDOW.fullmatch(window)):
+            continue
+        if (provider == "opencode-go" and record.get("window_minutes") is None
+                and window in model_pick.PACED):
+            # The Go plan meter reports reset times but omits window lengths.
+            record = {**record, "window_minutes": model_pick.PACED[window] / 60}
+        minutes = pace._number(record.get("window_minutes"))
+        if minutes is None or minutes <= 0:
             continue
         observed = usage.observation_time(record)
         rank = (minutes, observed if observed is not None else -math.inf)
