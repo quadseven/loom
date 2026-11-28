@@ -516,6 +516,43 @@ class FetchProxyTest(unittest.TestCase):
         shared.assert_not_called()
 
 
+class DashboardUrlTest(unittest.TestCase):
+    """The dashboard is reached over https, or over plain http only at an
+    in-cluster Service name (the cluster station)."""
+
+    def test_https_and_in_cluster_services_are_allowed(self):
+        for url in ("https://dashboard.example.com/api/transcripts",
+                    "http://loom-dashboard.loom.svc:8080/api/transcripts",
+                    "http://loom-dashboard.loom.svc.cluster.local:8080/api/usage"):
+            self.assertTrue(brain_memory.dashboard_url_allowed(url), url)
+
+    def test_other_plain_http_is_refused(self):
+        for url in ("http://dashboard.example.com/api/transcripts",
+                    "http://loom-dashboard.loom.svc.example.com/api/transcripts",
+                    "http://user@loom-dashboard.loom.svc:8080/api/transcripts",
+                    "http://svc/api/transcripts",
+                    "ftp://loom-dashboard.loom.svc/api/transcripts",
+                    ""):
+            self.assertFalse(brain_memory.dashboard_url_allowed(url), url)
+
+    def test_fetch_json_reads_an_in_cluster_http_dashboard(self):
+        resp = mock.MagicMock()
+        resp.status = 200
+        resp.read.return_value = b'{"readings": []}'
+        resp.__enter__.return_value = resp
+        with mock.patch.object(brain_memory._OPENER, "open", return_value=resp):
+            result = brain_memory.fetch_json(
+                "http://loom-dashboard.loom.svc:8080/api/usage", "TOKEN", "usage")
+        self.assertEqual(result, {"readings": []})
+
+    def test_fetch_json_refuses_public_plain_http(self):
+        with mock.patch.object(brain_memory._OPENER, "open") as opened:
+            with self.assertRaises(OSError) as ctx:
+                brain_memory.fetch_json("http://dashboard.example.com/api/usage", "TOKEN", "usage")
+        opened.assert_not_called()
+        self.assertNotIn("dashboard.example.com", str(ctx.exception))
+
+
 class FetchRetryTest(unittest.TestCase):
     """The fetch_json function retries on connection failures."""
 

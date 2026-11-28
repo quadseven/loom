@@ -2019,9 +2019,9 @@ class UploadRefused(OSError):
 def post_transcript(url: str, token: str, body: Dict[str, Any]) -> None:
     """POST one transcript to the dashboard. Errors never carry the URL or
     the token."""
-    if not url.startswith("https://"):
-        raise OSError("the transcript URL is not https")
-    req = urllib.request.Request(  # noqa: S310 - https only, checked above
+    if not brain_memory.dashboard_url_allowed(url):
+        raise OSError("the transcript URL is not https or an in-cluster service")
+    req = urllib.request.Request(  # noqa: S310 - scheme checked above
         url, data=json.dumps(body).encode("utf-8"), method="POST",
         headers={"Content-Type": "application/json", "User-Agent": "loom-station",
                  "Authorization": "Bearer " + token})
