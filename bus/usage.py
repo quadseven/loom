@@ -48,6 +48,12 @@ def _utc_epoch(value: Any, now: float, relative: bool = True) -> Optional[str]:
 
 
 _CODEX_WINDOWS = (("primary", "5-hour"), ("secondary", "weekly"))
+_CODEX_WINDOW_BY_MINUTES = {300: "5-hour", 10080: "weekly"}
+
+
+def _codex_window(label: str, minutes: Any) -> str:
+    """Use the duration when a known window arrives under a different key."""
+    return _CODEX_WINDOW_BY_MINUTES.get(_minutes(minutes), label)
 
 
 def _codex_limits(item: Any, now: float) -> Dict[str, Dict[str, Any]]:
@@ -71,12 +77,17 @@ def _codex_limits(item: Any, now: float) -> Dict[str, Dict[str, Any]]:
             continue
         used = window.get("used_percent")
         if isinstance(used, (int, float)) and not isinstance(used, bool):
+            minutes = _minutes(window.get("window_minutes"))
+            reported_label = _CODEX_WINDOW_BY_MINUTES.get(minutes)
+            label = reported_label or label
+            if label in found and reported_label is None:
+                continue
             reset = window.get("resets_at")
             relative = reset is None
             if reset is None:
                 reset = window.get("resets_in_seconds")
             found[label] = {"used": float(used), "reset": _utc_epoch(reset, anchor, relative),
-                            "minutes": _minutes(window.get("window_minutes")),
+                            "minutes": minutes,
                             "observed": observed}
     return found
 
@@ -409,13 +420,17 @@ def _records_from_meter(provider: str, slots: List[str], now: float,
     for window in row.get("windows") or []:
         if not isinstance(window, dict) or not window.get("window"):
             continue
-        record = _record(provider, slots, str(window["window"]), window.get("used_pct"),
+        label = str(window["window"])
+        minutes = window.get("window_minutes")
+        if provider == "codex" and label in _CODEX_WINDOW_BY_MINUTES.values():
+            label = _codex_window(label, minutes)
+        record = _record(provider, slots, label, window.get("used_pct"),
                          window.get("remaining"), window.get("unit"),
                          _utc_epoch(window.get("resets_at"), now, relative=False),
                          source, now, _meter_note(window))
         if record["window"] == "daily":
             record.update(used=_daily_amount(window.get("used")), limit=_daily_amount(window.get("limit")))
-        record["window_minutes"] = window.get("window_minutes")
+        record["window_minutes"] = minutes
         # Legacy meters omitted the window timestamp and used the file's time.
         # An explicit null or invalid timestamp means the observation time is unknown.
         record["observed_at"] = _utc_epoch(window["at"], now, relative=False) if "at" in window else observed
