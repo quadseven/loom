@@ -3689,13 +3689,15 @@ class Queued(Base):
         self.gh.private = False
         for n, lane in enumerate(self.OUT, 20):
             self.gh.ticket(n, "briefed", lane=lane)
-        self.gh.ticket(30, "briefed", lane="agy")
+        # Past the OUT tickets (20 on), so it never replaces one of them.
+        agy = 20 + len(self.OUT)
+        self.gh.ticket(agy, "briefed", lane="agy")
         self.queued(7, body=self.OPUS)
         self.assign()
         self.assertEqual((factory._state(self.gh.issues[7]), self.model(7)),
                          ("queued", "claude-opus-5-5"))
         # A free agy never takes it: agy runs gemini-3.8-flash only.
-        self.gh.issues[30]["labels"][1] = {"name": "loom:merged"}
+        self.gh.issues[agy]["labels"][1] = {"name": "loom:merged"}
         self.assign()
         self.assertEqual((self.lane(7), self.model(7)), ("", "claude-opus-5-5"))
 

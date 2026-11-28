@@ -385,11 +385,12 @@ ANTHROPIC = ("anthropic",) + tuple("anthropic-%d" % n for n in range(2, 9))
 # lanes only, beat available and sat idle while medium and hard tickets
 # waited "no free lane in tier" (tests/test_bus_codex_slots.py).
 CODEX = ("codex",) + tuple("codex-%d" % n for n in range(2, 17))
-# The claude lane and claude-2, a second subscription on its own sign-in
-# (labels.SLOTS). LANE_ORDER names both, so a queued ticket reaches either; the
+# The claude lane, claude-2 (a second subscription on its own sign-in) and
+# claude-3 and claude-4 (more parallel runs on that second account,
+# labels.SLOTS). LANE_ORDER names them all, so a queued ticket reaches any; the
 # LADDER rungs still name claude alone, so a climbing ticket keeps the rung
 # rules the factory tests pin (tests/test_bus_claude_slots.py).
-CLAUDE = ("claude", "claude-2")
+CLAUDE = ("claude", "claude-2", "claude-3", "claude-4")
 # The slots that draw on one API credit: an empty credit holds all of them.
 # run_lane.sh reads this set (`python3 -m bus.factory credit-slots`).
 SHARED_CREDIT = ANTHROPIC
