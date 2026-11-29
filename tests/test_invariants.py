@@ -60,6 +60,9 @@ class FakeGH:
         self.pull_state = {}
         self.check_runs = {}
         self.scheduled_runs = {}
+        # repo -> the workflows GitHub lists for it (a deleted one is not
+        # listed), or a GitHubError. Unset: every workflow with a run is active.
+        self.workflows = {}
         self.private = {OTHER}
         self.calls = []
         self.writes = []
@@ -121,6 +124,16 @@ class FakeGH:
             start = size * (int(query["page"][0]) - 1)
             return Response(200, {"total_count": len(runs),
                                   "workflow_runs": runs[start:start + size]})
+        m = re.fullmatch(r"/repos/([^/]+/[^/]+)/actions/workflows\?per_page=100", path)
+        if method == "GET" and m:
+            listed = self.workflows.get(m.group(1))
+            if isinstance(listed, GitHubError):
+                raise listed
+            if listed is None:
+                runs = self.scheduled_runs.get(m.group(1), [])
+                ids = sorted({r["workflow_id"] for r in runs} if isinstance(runs, list) else ())
+                listed = [{"id": i, "state": "active"} for i in ids]
+            return Response(200, {"total_count": len(listed), "workflows": listed})
         m = re.fullmatch(r"/repos/([^/]+/[^/]+)/issues/(\d+)/sub_issues", path)
         if method == "POST" and m and int(m.group(2)) in self.refuse_subs:
             raise GitHubError("Validation Failed: sub-issue limit reached", 422)
