@@ -144,9 +144,12 @@ writes nothing.
    README) and commit.
 4. Run `python3 -m bus.muse_build push OWNER/NAME#N` from the checkout. It
    pushes the `muse/<n>-<slug>` branch through the GitHub API, so the VM
-   needs no git credential. Push at the end of every tick, finished or
-   not: unpushed work is invisible, and a claim lapses after 2 hours with
-   no activity.
+   needs no git credential, and writes each pushed commit with the
+   `agent-meta-muse[bot]` bot noreply author and committer
+   (`<id>+agent-meta-muse[bot]@users.noreply.github.com`) so GitHub maps
+   every commit to the App login for the merge gate's writer check. Push at
+   the end of every tick, finished or not: unpushed work is invisible, and
+   a claim lapses after 2 hours with no activity.
 5. Write the body to `PR.md`: `## Why`, `## Summary`, `## Acceptance
    criteria` (3 bullets), `## Test plan` (3 bullets, naming the test that
    fails without the fix), `## Size`, `## Out of scope`, the line
