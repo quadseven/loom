@@ -934,7 +934,13 @@ with the mapped values, drops any `LOOM_GITHUB_APP_KEY_FILE`, and sets the
 git author and committer name and email, so the push, the pull request and
 every comment the run posts are the mapped App's. The lane's container needs
 the mapped key readable through the same SSM read as any other key. A lane the
-map does not name keeps the lanes App exactly as before. The leak scan, the
+map does not name keeps the lanes App, and keeps the host's git author unless
+that author has no GitHub login: when its email is empty or ends in `@local`,
+`run_lane.sh` sets the author and committer to the lanes App's bot account
+(`python3 -m bus app git-identity` prints `<slug>[bot]` and
+`<id>+<slug>[bot]@users.noreply.github.com`; `LOOM_APP_IDENTITY_CMD` replaces
+it), so the merge gate can name the writer (loom#3616). If that read fails, the
+push step still refuses any commit whose author email ends in `@local`. The leak scan, the
 scope checks and every refusal are unchanged. A failed mint parks the run
 `[transient]` before anything is posted, and a map that cannot be read stops
 every lane before it takes a brief: a lane never writes as another App in

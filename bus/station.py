@@ -19987,7 +19987,14 @@ class Station:
                                    actor=actor, now=self.now).tend()
 
     def upload_usage_limits(self, records: List[Dict[str, Any]]) -> None:
-        """Send the current limits snapshot using the transcript upload token."""
+        """Spool the current limits snapshot on the station's disk, then send
+        it using the transcript upload token. The spool is written with or
+        without LOOM_TRANSCRIPT_URL: where the station cannot reach the
+        dashboard, a relay pod uploads it (bus/usage.py SPOOL_FILE)."""
+        try:
+            usage.write_spool(self.s.home, records, time.time())
+        except (OSError, TypeError, ValueError) as err:
+            _say("could not spool the usage snapshot: %s" % type(err).__name__)
         if not (self.s.transcript_url and self.s.transcript_token_ssm):
             return
         url = brain_memory.dashboard_url(self.s.transcript_url, "/api/usage")
