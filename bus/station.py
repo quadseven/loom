@@ -2555,6 +2555,8 @@ class Station:
         self._evidence: Optional[evidence_close.Pass] = None
         # Rewrite agent jobs this pass started, by issue (_start_rewrite).
         self._rewrite_procs: Dict[str, Any] = {}
+        # Each silent lane's runner as _silent_lanes read it (loom#1281).
+        self._silent_seen: Dict[str, str] = {}
         self.read_secret = read_secret or read_ssm
         self.post = post or post_webhook
         self.upload = upload or post_transcript
@@ -17875,6 +17877,11 @@ class Station:
             at = beat.get("at") if isinstance(beat, dict) else None
             if self._num(at):
                 out[lane] = max(0.0, self.now - at)
+                # What the read saw, for the silent line said after the
+                # factory's steps ran (loom#1281): by then a runner may be
+                # back, and the line would name it alive at the moment it
+                # was read as silent.
+                self.__dict__.setdefault("_silent_seen", {})[lane] = self._runner_state(lane)
         return out
 
     def _record_silent(self, found: Dict[str, List[Tuple[str, int]]],
@@ -17890,9 +17897,12 @@ class Station:
         for lane, held in found.items():
             saved[lane] = {"at": self.now, "silent_for": silent[lane],
                            "tickets": ["%s#%d" % item for item in held]}
-            _say("lane %s held %s while silent for %d minutes; runner seen as: %s"
+            now_state = self._runner_state(lane)
+            seen = getattr(self, "_silent_seen", {}).get(lane, now_state)
+            _say("lane %s held %s while silent for %d minutes; runner seen as: %s%s"
                  % (lane, ", ".join("%s#%d" % item for item in held),
-                    silent[lane] // 60, self._runner_state(lane)))
+                    silent[lane] // 60, seen,
+                    "" if seen == now_state else "; by this line: %s" % now_state))
         _write_json(path, saved)
 
     def _return_silent_briefs(self, found: Dict[str, List[Tuple[str, int]]]) -> None:
