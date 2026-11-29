@@ -104,6 +104,8 @@ def _parser() -> argparse.ArgumentParser:
     a.add_argument("slot")
     app_sub.add_parser("login", help="print the \"<slug>[bot]\" login of the App the "
                        "LOOM_GITHUB_APP_* settings name, for the brain's journal")
+    app_sub.add_parser("git-identity", help="print the git author name and email of the App "
+                       "the LOOM_GITHUB_APP_* settings name, for lane commits (loom#3616)")
     a = app_sub.add_parser("ids", help="list the App's installations and print its id settings")
     a.add_argument("--app-id", required=True, type=_number)
     a.add_argument("--role", choices=app.ROLES, default="station",
@@ -216,6 +218,9 @@ def _app(args: argparse.Namespace, transport: Optional[Transport],
             return app.print_lane_identity(args.slot, sys.stdout, sys.stderr)
         if args.app_command == "login":
             return app.print_login(sys.stdout, transport=transport, sign=sign or openssl_sign)
+        if args.app_command == "git-identity":
+            return app.print_git_identity(sys.stdout, transport=transport,
+                                          sign=sign or openssl_sign)
         return app.ids(args.app_id, transport=transport, sign=sign or openssl_sign, role=args.role)
     except GitHubError as err:
         print("error: %s" % err, file=sys.stderr)
