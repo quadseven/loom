@@ -180,8 +180,9 @@ class OutageAtTheStation(unittest.TestCase):
                 _tend_usage=mock.DEFAULT,
             ) as calls, self.assertRaises(GitHubOutage):
                 st.run_pass()
-            for step in ("prune_trees", "tend_watchdog", "tend_disk", "_tend_usage"):
+            for step in ("prune_trees", "tend_watchdog", "tend_disk"):
                 calls[step].assert_called_once_with()
+            calls["_tend_usage"].assert_called_once_with(now=mock.ANY)
             calls["_check_disk_guard_ask"].assert_not_called()
         self.assertEqual(fake.calls, 1)
 
