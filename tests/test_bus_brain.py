@@ -1554,7 +1554,8 @@ class SensitiveResumeTests(unittest.TestCase):
         self.assertIn("## %s" % other, report)
         section = report.split("## %s" % REPO, 1)[1].split("## %s" % other, 1)[0]
         self.assertIn("#12", section)
-        self.assertIn("blocked", section)
+        self.assertIn("- #12 Build fix - blocked: ticket references span multiple repositories",
+                      section)
 
     def test_a_full_refs_line_wins_over_a_bare_one(self):
         # A bare "Refs #M" a lane copied from an older rewrite names the
