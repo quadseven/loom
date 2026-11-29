@@ -204,7 +204,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import quote
 
-from . import bug_refs, human_claims, no_change
+from . import bug_refs, confidential, human_claims, no_change
 from . import already_done, answer, bench, brain, brain_hold, brief_check, change_class, claimed, closing, comment_findings, converge, criteria_gate, flake, history, hold_boxes, hunk_overlap, hunt_plan, labels, landing, merge_tier, merge_verdict, naming, notify, operator_hold, pr_repair, scope_fit, split, stale_claims, status, tickets, vacuous
 from .github import GitHub, GitHubError, GitHubOutage, RateLimited, ShadowHeld, rest_login
 from .labels import HUMAN_LABELS, NEEDS_HUMAN, REMOTE_LANES, needs_human
@@ -1865,9 +1865,13 @@ def public_only(lane: str) -> bool:
     return needs_public_repo(lane, "")
 
 
-def lanes_for(private: bool) -> Tuple[str, ...]:
+def lanes_for(private: bool, repo: str = "") -> Tuple[str, ...]:
     """The lanes of LANE_ORDER a repo may run on, cheapest first: a private
-    repo's skip the public-only ones."""
+    repo's skip the public-only ones, and a confidential repo keeps only its
+    allowlist (bus/confidential.py)."""
+    if repo and confidential.is_confidential(repo):
+        return tuple(x for x in LANE_ORDER
+                     if confidential.lane_may_read(x, repo, private=private))
     return tuple(x for x in LANE_ORDER if not (private and public_only(x)))
 
 
@@ -2244,7 +2248,7 @@ class Factory:
         when it should wait."""
         base = base_of(issue)
         agy_ok = agy_takes_header(issue, rung_only=True)
-        return next((x for x in self._preferred_first(lanes_for(self._is_private(repo)))
+        return next((x for x in self._preferred_first(lanes_for(self._is_private(repo), repo))
                      if x != old and (allow_remote or x not in REMOTE_LANES)
                      and (x != "agy" or agy_ok) and not self._runner_stops(x, repo, base)
                      and self._free(x)), None)
@@ -2666,8 +2670,12 @@ class Factory:
 
     def _rung_lanes(self, repo: str, rung: int) -> Tuple[str, ...]:
         """The lanes of a CLIMB rung that may take this repo's work: a lane
-        that takes public repos only never takes a private repo's."""
-        lanes = CLIMB[rung - 1][0]
+        that takes public repos only never takes a private repo's, and a
+        confidential repo keeps only its allowlist."""
+        lanes, model = CLIMB[rung - 1]
+        if confidential.is_confidential(repo):
+            return tuple(lane for lane in lanes
+                         if confidential.lane_may_read(lane, repo, private=True, model=model))
         if self._is_private(repo):
             lanes = tuple(lane for lane in lanes if not public_only(lane))
         return lanes
@@ -2923,6 +2931,14 @@ class Factory:
         self.sent_back.add((repo, int(pr["number"])))
         _say("sent %s#%d back for #%d (%s)" % (repo, pr["number"], number, why))
 
+    def _record_confidential_refusal(self, repo: str, issue: Dict[str, Any],
+                                     lane: str = "") -> None:
+        """Record a confidential-repo dispatch refusal once per ticket."""
+        number = int(issue["number"])
+        comments = self._comments(repo, number)
+        if not confidential.refusal_recorded(issue, comments):
+            self._status_note(repo, number, confidential.refusal_line(lane))
+
     def _open_round(self, repo: str, pr_number: int, issue: Dict[str, Any],
                     notes: str) -> Any:
         """Open a fix round on a pull request's ticket, with the lane the
@@ -2933,7 +2949,17 @@ class Factory:
         keeps its own lane. Returns what brain.fix returns: False when the
         brief would add nothing and nothing was written."""
         lane = None
-        if not _lane(issue) or _lane(issue) in REMOTE_LANES:
+        cur = _lane(issue)
+        if confidential.is_confidential(repo):
+            if not cur or not confidential.lane_may_read(cur, repo, private=True):
+                lane = self._lane_move(repo, issue, allow_remote=False)
+                if lane is None:
+                    allowed = lanes_for(True, repo)
+                    lane = allowed[0] if allowed else None
+                if lane is None:
+                    self._record_confidential_refusal(repo, issue, cur)
+                    return False
+        elif not cur or cur in REMOTE_LANES:
             lane = self._lane_move(repo, issue, allow_remote=False)
             if lane is None:
                 lane = LADDER[0][0][0]
@@ -4792,7 +4818,7 @@ class Factory:
         public repo (a private repo's text stays off a free route), once per
         head commit: a hold leaves a marker comment that later passes read
         instead of asking again."""
-        if self.scope is None or self._is_private(repo):
+        if self.scope is None or self._is_private(repo) or confidential.is_confidential(repo):
             return False
         sha = str((full.get("head") or {}).get("sha") or "")
         marker = SCOPE_HOLD_MARKER % sha
@@ -5182,7 +5208,7 @@ class Factory:
         """The other available lanes a stalled ticket may move to: those of
         its rung, or any lane its repo may run on. Never up the ladder."""
         old = _lane(issue)
-        pool = self._rung_lanes(repo, rung) if rung else lanes_for(self._is_private(repo))
+        pool = self._rung_lanes(repo, rung) if rung else lanes_for(self._is_private(repo), repo)
         return [x for x in pool if x != old and self._takes_work(x)
                 and (not rung or self._serves(x, CLIMB[rung - 1][1]))
                 and (x != "agy" or agy_takes_header(issue))]
@@ -5413,7 +5439,7 @@ class Factory:
             tried_lanes = {match.group(1) for comment in comments
                            for match in [CLAIMED_RE.match(str(comment.get("body") or ""))]
                            if match}
-            free_lane = next((candidate for candidate in lanes_for(self._is_private(repo))
+            free_lane = next((candidate for candidate in lanes_for(self._is_private(repo), repo)
                 if lane_kind(candidate) == "free" and candidate not in tried_lanes
                 and self._free(candidate)), None)
             if free_lane is not None:
@@ -5511,19 +5537,20 @@ class Factory:
     def _queued_model_lane(self, repo: str, model: str, busy_ok: bool = False) -> Optional[str]:
         """The first lane that takes `model` and is free; with `busy_ok`, the
         first that is merely up and not limited for the model, busy or not."""
-        from .station import model_lanes, needs_public_repo
+        from .station import model_lanes
+        private = self._is_private(repo)
         return next((candidate for candidate in self._preferred_first(model_lanes(model))
                      if ((self._takes_work(candidate) and self._serves(candidate, model))
                          if busy_ok else (self._free(candidate) and self._serves(candidate, model)))
-                     and (not needs_public_repo(candidate, model)
-                          or not self._is_private(repo))), None)
+                     and confidential.lane_may_read(candidate, repo, private=private, model=model)),
+                    None)
 
     def _equivalent_lane(self, repo: str, model: str) -> Optional[Tuple[str, str, str]]:
         """(lane, model, why) from the model's EQUIVALENTS row for a public
         repo when every other lane that takes the model is at a limit or down
         and a lane of the row is free; None otherwise, so a merely busy lane
         is waited for."""
-        if model not in EQUIVALENTS or self._is_private(repo):
+        if model not in EQUIVALENTS or self._is_private(repo) or confidential.is_confidential(repo):
             return None
         from .station import model_lanes
         lanes, equivalent, why = EQUIVALENTS[model]
@@ -5609,11 +5636,15 @@ class Factory:
         held = self._queued_hold(repo, issue)
         if held:
             return "%s %s" % (ref, held)
+        if confidential.is_confidential(repo) and not lanes_for(True, repo):
+            self._record_confidential_refusal(repo, issue)
+            self._waiting(repo, issue["number"], NO_FREE_LANE)
+            return "%s waits: confidential repo has no allowed lane" % ref
         model_match = re.search(r"^Model:\s*(\S+)", str(issue.get("body") or ""), re.M)
         if model_match:
             return self._assign_queued_model(repo, issue, model_match.group(1))
         assigned = _lane(issue)
-        if assigned in REMOTE_LANES and not self._is_private(repo):
+        if assigned in REMOTE_LANES and not self._is_private(repo) and not confidential.is_confidential(repo):
             if not self._guarded(self._ensure_lane_headers, repo, issue):
                 self._waiting(repo, issue["number"], "brief headers could not be completed")
                 return "%s waits: brief headers could not be completed" % ref
@@ -6002,7 +6033,7 @@ class Factory:
         """The lane for a pin fallback: the first free local lane by cost its
         repo may run on, not in `skip`."""
         base = base_of(issue)
-        return next((x for x in self._preferred_first(lanes_for(self._is_private(repo)))
+        return next((x for x in self._preferred_first(lanes_for(self._is_private(repo), repo))
                      if x not in REMOTE_LANES and x not in skip and self._free(x)
                      and not self._runner_stops(x, repo, base)), None)
 
@@ -6183,7 +6214,7 @@ class Factory:
         if state not in ("queued", "briefed") or not match:
             return False  # an unpinned ticket's lane moves are the queue's own
         here = next((n for n, (_, model) in enumerate(CLIMB, 1) if model == match.group(1)), 0)
-        allowed = set(lanes_for(self._is_private(repo)))
+        allowed = set(lanes_for(self._is_private(repo), repo))
         up = self._up_lanes(repo)
         free = {rung: [x for x in lanes if x in allowed and x != old and self._free(x)]
                 for rung, lanes in up.items() if rung != here}
@@ -6463,7 +6494,7 @@ class Factory:
         """The first free lane by cost the repo may use (lanes_for), else its
         least-loaded lane that is up and not at a limit; None when it has
         none. count_load first."""
-        lanes = lanes_for(self._is_private(repo))
+        lanes = lanes_for(self._is_private(repo), repo)
         free = next((x for x in lanes if self._free(x)), None)
         if free is not None:
             return free

@@ -39,6 +39,7 @@ from . import answer
 from . import audit
 from . import bench
 from . import ci_gap
+from . import confidential
 from . import converge
 from . import disk_watchdog
 from . import brain_memory
@@ -3947,7 +3948,7 @@ class Station:
             return
         if repo not in self._publics:
             self._publics[repo] = self._public(repo)
-        allowed = factory.lanes_for(not self._publics[repo])
+        allowed = factory.lanes_for(not self._publics[repo], repo)
         target = next((x for x in allowed if x in free and x not in used), None)
         if target is None:
             # Said once: a later pass with no free lane posts nothing.
@@ -4243,9 +4244,13 @@ class Station:
                 continue
             model = re.search(r"^Model:\s*(\S+)", str(issue.get("body") or ""), re.M)
             if model:
-                lanes.update(model_lanes(model.group(1)))
+                cand = model_lanes(model.group(1))
+                if confidential.is_confidential(repo):
+                    cand = [x for x in cand
+                            if confidential.lane_may_read(x, repo, private=True, model=model.group(1))]
+                lanes.update(cand)
             else:
-                lanes.update(factory.lanes_for(not self._public(repo)))
+                lanes.update(factory.lanes_for(not self._public(repo), repo))
         if not self._code_ready("workersai"):
             lanes.discard("workersai")
         return lanes
@@ -4798,7 +4803,7 @@ class Station:
             if lane in held or self._verify_lane_held(lane):
                 continue
             for repo, issue in list(pool):
-                if needs_public_repo(lane, "") and not self._public(repo):
+                if not self._lane_may_read(lane, repo, ""):
                     continue
                 missing = self._no_live_evidence(repo, issue)
                 text = None
@@ -6158,17 +6163,21 @@ class Station:
                 return False
         if self._model_waits(repo, issue, lane, headers):
             return False
-        if needs_public_repo(lane, model) and not self._public(repo):
+        if not self._lane_may_read(lane, repo, model):
             # A lane that became public-only after the ticket was labeled for
-            # it (a slot moved to cluster runners): the dispatch would park
-            # the brief and only then retry it (loom#1917). Back to the queue,
-            # where the factory gives it a lane that takes private repos.
+            # it (a slot moved to cluster runners), or a lane outside a
+            # confidential repo's allowlist: back to the queue.
             names = [n for n in _label_names(fresh) if not n.startswith("lane:")
                      and n not in (BRIEFED, "loom:queued")] + ["loom:queued"]
             self.gh.rest("PUT", "/repos/%s/issues/%s/labels" % (repo, fresh["number"]),
                          {"labels": names})
-            _say("%s#%s: lane %s takes public repos only; back to the queue"
-                 % (repo, fresh["number"], lane))
+            if confidential.is_confidential(repo):
+                self._record_confidential_refusal(repo, fresh, lane)
+                _say("%s#%s: lane %s is refused for confidential repo; back to the queue"
+                     % (repo, fresh["number"], lane))
+            else:
+                _say("%s#%s: lane %s takes public repos only; back to the queue"
+                     % (repo, fresh["number"], lane))
             return False
         return not self._host_load_holds(lane) and self._claim(repo, lane, fresh)
 
@@ -6656,7 +6665,7 @@ class Station:
                            model: str, free: List[str]) -> Optional[str]:
         target = next((candidate for candidate in model_lanes(model)
                        if candidate in free and self._inbox_empty(candidate)
-                       and (not needs_public_repo(candidate, model) or self._public(repo))), None)
+                       and self._lane_may_read(candidate, repo, model)), None)
         number = int(issue["number"])
         ref = "%s#%d" % (repo, number)
         names = [name for name in _label_names(issue) if not name.startswith("lane:")]
@@ -9314,7 +9323,7 @@ class Station:
         serve."""
         slots = set(runners.runner_slots())
         eligible = [lane for lane in free if lane not in slots and self._inbox_empty(lane)
-                    and (not needs_public_repo(lane, "") or self._public(repo))]
+                    and self._lane_may_read(lane, repo, "")]
         credit = factory.CLAUDE + factory.ANTHROPIC
         return next((lane for lane in eligible if lane not in credit),
                     eligible[0] if eligible else None)
@@ -10586,11 +10595,53 @@ class Station:
             return False
         if model and not lane_takes_model(cand, model):
             return False
+        if confidential.is_confidential(repo):
+            return confidential.lane_may_read(cand, repo, private=True, model=model)
         if needs_public_repo(cand, model):
             if repo not in public:
                 public[repo] = self._public(repo)
             return public[repo]
         return True
+
+    def _lane_may_read(self, lane: str, repo: str, model: str = "") -> bool:
+        """Whether ``lane`` may read ``repo`` (confidential allowlist first,
+        then existing public/private rule)."""
+        if confidential.is_confidential(repo):
+            return confidential.lane_may_read(lane, repo, private=True, model=model)
+        if needs_public_repo(lane, model):
+            return self._public(repo)
+        return True
+
+    def _record_confidential_refusal(self, repo: str, issue: Dict[str, Any],
+                                     lane: str = "") -> None:
+        """Record a confidential-repo dispatch refusal once per ticket."""
+        number = int(issue["number"])
+        if confidential.CONFIDENTIAL_REFUSAL_PREFIX in str(issue.get("body") or ""):
+            return
+        if any(confidential.CONFIDENTIAL_REFUSAL_PREFIX in text
+               for text in self._status_texts(repo, number)):
+            return
+        self._routine(repo, number, confidential.refusal_line(lane))
+
+    def _repo_alias(self, repo: str) -> str:
+        """8-hex alias for a private or confidential repo, never its name."""
+        alias_path = os.path.join(self.s.home, "state", "incidents",
+                                  repo.replace("/", "_") + ".alias")
+        try:
+            with open(alias_path, encoding="utf-8") as fh:
+                saved = "".join(c for c in fh.read() if c in "0123456789abcdef")
+            if len(saved) == 8:
+                return saved
+        except OSError:
+            pass
+        try:
+            data = self.gh.rest("GET", "/repos/%s" % repo).data
+            repo_id = data.get("id") if isinstance(data, dict) else None
+            if isinstance(repo_id, int) and not isinstance(repo_id, bool) and repo_id > 0:
+                return incident_probe.repo_alias(repo_id)
+        except (GitHubError, RateLimited):
+            pass
+        return confidential.repo_alias_fallback(repo)
 
     def _public(self, repo: str) -> bool:
         try:
@@ -13137,8 +13188,9 @@ class Station:
         """The agent command for a repo; "" skips it. A repo that cannot be
         shown to be public counts as private."""
         if repo not in cache:
+            is_priv = confidential.is_confidential(repo) or not self._public(repo)
             cache[repo] = rewrite.command_for(
-                self.s.rewrite_cmd, self.s.rewrite_private_cmd, not self._public(repo))
+                self.s.rewrite_cmd, self.s.rewrite_private_cmd, is_priv, repo=repo)
         return cache[repo]
 
     def _rewrite_goal(self, key: str, repo: str, goal: int, rec: Dict[str, Any],
@@ -16135,10 +16187,51 @@ class Station:
                      or self._deferred()), _say, now=self.now)
         facts.unread = {**(facts.unread or {}), invariants.SCHEDULED_WORKFLOW_RED: unread}
 
+    def _brief_repo_model(self, path: str) -> Tuple[str, str]:
+        """(Repo, Model) headers from a finished brief, or ("", "") if unreadable."""
+        try:
+            with open(path, encoding="utf-8") as fh:
+                head = fh.read(4096)
+        except OSError:
+            return "", ""
+        return self._field(head, "Repo"), self._field(head, "Model")
+
+    def _runner_ledger_runs(self, aliases: Dict[str, str]) -> List[invariants.Run]:
+        """Recent cluster-runner ledger entries touching confidential repos."""
+        ledger_path = os.path.join(self.s.home, "state", "runners", "runs.json")
+        data = _read_json(ledger_path, {}, strict=False)
+        entries = data.get("runs") if isinstance(data, dict) else None
+        if not isinstance(entries, dict):
+            return []
+        out: List[invariants.Run] = []
+        for entry in entries.values():
+            if not isinstance(entry, dict):
+                continue
+            repo = str(entry.get("repo") or "").strip()
+            slot = str(entry.get("slot") or "").strip()
+            raw_at = entry.get("at")
+            if not repo or not slot or not confidential.is_confidential(repo):
+                continue
+            if entry.get("state") == "refused":
+                continue
+            if isinstance(raw_at, bool) or not isinstance(raw_at, (int, float)):
+                continue
+            at = float(raw_at)
+            if not 0 <= self.now - at <= invariants.DAY:
+                continue
+            if repo not in aliases:
+                aliases[repo] = self._repo_alias(repo)
+            out.append(invariants.Run(
+                slot, entry.get("state") == "done", at, "",
+                repo=repo, model=str(entry.get("model") or ""), alias=aliases[repo],
+                cluster_runner=True))
+        return out
+
     def _invariant_runs(self) -> List[invariants.Run]:
         """Each lane run that ended in the last day, timed by its log (the
         brief keeps the time it was written when it moves)."""
-        runs = []
+        runs: List[invariants.Run] = []
+        aliases: Dict[str, str] = {}
         for lane, kind, path, name in self._finished_briefs():
             log = os.path.join(self.s.home, "logs", lane, name + ".log")
             try:
@@ -16148,7 +16241,15 @@ class Station:
             if not 0 <= self.now - at <= invariants.DAY:
                 continue
             reason = self._failure_reason(lane, name) if kind == "failed" else ""
-            runs.append(invariants.Run(lane, kind == "done", at, reason))
+            repo, model = self._brief_repo_model(path)
+            alias = ""
+            if repo and confidential.is_confidential(repo):
+                if repo not in aliases:
+                    aliases[repo] = self._repo_alias(repo)
+                alias = aliases[repo]
+            runs.append(invariants.Run(lane, kind == "done", at, reason,
+                                       repo=repo, model=model, alias=alias))
+        runs.extend(self._runner_ledger_runs(aliases))
         return runs
 
     def _invariant_comments(self, homes: List[Tuple[str, Dict[str, Any]]]
@@ -16207,7 +16308,7 @@ class Station:
                 ref = self._invariant_ref(repo, int(issue["number"]))
                 if repo not in self._publics:
                     self._publics[repo] = self._public(repo)
-                out.append((ref, factory.lanes_for(not self._publics[repo])))
+                out.append((ref, factory.lanes_for(not self._publics[repo], repo)))
         return out
 
     def _invariant_headerless(self) -> List[invariants.Ref]:

@@ -15,9 +15,9 @@ import re
 import shlex
 import subprocess
 import time
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from . import brain, brain_hold, brief_check, labels, status, tickets
+from . import brain, brain_hold, brief_check, confidential, labels, status, tickets
 from .kinds import HUMAN_KINDS, refused_as_hold
 from .text import SECRET_RE, scrub_paths
 from .github import GitHub
@@ -48,10 +48,39 @@ NEEDS_BRAIN = "needs-brain"
 def _names(issue: Dict[str, Any]) -> List[str]:
     return [str(x.get("name") if isinstance(x, dict) else x) for x in issue.get("labels") or []]
 
-def command_for(public_cmd: str, private_cmd: str, private: bool) -> str:
+def _confidential_command(command: str, repo: str,
+                          env: Optional[Mapping[str, str]]) -> str:
+    """Filter a ``rewrite_agent.sh`` command down to providers on ``repo``'s
+    confidential allowlist; fails closed to ``""`` if none remain or if the
+    command's provider cannot be verified."""
+    if not command:
+        return ""
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return ""
+    if len(argv) != 3 or not argv[0].endswith("/rewrite_agent.sh"):
+        return ""
+    kept: List[str] = []
+    for entry in argv[2].split(","):
+        provider, separator, name = entry.partition("/")
+        if not separator or not name:
+            continue
+        if confidential.lane_may_read(provider, repo, private=True, model=entry, env=env):
+            kept.append(entry)
+    if not kept:
+        return ""
+    return shlex.join([argv[0], argv[1], ",".join(kept)])
+
+
+def command_for(public_cmd: str, private_cmd: str, private: bool,
+                repo: str = "", env: Optional[Mapping[str, str]] = None) -> str:
     """The agent command for a repo, or "" when the repo is skipped. A
     private repo only ever gets the private command: the public one may run a
-    provider that trains on prompts."""
+    provider that trains on prompts. A confidential repo keeps only providers
+    on its allowlist and fails closed."""
+    if repo and confidential.is_confidential(repo, env=env):
+        return _confidential_command(private_cmd.strip(), repo, env)
     command = (private_cmd if private else public_cmd).strip()
     if not private or not command:
         return command

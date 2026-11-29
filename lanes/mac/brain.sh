@@ -190,8 +190,21 @@ lane_running() {
 # with known usage before those with unknown fuel; when none can, LADDER_WHY
 # holds every rung's reason.
 ladder_open() {
-  local lane why="" known="" unknown=""
-  for lane in $LADDER; do
+  local lane why="" known="" unknown="" effective="$LADDER"
+  if [ -n "${LOOM_CONFIDENTIAL_REPOS:-}" ]; then
+    if ! effective="$(cd "$REPO_ROOT" && python3 -B -m bus.confidential brain-lanes \
+      --repos "${LOOM_REPOS:-}" --ladder "$LADDER")"; then
+      RUNGS=""
+      LADDER_WHY="confidential lane check failed"
+      return 1
+    fi
+    if [ -z "$effective" ]; then
+      RUNGS=""
+      LADDER_WHY="no brain lane is on the confidential allowlist"
+      return 1
+    fi
+  fi
+  for lane in $effective; do
     if ! rung_ready "$lane"; then
       why="${why:+$why; }$lane: $RUNG_WHY"
     elif [ "$RUNG_FUEL" = unknown ]; then
@@ -212,7 +225,8 @@ BRAIN_SETTINGS=(LOOM_REPOS LOOM_SWEEP_REPOS LOOM_STATUS_REPO LOOM_BRIEF_AUTHORS 
   LOOM_ASK_ANSWERERS LOOM_REPO_OWNERS LOOM_HOME LOOM_LEGACY_HUMAN_LABELS
   LOOM_BRAIN_SCOPE LOOM_BRAIN_HOLDER LOOM_REVIEW_CHECK LOOM_REVIEW_BOT LOOM_GOAL_CAP
   LOOM_UNVERIFIED_LIMIT LOOM_REPAIR_EPICS LOOM_MERGE_SETTLE_SECONDS LOOM_GITHUB_LOGIN
-  LOOM_SHADOW LOOM_SHADOW_REPOS LOOM_SHADOW_LEDGER)
+  LOOM_SHADOW LOOM_SHADOW_REPOS LOOM_SHADOW_LEDGER
+  LOOM_CONFIDENTIAL_REPOS LOOM_CONFIDENTIAL_LANES)
 
 # Shadow mode (bus/shadow.py, docs/BRAIN.md Shadow mode): the rung holds a
 # GitHub token, so its gh is a guard that asks python3 -m bus.shadow gh-guard
