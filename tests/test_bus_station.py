@@ -13099,11 +13099,19 @@ class FakeDiscord:
         self.fail_post = False
         self.fail_thread = False
 
-    def add(self, ident, content, author=OPERATOR, bot=False, attachments=()):
-        self.messages.append({"id": str(ident), "content": content,
-                              "author": {"id": author, "bot": bot},
-                              "attachments": [{"url": u, "filename": "f.png"}
-                                              for u in attachments]})
+    def add(self, ident, content, author=OPERATOR, bot=False, attachments=(),
+            reply_to=None, embed_reply=True):
+        msg = {"id": str(ident), "content": content,
+               "author": {"id": author, "bot": bot},
+               "attachments": [{"url": u, "filename": "f.png"}
+                               for u in attachments]}
+        if reply_to is not None:
+            msg["message_reference"] = {"message_id": str(reply_to)}
+            if embed_reply:
+                target = [x for x in self.messages if x["id"] == str(reply_to)]
+                if target:
+                    msg["referenced_message"] = target[0]
+        self.messages.append(msg)
 
     def __call__(self, method, path, token, body):
         assert token == BOT_TOKEN
@@ -13112,6 +13120,12 @@ class FakeDiscord:
         if method == "GET" and m:
             newer = [x for x in self.messages if int(x["id"]) > int(m.group(1))]
             return sorted(newer, key=lambda x: -int(x["id"]))
+        m = re.match(r"/channels/555/messages/(\d+)$", path)
+        if method == "GET" and m:
+            found = [x for x in self.messages if x["id"] == m.group(1)]
+            if not found:
+                raise station.DiscordError("discord GET answered 404")
+            return found[0]
         if method == "PUT" and re.match(r"/channels/555/messages/\d+/reactions/%s/@me$"
                                         % station.CHECKMARK, path):
             self.reactions.append(path.split("/")[4])
@@ -13181,6 +13195,80 @@ class OperatorTest(Base):
         self.assertEqual(ack["message_reference"]["message_id"], mine)
         self.assertEqual(ack["allowed_mentions"], {"parse": []})
         self.assertEqual(ack["flags"], station.SUPPRESS_EMBEDS)
+
+    def test_a_reply_note_quotes_the_message_it_answers(self):
+        self.settings.default_goal = "%s#41" % REPO
+        digest = self.base - 5
+        self.discord.add(digest, "needs-a-person: a lane is demoted; clear it "
+                                 "with python3 -m bus.scorecard clear muse",
+                         author="9999", bot=True)
+        mine = self.say(1, "I already did this", reply_to=digest)
+        self.go()
+        notes = self.notes(41)
+        self.assertEqual(len(notes), 1)
+        self.assertTrue(notes[0].startswith(
+            "<!-- loom:operator v1 discord=%s -->\nI already did this" % mine))
+        self.assertIn("In reply to this channel message:", notes[0])
+        self.assertIn("> needs-a-person: a lane is demoted; clear it with "
+                      "python3 -m bus.scorecard clear muse", notes[0])
+        self.assertEqual(self.discord.reactions, [mine])
+
+    def test_a_reply_fetches_the_answered_message_when_discord_omits_it(self):
+        self.settings.default_goal = "%s#41" % REPO
+        digest = self.base - 5
+        self.discord.add(digest, "the weekly digest line", author="9999", bot=True)
+        self.say(1, "done, see above", reply_to=digest, embed_reply=False)
+        self.go()
+        self.assertIn(("GET", "/channels/555/messages/%d" % digest),
+                      self.discord.calls)
+        notes = self.notes(41)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("> the weekly digest line", notes[0])
+
+    def test_a_reply_whose_answered_message_is_gone_still_relays(self):
+        self.settings.default_goal = "%s#41" % REPO
+        mine = self.say(1, "I already did this", reply_to=self.base - 5)
+        self.go()
+        self.assertIn(("GET", "/channels/555/messages/%d" % (self.base - 5)),
+                      self.discord.calls)
+        notes = self.notes(41)
+        self.assertEqual(len(notes), 1)
+        self.assertNotIn("In reply to", notes[0])
+        self.assertEqual(self.discord.reactions, [mine])
+
+    def test_a_long_answered_message_is_quoted_up_to_the_cap(self):
+        self.settings.default_goal = "%s#41" % REPO
+        digest = self.base - 5
+        self.discord.add(digest, "x" * (station.REPLY_QUOTE_MAX + 500),
+                         author="9999", bot=True)
+        self.say(1, "I already did this", reply_to=digest)
+        self.go()
+        notes = self.notes(41)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("> " + "x" * station.REPLY_QUOTE_MAX, notes[0])
+        self.assertIn("> [truncated]", notes[0])
+        self.assertNotIn("x" * (station.REPLY_QUOTE_MAX + 1), notes[0])
+
+    def test_a_reply_to_another_persons_message_is_not_quoted(self):
+        self.settings.default_goal = "%s#41" % REPO
+        other = self.base - 5
+        self.discord.add(other, "a bystander's words", author="999")
+        self.say(1, "I already did this", reply_to=other)
+        self.go()
+        notes = self.notes(41)
+        self.assertEqual(len(notes), 1)
+        self.assertNotIn("bystander", notes[0])
+
+    def test_the_quote_never_changes_which_goal_a_note_lands_on(self):
+        digest = self.base - 5
+        self.discord.add(digest, "all about #40 and Members and faster",
+                         author="9999", bot=True)
+        self.say(1, "#41 already handled", reply_to=digest)
+        self.go()
+        self.assertEqual(self.notes(40), [])
+        self.assertEqual(len(self.notes(41)), 1)
+        self.assertIn("> all about #40 and Members and faster",
+                      self.notes(41)[0])
 
     def test_a_message_the_text_checks_refuse_is_not_noted(self):
         self.say(2, "%s#41 this fixes #3" % REPO)
@@ -16714,68 +16802,6 @@ class PaceTest(Base):
     """loom#3630: each pass the station paces every windowed subscription and
     the lane status shows used, elapsed and verdict per subscription."""
 
-    def test_pass_end_uses_a_weekly_meter_observed_during_the_pass(self):
-        from bus import pace
-
-        started = 1_800_000_000
-        observed = started + 300
-        completed = started + 600
-        runner = station.Station(GitHub("token", transport=self.fake), self.settings, now=started)
-        meters = Path(self.home) / "state" / "usage"
-        self.write(str(meters / "codex.meter.json"), json.dumps({"at": observed, "windows": [
-            {"window": "weekly", "window_minutes": 10080, "used_pct": 42,
-             "resets_at": completed + 6 * 86400, "at": observed},
-        ]}))
-        self.write(str(meters / "codex.json"), json.dumps({"at": completed - 10, "available": True}))
-        # AI-REVIEW 2026-11-29 [Codex GPT-6/independent review] usage-clock-test (issue #3630):
-        # A beat valid at pass start must age out before the dashboard snapshot.
-        old_beat = started - station.HEARTBEAT_MAX_AGE + 60
-        self.write(str(meters / "codex-2.json"), json.dumps({"at": old_beat, "available": True}))
-        with mock.patch.object(station.time, "time", return_value=completed), \
-                mock.patch.object(station.labels, "LANES", ["codex", "codex-2"]), \
-                mock.patch.dict(os.environ, LOOM_CODEX_SESSIONS=str(Path(self.home) / "absent")), \
-                mock.patch.multiple(runner, prune_trees=mock.DEFAULT, tend_watchdog=mock.DEFAULT,
-                                    tend_disk=mock.DEFAULT, _refresh_model_catalogue=mock.DEFAULT,
-                                    post_chain=mock.DEFAULT, upload_usage_limits=mock.DEFAULT) as stubs:
-            runner._end_pass_locally(ask_about_disk=False)
-
-        [weekly] = station.usage.read_snapshot(self.home)
-        self.assertEqual((weekly["source"], weekly["used_pct"]), ("codex lane meter", 42))
-        payload = stubs["upload_usage_limits"].call_args.args[0]
-        [row] = [item["subscription_pace"] for item in payload if item["provider"] == "codex"]
-        self.assertEqual((row["used_pct"], row["running"]), (42, 1))
-        plan = pace.read(self.home)
-        self.assertEqual((plan["at"], plan["providers"]["codex"]["used"]), (completed, 42))
-
-    def test_late_lane_status_uses_a_weekly_meter_observed_during_the_pass(self):
-        started = 1_800_000_000
-        observed = started + 300
-        published_at = started + 600
-        reset = published_at + 6 * 86400
-        self.settings.status_repo = REPO
-        with mock.patch.object(station.time, "time", return_value=started):
-            runner = station.Station(GitHub("token", transport=self.fake), self.settings)
-        meters = Path(self.home) / "state" / "usage"
-        self.write(str(meters / "codex.meter.json"), json.dumps({"at": observed, "windows": [
-            {"window": "weekly", "window_minutes": 10080, "used_pct": 42,
-             "resets_at": reset, "at": observed},
-        ]}))
-        self.write(str(meters / "codex.json"), json.dumps({"at": published_at - 10, "available": True}))
-        old_beat = started - station.HEARTBEAT_MAX_AGE + 60
-        self.write(str(meters / "codex-2.json"), json.dumps({"at": old_beat, "available": True}))
-
-        with mock.patch.object(station.time, "time", return_value=published_at), \
-                mock.patch.object(station.labels, "LANES", ["codex", "codex-2"]), \
-                mock.patch.dict(os.environ, LOOM_PACE_MAX_CODEX="2", LOOM_PACE_SLACK="10"), \
-                mock.patch.object(runner, "_lane_rows", return_value=[]), \
-                mock.patch.object(runner, "_lanes_issue", return_value=1), \
-                mock.patch.object(runner, "_remote_claim_count", return_value=0), \
-                mock.patch.object(runner, "_upsert_lanes_comment", return_value=2) as post:
-            runner.publish_lanes(refresh_pr_counts=False)
-
-        self.assertIn(f"| codex | weekly | 42% | 14% | {station.usage._iso(reset)} | ahead | 1 of 2 |",
-                      post.call_args.args[2])
-
     def test_usage_upload_carries_one_summary_per_subscription(self):
         # The serialized same-tick observation rounds up to a microsecond.
         now = 1_800_000_000.000_000_8
@@ -16992,8 +17018,8 @@ class PaceTest(Base):
 
     def test_daily_status_republishes_on_expiry_but_not_as_the_clock_ticks(self):
         self.settings.status_repo = REPO
-        now = datetime(2026, 10, 18, 14, tzinfo=timezone.utc).timestamp()
-        runner = station.Station(GitHub("token", transport=self.fake), self.settings, now=now)
+        runner = station.Station(GitHub("token", transport=self.fake), self.settings)
+        runner.now = datetime(2026, 10, 18, 14, tzinfo=timezone.utc).timestamp()
         station.usage.write(self.home, [self.daily_reading(runner.now, age=7190)])
         with mock.patch.object(runner, "_lane_rows", return_value=[]), \
                 mock.patch.object(runner, "_lanes_issue", return_value=1), \

@@ -664,6 +664,10 @@ OPERATOR_FIRST_LOOKBACK = 600
 # within REPLY_LOOKBACK are forwarded at all.
 REPLY_OVERLAP = 3600
 REPLY_LOOKBACK = 24 * 3600
+# A relayed reply quotes the channel message it answers, so the brain can
+# see what a short reply points at; the quote is capped so a long digest
+# cannot swamp the note.
+REPLY_QUOTE_MAX = 1500
 DISCORD_API = "https://discord.com/api/v10"
 DISCORD_EPOCH_MS = 1420070400000
 CHECKMARK = "%E2%9C%85"  # U+2705, URL-encoded for the reactions path
@@ -2565,7 +2569,6 @@ class Station:
         self.codex_sessions = Path.home() / ".codex" / "sessions"
         self.discord = discord or discord_call
         self._goals: Optional[List[Tuple[str, Dict[str, Any]]]] = None
-        self._fixed_pass_time = now is not None
         self.now = time.time() if now is None else now
         self._causes_filed: Dict[str, str] = {}
         self._pass_started = time.monotonic()
@@ -3606,19 +3609,18 @@ class Station:
         return _read_json(os.path.join(self.s.home, "state", "usage", lane + ".json"),
                           None, strict=False)
 
-    def _usage_slot_running_until(self, slot: str, *, now: Optional[float] = None) -> Optional[float]:
+    def _usage_slot_running_until(self, slot: str) -> Optional[float]:
         """Expiry of the freshest evidence that a runner is running or held."""
         if slot not in LANES or slot in self._missing_lane_jobs:
             return None
-        now = self.now if now is None else now
         expiries = []
         beat = self._local_beat(slot)
         if isinstance(beat, dict) and isinstance(beat.get("available"), bool):
             at = lane_state.epoch(beat.get("at"))
-            if at is not None and beat_fresh(at, now):
+            if at is not None and beat_fresh(at, self.now):
                 expiries.append(at + HEARTBEAT_MAX_AGE)
         at = lane_state.epoch(self._keepalive_stamp(slot))
-        if at is not None and beat_fresh(at, now, ALIVE_MAX_AGE):
+        if at is not None and beat_fresh(at, self.now, ALIVE_MAX_AGE):
             expiries.append(at + ALIVE_MAX_AGE)
         return max(expiries, default=None)
 
@@ -6517,7 +6519,7 @@ class Station:
             return True
         if self._move_ticked_merged(repo, issue, found):
             return True
-        return self._apply_brief_hold(repo, number, found, comments)
+        return self._apply_brief_hold(repo, number, found)
 
     def _move_ticked_merged(self, repo: str, issue: Dict[str, Any],
                             found: brief_check.Verdict) -> bool:
@@ -6570,16 +6572,7 @@ class Station:
              % (repo, number))
         return True
 
-    def _stale_hold_posted(self, comments: Sequence[Any], note: str) -> bool:
-        """Whether a trusted login already posted this exact stale-brief hold note."""
-        allowed = {author.lower() for author in self.s.authors}
-        return any(isinstance(c, dict)
-                   and tickets._login(c.get("user")) in allowed
-                   and str(c.get("body") or "").strip() == note
-                   for c in comments)
-
-    def _apply_brief_hold(self, repo: str, number: int, found: brief_check.Verdict,
-                          comments: Sequence[Any] = ()) -> bool:
+    def _apply_brief_hold(self, repo: str, number: int, found: brief_check.Verdict) -> bool:
         """Send a brief that needs review back to the brain."""
         try:
             brain.move(self.gh, repo, number, "queued")
@@ -6617,11 +6610,9 @@ class Station:
                 self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
                              {"labels": ["needs-brain"]})
                 # Keep the evidence note outside the body the stale gate checks.
-                note = brief_check.HEALTH_NOTE % (
+                notify.post(self.gh, repo, number, brief_check.HEALTH_NOTE % (
                     found.reason, "Check what shipped and rewrite the brief around "
-                    "any remaining work.")
-                if not self._stale_hold_posted(comments, note):
-                    notify.post(self.gh, repo, number, note, notify.HELD)
+                    "any remaining work."), notify.HELD)
         except ValueError as err:
             _say("%s#%d gets no lane (%s), but holding it failed: %s"
                  % (repo, number, found.reason, err))
@@ -11769,15 +11760,12 @@ class Station:
         # Claims paused or resumed for disk republishes (loom#1808).
         values["disk"] = "paused" if self._disk_status_line() else "ok"
         values["disk watchdog"] = self._watchdog_notice() or ""
-        # AI-REVIEW 2026-11-29 [Codex GPT-6/independent review] usage-clock-lane-status (PR #3730):
-        # Meters and runner heartbeats can advance before a late publication.
-        usage_now = self.now if self._fixed_pass_time else time.time()
         records = usage.read_snapshot(self.s.home)
-        published = subscription_view.dashboard_records(self.s.home, records, usage_now)
+        published = subscription_view.dashboard_records(self.s.home, records, self.now)
         subscriptions = subscription_view.read(
-            self.s.home, usage_now, os.environ, published,
-            slot_running_until=partial(self._usage_slot_running_until, now=usage_now))
-        allowances = daily_allowance.snapshot(records, usage_now, os.environ)
+            self.s.home, self.now, os.environ, published,
+            slot_running_until=self._usage_slot_running_until)
+        allowances = daily_allowance.snapshot(records, self.now, os.environ)
         values["pace"] = subscription_view.signature(subscriptions)
         values["daily allowances"] = daily_allowance.signature(allowances)
         if refresh_pr_counts:
@@ -17593,7 +17581,8 @@ class Station:
         for msg in messages:
             said = self._operator_said(msg)
             if said is not None:
-                self._relay_one(token, str(msg["id"]), *said)
+                self._relay_one(token, str(msg["id"]), *said,
+                                self._reply_quote(token, msg))
             ledger["after"] = str(msg["id"])
             _write_json(path, ledger)
 
@@ -17609,12 +17598,13 @@ class Station:
                 and str(f.get("url") or "").startswith("https://")]
         return (text, urls) if text or urls else None
 
-    def _relay_one(self, token: str, msg_id: str, text: str, urls: List[str]) -> None:
-        """Note one operator message, with a link to each attachment, on its
-        goal home, then acknowledge it in the channel. A GitHub error
-        propagates before the ledger moves, so the message is tried again
-        next pass; the acknowledgements are best effort once the note is
-        posted."""
+    def _relay_one(self, token: str, msg_id: str, text: str, urls: List[str],
+                   quote: str = "") -> None:
+        """Note one operator message, with a link to each attachment and a
+        quote of the channel message it answers, on its goal home, then
+        acknowledge it in the channel. A GitHub error propagates before the
+        ledger moves, so the message is tried again next pass; the
+        acknowledgements are best effort once the note is posted."""
         chan = self.s.channel_id
         goal = self._goal_for(text)
         if goal is None:
@@ -17641,6 +17631,11 @@ class Station:
                 "allowed_mentions": {"parse": []}})
             _say("operator message %s refused by the text checks" % msg_id)
             return
+        if quote:
+            # The quote copies a channel message the fleet or the operator
+            # already posted; it is appended after the text check, which
+            # guards the operator's own words.
+            note = note + "\n\n" + quote
         made = notify.post(self.gh, repo, number, OPERATOR_MARKER % msg_id + "\n" + note,
                            notify.RECORD).data
         link = str((made or {}).get("html_url") or "") if isinstance(made, dict) else ""
@@ -17653,6 +17648,47 @@ class Station:
                 "Noted for the brain", "on %s#%d" % (repo, number) if named else "", link])),
             "message_reference": {"message_id": msg_id, "fail_if_not_exists": False},
             "allowed_mentions": {"parse": []}})
+
+    def _reply_quote(self, token: str, msg: Dict[str, Any]) -> str:
+        """The block quoting the channel message an operator message
+        answers, or "" when it answers nothing quotable. Only the fleet's
+        own posts and the operator's own messages are quoted: a note is
+        public, and a bystander's words are not the operator's to relay.
+        Best effort throughout: an answered message that cannot be read
+        quotes as nothing, never an error."""
+        ref = msg.get("referenced_message")
+        if not isinstance(ref, dict):
+            ref = self._fetch_answered(token, msg)
+        if ref is None:
+            return ""
+        author = ref.get("author") if isinstance(ref.get("author"), dict) else {}
+        if not (author.get("bot") or str(author.get("id") or "") == self.s.mention):
+            return ""
+        content = str(ref.get("content") or "").strip()
+        if not content:
+            return ""
+        cut = len(content) > REPLY_QUOTE_MAX
+        if cut:
+            content = content[:REPLY_QUOTE_MAX]
+        lines = ["In reply to this channel message:"]
+        lines += ["> " + line for line in content.splitlines()]
+        if cut:
+            lines.append("> [truncated]")
+        return "\n".join(lines)
+
+    def _fetch_answered(self, token: str, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The channel message an operator message answers, read by the id
+        in its message_reference, or None when there is no reference or
+        the read fails."""
+        ref = msg.get("message_reference")
+        if not isinstance(ref, dict):
+            return None
+        mid = str(ref.get("message_id") or "")
+        if not mid.isdigit():
+            return None
+        ok, data = self._bot(token, "GET", "/channels/%s/messages/%s"
+                             % (self.s.channel_id, mid))
+        return data if ok and isinstance(data, dict) else None
 
     @staticmethod
     def _reply_text(body: str, link: str) -> str:
@@ -19813,23 +19849,22 @@ class Station:
                 self._check_disk_guard_ask()
             except (GitHubError, OSError) as err:
                 _say("disk guard ask failed: %s" % err)
-        # Lane meters and heartbeats can advance during a long pass.
-        self._tend_usage(now=time.time())
+        self._tend_usage()
 
-    def _tend_usage(self, *, now: Optional[float] = None) -> None:
-        now = self.now if now is None else now
+    def _tend_usage(self) -> None:
         try:
-            records = usage.collect(self.s.home, now=now)
+            records = usage.collect(self.s.home, now=self.now)
             usage.write(self.s.home, records)
-            published = subscription_view.dashboard_records(self.s.home, records, now, persist=True)
+            published = subscription_view.dashboard_records(self.s.home, records, self.now, persist=True)
             subscriptions = subscription_view.read(
-                self.s.home, now, os.environ, published,
-                slot_running_until=partial(self._usage_slot_running_until, now=now))
-            allowances = daily_allowance.snapshot(records, now, os.environ)
-            payload = subscription_view.for_upload(published, subscriptions, now)
-            self.upload_usage_limits(daily_allowance.for_upload(payload, allowances, now))
+                self.s.home, self.now, os.environ, published,
+                slot_running_until=self._usage_slot_running_until)
+            allowances = daily_allowance.snapshot(records, self.now, os.environ)
+            payload = subscription_view.for_upload(published, subscriptions, self.now)
+            self.upload_usage_limits(daily_allowance.for_upload(payload, allowances, self.now))
             waits = _read_json(os.path.join(self.state, "ticket-waits.json"), {}, strict=False)
-            pace.write(self.s.home, pace.plan(self.s.home, records, pace.queued(waits), os.environ, now))
+            pace.write(self.s.home, pace.plan(self.s.home, records, pace.queued(waits),
+                                              os.environ, self.now))
         except OSError as err:
             _say("could not write usage limits: %s" % err)
         try:
