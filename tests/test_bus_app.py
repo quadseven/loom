@@ -258,6 +258,39 @@ class Token(unittest.TestCase):
         self.assertEqual((code, out), (0, "loom-brain[bot]\n"))
         self.assertEqual(self.minted, [("GET", "https://api.github.com/app")])
 
+    def git_identity(self, user):
+        def fake(method, url, headers, body):
+            self.minted.append((method, url))
+            if url.endswith("/access_tokens"):
+                return 201, {}, json.dumps({"token": "ghs_lanes_token",
+                                            "expires_at": "2099-01-01T00:00:00Z"}).encode()
+            if url.endswith("/app"):
+                return 200, {}, json.dumps({"slug": "loom-lanes"}).encode()
+            return 200, {}, json.dumps(user).encode()
+        env = {"LOOM_GITHUB_APP_ID": "124", "LOOM_GITHUB_APP_INSTALLATION_ID": "77",
+               "LOOM_GITHUB_APP_KEY_FILE": self.key}
+        with mock.patch.dict(os.environ, env, clear=True):
+            return run(["app", "git-identity"], app_transport=fake,
+                       app_sign=lambda data, key: b"sig")
+
+    def test_prints_the_apps_bot_login_and_noreply_email_for_lane_commits(self):
+        # loom#3616: GitHub links this email to the App's bot account.
+        code, out, err = self.git_identity({"id": 345, "login": "loom-lanes[bot]",
+                                            "type": "Bot"})
+        self.assertEqual((code, out), (0, "loom-lanes[bot]\n"
+                                          "345+loom-lanes[bot]@users.noreply.github.com\n"))
+        self.assertIn(("GET", "https://api.github.com/users/loom-lanes%5Bbot%5D"), self.minted)
+        self.assertNotIn(KEY_MARK, out + err)
+        self.assertNotIn("ghs_lanes_token", out + err)
+
+    def test_a_user_read_without_the_bot_account_prints_no_identity(self):
+        for user in ({"login": "loom-lanes[bot]"}, {"id": True, "login": "loom-lanes[bot]"},
+                     {"id": 345, "login": "someone-else"}, []):
+            with self.subTest(user=user):
+                code, out, err = self.git_identity(user)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("no bot account", err)
+
     def test_without_the_app_settings_it_prints_nothing_and_fails(self):
         with mock.patch("bus.github.token_from_env", side_effect=AssertionError("personal token read")):
             code, out, err = self.token({"GITHUB_TOKEN": "ghp_personal"})

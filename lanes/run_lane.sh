@@ -373,6 +373,32 @@ if [ -n "${LOOM_LANE_APPS:-}" ]; then
     unset LOOM_GITHUB_APP_KEY_FILE
   fi
 fi
+# A lane commit needs an author GitHub links to a login: the merge gate
+# refuses an unknown writer, and a host default such as loom-lane@local is one
+# (loom#3616). A lane LOOM_LANE_APPS does not map, whose author email is empty
+# or ends in @local, commits as its App's bot account instead.
+# LOOM_APP_IDENTITY_CMD, when set, prints the two lines (login, email) in place
+# of `python3 -m bus app git-identity`. A failed read changes nothing here: the
+# push step still refuses a commit whose author email ends in @local.
+lane_author_email="${GIT_AUTHOR_EMAIL:-$(git config --get user.email 2>/dev/null)}"
+if [ -z "${LANE_IDENTITY:-}" ] && [ -n "${LOOM_GITHUB_APP_ID:-}" ] &&
+   { [ -z "$lane_author_email" ] || [[ "$lane_author_email" == *@local ]]; }; then
+  if [ -n "${LOOM_APP_IDENTITY_CMD:-}" ]; then
+    APP_IDENTITY="$("$LOOM_APP_IDENTITY_CMD" 2>/dev/null)" || APP_IDENTITY=""
+  else
+    APP_IDENTITY="$(cd "$LOOM_ROOT" && timeout "$NET_TIMEOUT" python3 -B -m bus app git-identity 2>/dev/null)" ||
+      APP_IDENTITY=""
+  fi
+  APP_GIT_NAME="$(sed -n 1p <<< "$APP_IDENTITY")"
+  APP_GIT_EMAIL="$(sed -n 2p <<< "$APP_IDENTITY")"
+  if [[ "$APP_GIT_NAME" =~ ^[A-Za-z0-9-]+\[bot\]$ ]] &&
+     [[ "$APP_GIT_EMAIL" =~ ^[0-9]+\+[A-Za-z0-9-]+\[bot\]@users\.noreply\.github\.com$ ]]; then
+    export GIT_AUTHOR_NAME="$APP_GIT_NAME" GIT_COMMITTER_NAME="$APP_GIT_NAME" \
+      GIT_AUTHOR_EMAIL="$APP_GIT_EMAIL" GIT_COMMITTER_EMAIL="$APP_GIT_EMAIL"
+  else
+    echo "lane $SLOT: could not read the App's bot identity; commits keep the host author" >&2
+  fi
+fi
 # A lane writes only as its GitHub App (LOOM_GITHUB_APP_*, the Loom Lanes
 # App), never as the operator (loom#1142, loom#3083): lanes opened 58 pull
 # requests as the operator in a day. It clones over https, and each run mints
