@@ -20,6 +20,7 @@ import json
 import os
 import sys
 from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
+from urllib.parse import quote
 
 from . import lane_apps
 from .github import (APP_KEY_FILE, DEFAULT_API, AppToken, GitHub, GitHubError,
@@ -190,6 +191,33 @@ def print_login(out: TextIO, env: Optional[Dict[str, str]] = None,
     gh = GitHub(AppToken(found.app_id, found.installation_id, _key_reader(env), sign=sign),
                 transport=transport or urllib_transport)
     out.write("%s\n" % gh.app_login())
+    return 0
+
+
+def print_git_identity(out: TextIO, env: Optional[Dict[str, str]] = None,
+                       transport: Optional[Transport] = None,
+                       sign: Callable[[bytes, str], bytes] = openssl_sign) -> int:
+    """Print the git author of the App the LOOM_GITHUB_APP_* settings name:
+    its "<slug>[bot]" login, then "<id>+<slug>[bot]@users.noreply.github.com",
+    one per line, for run_lane.sh (loom#3616). GitHub links a commit with
+    that email to the App's bot account, so the merge gate can name the
+    writer; a host default such as loom-lane@local resolves to no login."""
+    env = os.environ if env is None else env
+    found = AppToken.from_env(env)
+    if found is None:
+        print("error: LOOM_GITHUB_APP_ID, LOOM_GITHUB_APP_INSTALLATION_ID and "
+              "LOOM_GITHUB_APP_KEY_SSM (or LOOM_GITHUB_APP_KEY_FILE) name no App",
+              file=sys.stderr)
+        return 2
+    gh = GitHub(AppToken(found.app_id, found.installation_id, _key_reader(env), sign=sign),
+                transport=transport or urllib_transport)
+    login = gh.app_login() or ""
+    user = gh.rest("GET", "/users/%s" % quote(login, safe="")).data
+    uid = user.get("id") if isinstance(user, dict) else None
+    if (isinstance(uid, bool) or not isinstance(uid, int) or uid <= 0
+            or str(user.get("login") or "").lower() != login.lower()):
+        raise GitHubError("GET /users/%s gave no bot account for the App" % login)
+    out.write("%s\n%d+%s@users.noreply.github.com\n" % (login, uid, login))
     return 0
 
 
