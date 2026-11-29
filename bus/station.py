@@ -664,6 +664,10 @@ OPERATOR_FIRST_LOOKBACK = 600
 # within REPLY_LOOKBACK are forwarded at all.
 REPLY_OVERLAP = 3600
 REPLY_LOOKBACK = 24 * 3600
+# A relayed reply quotes the channel message it answers, so the brain can
+# see what a short reply points at; the quote is capped so a long digest
+# cannot swamp the note.
+REPLY_QUOTE_MAX = 1500
 DISCORD_API = "https://discord.com/api/v10"
 DISCORD_EPOCH_MS = 1420070400000
 CHECKMARK = "%E2%9C%85"  # U+2705, URL-encoded for the reactions path
@@ -17593,7 +17597,8 @@ class Station:
         for msg in messages:
             said = self._operator_said(msg)
             if said is not None:
-                self._relay_one(token, str(msg["id"]), *said)
+                self._relay_one(token, str(msg["id"]), *said,
+                                self._reply_quote(token, msg))
             ledger["after"] = str(msg["id"])
             _write_json(path, ledger)
 
@@ -17609,12 +17614,13 @@ class Station:
                 and str(f.get("url") or "").startswith("https://")]
         return (text, urls) if text or urls else None
 
-    def _relay_one(self, token: str, msg_id: str, text: str, urls: List[str]) -> None:
-        """Note one operator message, with a link to each attachment, on its
-        goal home, then acknowledge it in the channel. A GitHub error
-        propagates before the ledger moves, so the message is tried again
-        next pass; the acknowledgements are best effort once the note is
-        posted."""
+    def _relay_one(self, token: str, msg_id: str, text: str, urls: List[str],
+                   quote: str = "") -> None:
+        """Note one operator message, with a link to each attachment and a
+        quote of the channel message it answers, on its goal home, then
+        acknowledge it in the channel. A GitHub error propagates before the
+        ledger moves, so the message is tried again next pass; the
+        acknowledgements are best effort once the note is posted."""
         chan = self.s.channel_id
         goal = self._goal_for(text)
         if goal is None:
@@ -17641,6 +17647,11 @@ class Station:
                 "allowed_mentions": {"parse": []}})
             _say("operator message %s refused by the text checks" % msg_id)
             return
+        if quote:
+            # The quote copies a channel message the fleet or the operator
+            # already posted; it is appended after the text check, which
+            # guards the operator's own words.
+            note = note + "\n\n" + quote
         made = notify.post(self.gh, repo, number, OPERATOR_MARKER % msg_id + "\n" + note,
                            notify.RECORD).data
         link = str((made or {}).get("html_url") or "") if isinstance(made, dict) else ""
@@ -17653,6 +17664,47 @@ class Station:
                 "Noted for the brain", "on %s#%d" % (repo, number) if named else "", link])),
             "message_reference": {"message_id": msg_id, "fail_if_not_exists": False},
             "allowed_mentions": {"parse": []}})
+
+    def _reply_quote(self, token: str, msg: Dict[str, Any]) -> str:
+        """The block quoting the channel message an operator message
+        answers, or "" when it answers nothing quotable. Only the fleet's
+        own posts and the operator's own messages are quoted: a note is
+        public, and a bystander's words are not the operator's to relay.
+        Best effort throughout: an answered message that cannot be read
+        quotes as nothing, never an error."""
+        ref = msg.get("referenced_message")
+        if not isinstance(ref, dict):
+            ref = self._fetch_answered(token, msg)
+        if ref is None:
+            return ""
+        author = ref.get("author") if isinstance(ref.get("author"), dict) else {}
+        if not (author.get("bot") or str(author.get("id") or "") == self.s.mention):
+            return ""
+        content = str(ref.get("content") or "").strip()
+        if not content:
+            return ""
+        cut = len(content) > REPLY_QUOTE_MAX
+        if cut:
+            content = content[:REPLY_QUOTE_MAX]
+        lines = ["In reply to this channel message:"]
+        lines += ["> " + line for line in content.splitlines()]
+        if cut:
+            lines.append("> [truncated]")
+        return "\n".join(lines)
+
+    def _fetch_answered(self, token: str, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The channel message an operator message answers, read by the id
+        in its message_reference, or None when there is no reference or
+        the read fails."""
+        ref = msg.get("message_reference")
+        if not isinstance(ref, dict):
+            return None
+        mid = str(ref.get("message_id") or "")
+        if not mid.isdigit():
+            return None
+        ok, data = self._bot(token, "GET", "/channels/%s/messages/%s"
+                             % (self.s.channel_id, mid))
+        return data if ok and isinstance(data, dict) else None
 
     @staticmethod
     def _reply_text(body: str, link: str) -> str:
