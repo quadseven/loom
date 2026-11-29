@@ -27,6 +27,10 @@ from . import tickets
 # How often one incident gets a base-check run, and how often the station
 # reads it and its comments again.
 PROBE_EVERY = 3600
+# How long a probe waits on a default-branch head the last probe failed on.
+# Not forever: the lane host can change under an unmoved head (a lane image
+# that gained the compiler the check needed), and one probe a day is cheap.
+SAME_HEAD_EVERY = 86400
 # The station's record of each held incident: when it was last read and
 # probed, when it opened, its last repeat, and when a probe last finished.
 LEDGER = "incident_probe.json"
