@@ -66,6 +66,26 @@ class SameBaseProbe(tbs.Base):
         self.assertEqual(self.probe_at("a" * 40, incident_probe.SAME_HEAD_EVERY + 60), [])
         self.assertEqual(len(self.briefs()), 1)
 
+    def test_a_restart_after_the_failed_probe_probes_within_the_hour(self):
+        # A new lane image restarts the pod under an unmoved head: the probe
+        # it failed on is stale, so the hourly cadence applies (loom#3757).
+        self.open_incident()
+        self.hold(12)
+        self.assertEqual(self.probe_at("a" * 40), [])
+        self.clear_briefs()
+        with mock.patch.object(incident_probe, "host_started", return_value=time.time() + 30):
+            self.assertEqual(self.probe_at("a" * 40, LATER), [])
+        self.assertEqual(len(self.briefs()), 1)
+
+    def test_a_host_started_before_the_failed_probe_keeps_the_day_wait(self):
+        self.open_incident()
+        self.hold(12)
+        self.assertEqual(self.probe_at("a" * 40), [])
+        self.clear_briefs()
+        with mock.patch.object(incident_probe, "host_started", return_value=time.time() - 3600):
+            self.assertEqual(self.probe_at("a" * 40, LATER), ["codex"])
+        self.assertEqual(self.briefs(), [])
+
     def test_a_head_read_that_fails_is_an_empty_head(self):
         runner = station.Station(tbs.GitHub("token", transport=self.fake), self.settings)
         with mock.patch.object(runner.gh, "rest", side_effect=GitHubError("boom")):
