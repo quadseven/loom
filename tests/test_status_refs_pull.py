@@ -47,6 +47,15 @@ class StatusTransport:
         return reply([] if method == "GET" else {})
 
 
+class MultiRepoRefsTransport(StatusTransport):
+    def __init__(self):
+        super().__init__()
+        self.pull = {"number": 6, "title": "Build fix", "state": "open", "draft": False,
+                     "user": {"login": AUTHORS[0]}, "body": "Refs #5\nRefs other-owner/other-repo#10",
+                     "head": {"ref": "muse/5-x", "sha": "head5"},
+                     "base": {"repo": {"full_name": REPO}}}
+
+
 class StatusRefsPullTest(unittest.TestCase):
     def test_status_lists_a_refs_pull_from_a_non_loom_branch_under_pull_requests(self):
         report = brain.status(
@@ -54,6 +63,14 @@ class StatusRefsPullTest(unittest.TestCase):
             env={"LOOM_BRIEF_AUTHORS": AUTHORS[0]}, authors=AUTHORS[:1])
         section = report.split("### Pull requests", 1)[1].split("\n###", 1)[0]
         self.assertIn("- #6 Build fix - blocked: ticket at loom:failed, not loom:pr", section)
+
+    def test_status_handles_multi_repo_refs_pull_request(self):
+        report = brain.status(
+            GitHub("token", transport=MultiRepoRefsTransport()), [REPO], REPO,
+            env={"LOOM_BRIEF_AUTHORS": AUTHORS[0]}, authors=AUTHORS[:1])
+        section = report.split("### Pull requests", 1)[1].split("\n###", 1)[0]
+        self.assertIn("- #6 Build fix - blocked: pull request head is not a loom branch", section)
+        self.assertNotIn("OtherRepoTicket", report)
 
 
 class StationRefsPullTest(Base):
