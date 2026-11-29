@@ -3605,18 +3605,19 @@ class Station:
         return _read_json(os.path.join(self.s.home, "state", "usage", lane + ".json"),
                           None, strict=False)
 
-    def _usage_slot_running_until(self, slot: str) -> Optional[float]:
+    def _usage_slot_running_until(self, slot: str, *, now: Optional[float] = None) -> Optional[float]:
         """Expiry of the freshest evidence that a runner is running or held."""
         if slot not in LANES or slot in self._missing_lane_jobs:
             return None
+        now = self.now if now is None else now
         expiries = []
         beat = self._local_beat(slot)
         if isinstance(beat, dict) and isinstance(beat.get("available"), bool):
             at = lane_state.epoch(beat.get("at"))
-            if at is not None and beat_fresh(at, self.now):
+            if at is not None and beat_fresh(at, now):
                 expiries.append(at + HEARTBEAT_MAX_AGE)
         at = lane_state.epoch(self._keepalive_stamp(slot))
-        if at is not None and beat_fresh(at, self.now, ALIVE_MAX_AGE):
+        if at is not None and beat_fresh(at, now, ALIVE_MAX_AGE):
             expiries.append(at + ALIVE_MAX_AGE)
         return max(expiries, default=None)
 
@@ -19797,22 +19798,23 @@ class Station:
                 self._check_disk_guard_ask()
             except (GitHubError, OSError) as err:
                 _say("disk guard ask failed: %s" % err)
-        self._tend_usage()
+        # Lane meters and heartbeats can advance during a long pass.
+        self._tend_usage(now=time.time())
 
-    def _tend_usage(self) -> None:
+    def _tend_usage(self, *, now: Optional[float] = None) -> None:
+        now = self.now if now is None else now
         try:
-            records = usage.collect(self.s.home, now=self.now)
+            records = usage.collect(self.s.home, now=now)
             usage.write(self.s.home, records)
-            published = subscription_view.dashboard_records(self.s.home, records, self.now, persist=True)
+            published = subscription_view.dashboard_records(self.s.home, records, now, persist=True)
             subscriptions = subscription_view.read(
-                self.s.home, self.now, os.environ, published,
-                slot_running_until=self._usage_slot_running_until)
-            allowances = daily_allowance.snapshot(records, self.now, os.environ)
-            payload = subscription_view.for_upload(published, subscriptions, self.now)
-            self.upload_usage_limits(daily_allowance.for_upload(payload, allowances, self.now))
+                self.s.home, now, os.environ, published,
+                slot_running_until=partial(self._usage_slot_running_until, now=now))
+            allowances = daily_allowance.snapshot(records, now, os.environ)
+            payload = subscription_view.for_upload(published, subscriptions, now)
+            self.upload_usage_limits(daily_allowance.for_upload(payload, allowances, now))
             waits = _read_json(os.path.join(self.state, "ticket-waits.json"), {}, strict=False)
-            pace.write(self.s.home, pace.plan(self.s.home, records, pace.queued(waits),
-                                              os.environ, self.now))
+            pace.write(self.s.home, pace.plan(self.s.home, records, pace.queued(waits), os.environ, now))
         except OSError as err:
             _say("could not write usage limits: %s" % err)
         try:
