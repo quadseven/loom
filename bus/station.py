@@ -16132,7 +16132,7 @@ class Station:
             self.gh, [repo for repo in self.s.repos if tickets.REPO_RE.fullmatch(repo)],
             state["scheduled_workflows"],
             lambda: (self._pass_counted() - read_start >= invariants.SCHEDULED_READ_MAX
-                     or self._deferred()), _say)
+                     or self._deferred()), _say, now=self.now)
         facts.unread = {**(facts.unread or {}), invariants.SCHEDULED_WORKFLOW_RED: unread}
 
     def _invariant_runs(self) -> List[invariants.Run]:
