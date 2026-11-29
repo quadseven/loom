@@ -8032,6 +8032,41 @@ class SilentLaneTest(Base):
         self.assertRegex(self.station()._runner_state("spark-4"),
                          r"^lock pid 999999 dead, keepalive stamp \d+ seconds old$")
 
+    def test_the_silent_line_names_the_runner_as_the_silence_was_read(self):
+        # loom#1281, 2026-11-28: "lane spark-7 held ... while silent for 54
+        # minutes; runner seen as: lock pid ... alive, keepalive stamp 0
+        # seconds old". The silence is read when the factory is built and the
+        # line is said after its steps ran, so a runner that came back in
+        # between was reported as alive at the very moment it was read as
+        # silent. The line says what the read saw, and what is there now when
+        # that differs.
+        st = self.station()
+        self.heartbeat("spark-4", age=54 * 60)
+        silent = st._silent_lanes()
+        self.assertIn("spark-4", silent)
+        lock = os.path.join(self.home, "run", "spark-4.lock")
+        os.makedirs(lock)
+        with open(os.path.join(lock, "pid"), "w") as fh:
+            fh.write(str(os.getpid()))
+        self.stamp_alive("spark-4", age=0)
+        ref = "%s#%d" % (REPO, 12)
+        with mock.patch("bus.station._say") as say:
+            st._record_silent({"spark-4": [(REPO, 12)]}, silent)
+        (line,) = [c.args[0] for c in say.call_args_list if "while silent" in c.args[0]]
+        self.assertTrue(line.startswith(
+            "lane spark-4 held %s while silent for 54 minutes; runner seen as: "
+            "no lock, no keepalive stamp" % ref), line)
+        self.assertIn("; by this line: lock pid %d alive, keepalive stamp" % os.getpid(), line)
+
+    def test_the_silent_line_says_the_runner_once_when_nothing_changed(self):
+        st = self.station()
+        self.heartbeat("spark-4", age=54 * 60)
+        silent = st._silent_lanes()
+        with mock.patch("bus.station._say") as say:
+            st._record_silent({"spark-4": [(REPO, 12)]}, silent)
+        (line,) = [c.args[0] for c in say.call_args_list if "while silent" in c.args[0]]
+        self.assertTrue(line.endswith("runner seen as: no lock, no keepalive stamp"), line)
+
     def test_the_lanes_found_holding_a_running_ticket_become_an_invariant_fact(self):
         st = self.station()
         st._record_silent({"codex": [(REPO, 12)]}, {"codex": 1860.0})
