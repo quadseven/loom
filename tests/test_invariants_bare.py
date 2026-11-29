@@ -27,7 +27,7 @@ NO_SETTLE_RULE = (
     "remote-silent", "silent-lane", "repeated-failure", "ticket-waiting", "untrusted-labeler",
     "roll-pin-off", "merged-not-shipped", "review-overdue", "guard-no-check",
     "guard-unreadable", "queued-ticket-no-headers", "incident-unprobed",
-    "scheduled-workflow-red")
+    "scheduled-workflow-red", "confidential-unlisted-lane")
 QUIET = T0 - invariants.CLEAR_AFTER - 60
 HELD = (("claim:someone",), ("needs:someone",), ("loom:human",), ("awaiting-live-check",),
         ("loom:running",), ("loom:pr",), ("loom:ready",), ("loom:merged",))
@@ -37,7 +37,8 @@ def kinds_in_source():
     with open(invariants.__file__, encoding="utf-8") as fh:
         text = fh.read()
     named = {"EPIC_OVER_CAP": invariants.EPIC_OVER_CAP,
-             "SCHEDULED_WORKFLOW_RED": invariants.SCHEDULED_WORKFLOW_RED}
+             "SCHEDULED_WORKFLOW_RED": invariants.SCHEDULED_WORKFLOW_RED,
+             "CONFIDENTIAL_UNLISTED_LANE": invariants.CONFIDENTIAL_UNLISTED_LANE}
     return (set(re.findall(r'Breach\("([a-z-]+)"', text))
             | {named[n] for n in re.findall(r"Breach\(\s*([A-Z_]+),", text)})
 
