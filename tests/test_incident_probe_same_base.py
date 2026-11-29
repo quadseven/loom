@@ -54,6 +54,18 @@ class SameBaseProbe(tbs.Base):
         self.assertEqual(self.probe_at("", 2 * LATER), [])
         self.assertEqual(len(self.briefs()), 1)
 
+    def test_the_same_head_is_probed_again_after_a_day(self):
+        # The lane host can change under an unmoved head (a new lane image
+        # with the compiler the check needed), so the wait is not forever.
+        self.open_incident()
+        self.hold(12)
+        self.assertEqual(self.probe_at("a" * 40), [])
+        self.clear_briefs()
+        self.assertEqual(self.probe_at("a" * 40, LATER), ["codex"])
+        self.assertEqual(self.briefs(), [])
+        self.assertEqual(self.probe_at("a" * 40, incident_probe.SAME_HEAD_EVERY + 60), [])
+        self.assertEqual(len(self.briefs()), 1)
+
     def test_a_head_read_that_fails_is_an_empty_head(self):
         runner = station.Station(tbs.GitHub("token", transport=self.fake), self.settings)
         with mock.patch.object(runner.gh, "rest", side_effect=GitHubError("boom")):
