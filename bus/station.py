@@ -9090,7 +9090,8 @@ class Station:
             # the lane host changed, so it waits a day there, not an hour.
             head = self._default_head(repo)
             if head and head == entry.get("base") and self._num(at) \
-                    and 0 <= self.now - at < incident_probe.SAME_HEAD_EVERY:
+                    and 0 <= self.now - at < incident_probe.SAME_HEAD_EVERY \
+                    and not self._lane_host_restarted_since(at):
                 continue
             lane = self._probe_lane(free, repo)
             if lane is None:
@@ -9106,6 +9107,13 @@ class Station:
                  % (lane, keys[0].rpartition("#")[0], ref))
         _write_json(path, ledger)
         return free
+
+    @staticmethod
+    def _lane_host_restarted_since(at: float) -> bool:
+        """True when the container started after `at`: a new lane image may
+        have fixed what the probe at `at` failed on (loom#3757)."""
+        started = incident_probe.host_started()
+        return started is not None and started > at
 
     def _default_commit(self, repo: str) -> Dict[str, Any]:
         """The head commit of the repo's default branch, {} when it cannot be read."""
