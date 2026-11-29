@@ -18,6 +18,18 @@ class UsageTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_the_spool_holds_the_upload_body_and_when_it_was_made(self):
+        path = usage.write_spool(self.home, [{"provider": "codex"}], 1_700_000_000)
+        self.assertEqual(path, os.path.join(self.home, "state", "usage", usage.SPOOL_FILE))
+        spool = json.loads(Path(path).read_text())
+        self.assertEqual(spool, {"written_at": "2023-11-14T22:13:20+00:00",
+                                 "readings": [{"provider": "codex"}]})
+        self.assertFalse(os.path.exists(path + ".tmp"))
+
+    def test_the_spool_is_not_taken_for_a_lane_heartbeat(self):
+        usage.write_spool(self.home, [{"at": 1_700_000_000}], 1_700_000_000)
+        self.assertIsNone(usage.newest_heartbeat(self.home))
+
     def test_codex_session_rate_limits_produce_five_hour_and_weekly_records(self):
         sessions = Path(self.home) / "sessions"
         sessions.mkdir()
