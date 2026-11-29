@@ -418,10 +418,19 @@ esac
 # prompt so the tick journal reports the unavailable reader (loom#3707).
 DIRECT_THREAD_CHANNEL="${LOOM_DIRECT_THREAD_CHANNEL:-116b0815-4938-4486-a5b6-e213f6a24d1f}"
 DIRECT_THREAD_EVENT="${LOOM_DIRECT_THREAD_EVENT:-4835ea7e5bd9abda0b1c28934e8e91d98ad4a417ef541737478e6f1275c5a70d}"
-DIRECT_THREAD_CMD="buzz messages thread --channel $DIRECT_THREAD_CHANNEL --event $DIRECT_THREAD_EVENT"
 DIRECT_THREAD_NOTE=""
 check_direct_thread() {
-  local out="" rc=0
+  local out="" rc=0 cmd
+  if [[ ! "$DIRECT_THREAD_CHANNEL" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]; then
+    out="LOOM_DIRECT_THREAD_CHANNEL must be a UUID"
+  elif [[ ! "$DIRECT_THREAD_EVENT" =~ ^[[:xdigit:]]{64}$ ]]; then
+    out="LOOM_DIRECT_THREAD_EVENT must be a 64-character hexadecimal event ID"
+  fi
+  if [ -n "$out" ]; then
+    say "direct-thread reader unavailable: $out"
+    DIRECT_THREAD_NOTE="Direct-thread reader unavailable before the tick: $out. Report this configuration error in the tick journal before continuing the rest of the tick."
+    return 0
+  fi
   if ! command -v buzz > /dev/null 2>&1; then
     out="buzz: command not found (not on PATH)"
     rc=127
@@ -437,8 +446,9 @@ check_direct_thread() {
   if [ "$rc" -ne 0 ]; then
     out="$(printf '%s' "$out" | tr '\r\n' '  ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' | head -c 300)"
     [ -n "$out" ] || out="exited with status $rc"
-    say "direct-thread reader unavailable: command \`$DIRECT_THREAD_CMD\` failed: $out"
-    DIRECT_THREAD_NOTE="Direct-thread reader unavailable before the tick: \`$DIRECT_THREAD_CMD\` failed with: $out. Report this exact command and error in the tick journal before continuing the rest of the tick."
+    cmd="buzz messages thread --channel $DIRECT_THREAD_CHANNEL --event $DIRECT_THREAD_EVENT"
+    say "direct-thread reader unavailable: command \`$cmd\` failed: $out"
+    DIRECT_THREAD_NOTE="Direct-thread reader unavailable before the tick: \`$cmd\` failed with: $out. Report this exact command and error in the tick journal before continuing the rest of the tick."
   fi
   return 0
 }

@@ -1071,6 +1071,23 @@ class BrainTickTest(unittest.TestCase):
         self.assertIn(err, claude[0])
         self.assertIn("tick journal", claude[0])
 
+    def test_malformed_direct_thread_ids_are_rejected_without_echoing_them(self):
+        for setting, value in (
+            ("LOOM_DIRECT_THREAD_CHANNEL", "invalid-channel-id"),
+            ("LOOM_DIRECT_THREAD_EVENT", "invalid-event-id"),
+        ):
+            with self.subTest(setting=setting):
+                self.log.unlink(missing_ok=True)
+                run, calls = self.tick(**{setting: value})
+                self.assertEqual(0, run.returncode)
+                self.assertFalse(any(call.startswith("buzz ") for call in calls))
+                log = (self.home / "logs" / "brain.log").read_text()
+                prompt, = self.agent_calls(calls, "claude")
+                for diagnostic in (log, prompt):
+                    self.assertIn(setting, diagnostic)
+                    self.assertNotIn(value, diagnostic)
+                self.assertIn("tick journal", prompt)
+
 
 
 # 2026-11-01T20:00:00Z, the top of an hour; Muse's slots are :10 and :40.
