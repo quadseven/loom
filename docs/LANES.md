@@ -1636,7 +1636,12 @@ with a Discord bot, at most every 30 seconds:
   followed by an `Attachments:` list with the link of each attached image or
   file, so the brain can open a screenshot (a message with only an
   attachment is noted too). Discord's attachment links expire after about a
-  day.
+  day. When the message is a reply to a channel message, the note also
+  quotes the answered message under an `In reply to this channel message:`
+  heading, capped at 1500 characters with a truncation marker, so a short
+  reply keeps the thing it points at. Only the fleet's own posts and the
+  operator's own messages are quoted, and an answered message that cannot
+  be read adds no quote.
   Messages from anyone else, bots included, are ignored. The goal is the one
   the message names: `owner/name#N` or `#N` of an open `loom:goal` issue in
   `LOOM_REPOS`, else a word of four or more letters found in one goal title
