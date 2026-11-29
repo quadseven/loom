@@ -8391,6 +8391,24 @@ exit %d
         self.assertEqual(calls, ["%s|python install --no-config --no-bin --no-cache 3.13 3.12"
                                  % (shared / "python")])
 
+    def test_the_pythons_the_contract_names_are_installed(self):
+        # A check that runs a subdirectory's tests under `uv run --python
+        # 3.9` declares that Python nowhere the tree is read (zippie's
+        # bond-agent tests, 2026-11-29): with downloads off every base check
+        # exited 2 on "No interpreter found for Python 3.9".
+        result, shared, calls = self.check_uv_prepare(
+            "example/repo", contract_check=(
+                "uvx ruff check . && (cd sub && uv run --with pytest --python 3.9 python -m pytest)"
+                " && uvx --python=3.11 ty check && uv run --python $(id) x"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, ["%s|python install --no-config --no-bin --no-cache 3.9 3.11"
+                                 % (shared / "python")])
+        # A named Python already installed is not asked for again.
+        _, _, calls = self.check_uv_prepare(
+            "example/other", contract_check="uv run --python 3.9 pytest",
+            installed=("cpython-3.9.25-linux-x86_64-gnu",))
+        self.assertEqual(calls, [])
+
     def test_a_baseline_python_already_installed_is_not_installed_again(self):
         _, shared, calls = self.check_uv_prepare(
             "example/repo", pythons="3.12 3.13 3.14.1",

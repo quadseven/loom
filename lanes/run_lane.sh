@@ -3524,6 +3524,13 @@ check_uv_prepare() {
     [ -n "$req" ] && [[ "$req" =~ $spec_re ]] && reqs+=("$req")
   fi
   read -r -a baseline <<< "${LOOM_CHECK_PYTHONS-3.12 3.13 3.14}"
+  # The versions the contract itself names (`uv run --python 3.9` in a
+  # subdirectory whose pyproject the tree read never sees), plain versions
+  # only, whatever LOOM_CHECK_PYTHONS says.
+  while IFS= read -r req; do
+    baseline+=("${req##*[= ]}")
+  done < <(printf '%s\n%s\n' "${C_SETUP:-}" "${C_CHECK:-}" |
+           grep -oE -- '--python[= ]+[0-9]+(\.[0-9]+){0,2}([^0-9.]|$)' | sed -E 's/[^0-9.]$//')
   for req in ${baseline[@]+"${baseline[@]}"}; do
     if ! [[ "$req" =~ $ver_re ]]; then
       printf 'contract_run: ignoring LOOM_CHECK_PYTHONS entry [%s]: not a version\n' "$req" >> "$LOG"
