@@ -106,6 +106,19 @@ printf 'gh %s\\n' "$*" >> "$FAKE_LOG"
 exit 0
 """
 
+FAKE_BUZZ = """#!/usr/bin/env bash
+printf 'buzz %s\\n' "$*" >> "$FAKE_LOG"
+[ -z "${FAKE_BUZZ_OUT:-}" ] || printf '%s\\n' "$FAKE_BUZZ_OUT"
+[ -z "${FAKE_BUZZ_ERR:-}" ] || printf '%s\\n' "$FAKE_BUZZ_ERR" >&2
+exit "${FAKE_BUZZ_EXIT:-0}"
+"""
+
+DIRECT_THREAD_CMD = (
+    "buzz messages thread "
+    "--channel 116b0815-4938-4486-a5b6-e213f6a24d1f "
+    "--event 4835ea7e5bd9abda0b1c28934e8e91d98ad4a417ef541737478e6f1275c5a70d"
+)
+
 # Fake sandbox-exec: saves the profile, drops "-p PROFILE" and runs the
 # command unsandboxed.
 FAKE_SANDBOX = """#!/usr/bin/env bash
@@ -146,7 +159,7 @@ class BrainTickTest(unittest.TestCase):
         bin_dir.mkdir()
         self.log = self.tmp / "calls.log"
         self.profile = self.tmp / "profile.sb"
-        fakes = [("python3", FAKE_PYTHON), ("gh", FAKE_GH),
+        fakes = [("python3", FAKE_PYTHON), ("gh", FAKE_GH), ("buzz", FAKE_BUZZ),
                  ("sandbox-exec", FAKE_SANDBOX.replace("@PROFILE@", shlex.quote(str(self.profile)))),
                  ("opencode", FAKE_OPENCODE.replace("@LOG@", shlex.quote(str(self.log))))]
         fakes += [(n, FAKE_AGENT % {"name": n, "var": n.upper()}) for n in AGENTS]
@@ -996,6 +1009,67 @@ class BrainTickTest(unittest.TestCase):
         claude = [c for c in calls if c.startswith("claude ")][0]
         self.assertIn("--model claude-sonnet-5-5", claude)
         self.assertIn("stop within 15 minutes; you are cut off at 20", claude)
+
+    def _path_without_buzz(self):
+        bin_dir = self.tmp / "bin"
+        parts = [str(bin_dir)]
+        for entry in os.environ.get("PATH", "").split(":"):
+            if entry and not (Path(entry) / "buzz").exists():
+                parts.append(entry)
+        return ":".join(parts)
+
+    def test_the_scheduled_tick_runs_the_documented_direct_thread_reader(self):
+        run, calls = self.tick()
+        self.assertEqual(0, run.returncode)
+        self.assertIn(DIRECT_THREAD_CMD, calls)
+        buzz_idx = calls.index(DIRECT_THREAD_CMD)
+        claude_idx = next(i for i, c in enumerate(calls) if c.startswith("claude "))
+        self.assertLess(buzz_idx, claude_idx)
+        claude = self.agent_calls(calls, "claude")[0]
+        self.assertNotIn("Direct-thread reader unavailable", claude)
+        log = (self.home / "logs" / "brain.log").read_text()
+        self.assertNotIn("direct-thread reader unavailable", log)
+        # Also found when buzz lives only in $HOME/.local/bin, not initial PATH.
+        (self.tmp / "bin" / "buzz").unlink()
+        local_bin = self.tmp / ".local" / "bin"
+        local_bin.mkdir(parents=True)
+        local_buzz = local_bin / "buzz"
+        local_buzz.write_text(FAKE_BUZZ)
+        local_buzz.chmod(0o755)
+        self.log.unlink()
+        run, calls = self.tick(PATH=self._path_without_buzz())
+        self.assertEqual(0, run.returncode)
+        self.assertIn(DIRECT_THREAD_CMD, calls)
+        self.assertNotIn("Direct-thread reader unavailable",
+                         self.agent_calls(calls, "claude")[0])
+
+    def test_an_absent_direct_thread_reader_is_reported_in_the_journal_prompt_and_log(self):
+        (self.tmp / "bin" / "buzz").unlink()
+        run, calls = self.tick(PATH=self._path_without_buzz())
+        self.assertEqual(0, run.returncode)
+        log = (self.home / "logs" / "brain.log").read_text()
+        self.assertIn("direct-thread reader unavailable", log)
+        self.assertIn(DIRECT_THREAD_CMD, log)
+        self.assertIn("buzz: command not found", log)
+        claude = self.agent_calls(calls, "claude")
+        self.assertEqual(1, len(claude))
+        self.assertIn(DIRECT_THREAD_CMD, claude[0])
+        self.assertIn("buzz: command not found", claude[0])
+        self.assertIn("tick journal", claude[0])
+
+    def test_a_failing_direct_thread_reader_reports_exact_command_and_error(self):
+        err = "permission denied: channel access required"
+        run, calls = self.tick(FAKE_BUZZ_EXIT="1", FAKE_BUZZ_ERR=err)
+        self.assertEqual(0, run.returncode)
+        log = (self.home / "logs" / "brain.log").read_text()
+        self.assertIn("direct-thread reader unavailable", log)
+        self.assertIn(DIRECT_THREAD_CMD, log)
+        self.assertIn(err, log)
+        claude = self.agent_calls(calls, "claude")
+        self.assertEqual(1, len(claude))
+        self.assertIn(DIRECT_THREAD_CMD, claude[0])
+        self.assertIn(err, claude[0])
+        self.assertIn("tick journal", claude[0])
 
 
 

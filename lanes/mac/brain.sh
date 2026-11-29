@@ -412,6 +412,38 @@ close an issue, approve a pull request, or add ready-to-land by any route \
 record what they would do; a move to loom:shipped is a state fact and is sent." ;;
 esac
 
+# Step 0 (docs/MUSE.md): verify that the scheduled environment can run the
+# documented direct-thread reader before continuing the tick. When buzz is
+# absent or fails, log the exact command and error and pass them into the
+# prompt so the tick journal reports the unavailable reader (loom#3707).
+DIRECT_THREAD_CHANNEL="${LOOM_DIRECT_THREAD_CHANNEL:-116b0815-4938-4486-a5b6-e213f6a24d1f}"
+DIRECT_THREAD_EVENT="${LOOM_DIRECT_THREAD_EVENT:-4835ea7e5bd9abda0b1c28934e8e91d98ad4a417ef541737478e6f1275c5a70d}"
+DIRECT_THREAD_CMD="buzz messages thread --channel $DIRECT_THREAD_CHANNEL --event $DIRECT_THREAD_EVENT"
+DIRECT_THREAD_NOTE=""
+check_direct_thread() {
+  local out="" rc=0
+  if ! command -v buzz > /dev/null 2>&1; then
+    out="buzz: command not found (not on PATH)"
+    rc=127
+  elif command -v timeout > /dev/null 2>&1; then
+    out="$(timeout "${LOOM_NET_TIMEOUT:-30}" buzz messages thread \
+      --channel "$DIRECT_THREAD_CHANNEL" \
+      --event "$DIRECT_THREAD_EVENT" 2>&1)" || rc=$?
+  else
+    out="$(buzz messages thread \
+      --channel "$DIRECT_THREAD_CHANNEL" \
+      --event "$DIRECT_THREAD_EVENT" 2>&1)" || rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
+    out="$(printf '%s' "$out" | tr '\r\n' '  ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' | head -c 300)"
+    [ -n "$out" ] || out="exited with status $rc"
+    say "direct-thread reader unavailable: command \`$DIRECT_THREAD_CMD\` failed: $out"
+    DIRECT_THREAD_NOTE="Direct-thread reader unavailable before the tick: \`$DIRECT_THREAD_CMD\` failed with: $out. Report this exact command and error in the tick journal before continuing the rest of the tick."
+  fi
+  return 0
+}
+check_direct_thread
+
 PROMPT="You are the Loom brain for one tick. Follow $WORK/loom/docs/MUSE.md, \
 with these differences: the checkout is already up to date, and the tick lock \
 is already held for you as holder $HOLDER by the wrapper, so skip the lock and unlock steps \
@@ -436,6 +468,9 @@ issue's watchers with a new comment; evidence whose blocker kind has no issue \
 of exactly that kind goes to the goal home's journal, never the closest \
 issue. This replaces the 15-minute limit in MUSE.md: stop within \
 $((TICK_MINUTES - 5)) minutes; you are cut off at $TICK_MINUTES. Write American English spelling: enroll, color, behavior, canceled, organize, not enrol, colour, behaviour, cancelled, organise. $SHADOW_LINE"
+if [ -n "$DIRECT_THREAD_NOTE" ]; then
+  PROMPT="$PROMPT $DIRECT_THREAD_NOTE"
+fi
 if [ "$SCOPE" = live ]; then
   PROMPT="$PROMPT Muse does the GitHub steps, ships and rolls, and reads \
 live data through REST APIs, but has no cluster or database access. Do what \
