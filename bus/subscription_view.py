@@ -9,14 +9,16 @@ from . import labels, model_pick, pace, usage
 
 
 SUBSCRIPTIONS = frozenset(("agy", "codex", "copilot", "opencode-go"))
+# The two extra slots use the second subscription, as documented in labels.
+_SHARED_SUBSCRIPTIONS = {"claude-3": "claude-2", "claude-4": "claude-2"}
 _WINDOW = re.compile(r"[a-z0-9-]{1,24}", re.ASCII)
 
 
 def _subscription_groups():
     grouped = usage._provider_groups(labels.LANES)
     groups = {provider: slots for provider, slots in grouped.items() if provider in SUBSCRIPTIONS}
-    # Claude's numbered slots are separate subscriptions with their own meters.
-    groups.update({slot: [slot] for slot in grouped.get("claude", [])})
+    for slot in grouped.get("claude", []):
+        groups.setdefault(_SHARED_SUBSCRIPTIONS.get(slot, slot), []).append(slot)
     return groups
 
 
@@ -25,8 +27,10 @@ def _longest(records, providers):
     for record in records:
         provider = record.get("provider")
         window = record.get("window")
-        if (not isinstance(provider, str) or provider not in providers
-                or not isinstance(window, str) or not _WINDOW.fullmatch(window)):
+        if not isinstance(provider, str) or not isinstance(window, str) or not _WINDOW.fullmatch(window):
+            continue
+        provider = _SHARED_SUBSCRIPTIONS.get(provider, provider)
+        if provider not in providers:
             continue
         if (provider == "opencode-go" and record.get("window_minutes") is None
                 and window in model_pick.PACED):
@@ -112,8 +116,9 @@ def read(home, now, env, records=None, *, slot_running_until: Callable[[str], Op
         separate_account = labels.base_lane(provider) == "claude"
         record = readings.get(provider, {})
         reported = record.get("lanes")
-        slots = [slot for slot in configured if slot in reported] if isinstance(reported, list) else []
-        slots = slots or configured
+        slots = configured
+        if not separate_account and isinstance(reported, list):
+            slots = [slot for slot in configured if slot in reported] or configured
         expiries = [until for slot in slots if (until := slot_running_until(slot)) is not None]
         running_until = min(expiries, default=now + usage.HEARTBEAT_FRESH)
         row = {"provider": provider, "window": record.get("window"),

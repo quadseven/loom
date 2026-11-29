@@ -17161,6 +17161,57 @@ class PaceTest(Base):
                 self.assertEqual({row["provider"] for row in local_rows}, {"claude"})
                 self.assertEqual(local_rows[0]["lanes"], ["claude", "claude-2"])
 
+    def test_usage_groups_shared_subscription_slots_in_both_surfaces(self):
+        from dashboard import usage as usage_page
+
+        now = 1_800_000_000.0
+        runner = station.Station(GitHub("token", transport=self.fake), self.settings, now=now)
+        state = Path(self.home) / "state" / "usage"
+        samples = (
+            ("claude", "weekly", 10080, 3, 35),
+            ("claude-2", "weekly", 10080, 17, 60),
+            ("claude-3", "weekly", 10080, 42, 15),
+            ("claude-4", "five-hour", 300, 90, 1),
+        )
+        for slot, window, minutes, used, age in samples:
+            (state / f"{slot}.meter.json").write_text(json.dumps({
+                "at": now - age, "source": "test meter", "windows": [{
+                    "window": window, "window_minutes": minutes, "used_pct": used,
+                    "resets_at": now + minutes * 30,
+                }],
+            }))
+        running = {"claude-3": now + 600, "claude-4": now + 600}
+        with mock.patch.object(station.labels, "LANES", [slot for slot, *_ in samples]), \
+                mock.patch.object(runner, "_usage_slot_running_until",
+                                  side_effect=lambda slot, **_: running.get(slot)), \
+                mock.patch.object(runner, "_refresh_model_catalogue"), \
+                mock.patch.object(runner, "post_chain"), \
+                mock.patch.object(runner, "upload_usage_limits") as upload:
+            table = runner._lanes_body([]).split("| subscription | window |")[1]
+            runner._tend_usage()
+
+        self.assertIn("| claude | weekly | 3% |", table)
+        shared = next(line for line in table.splitlines() if line.startswith("| claude-2 |"))
+        self.assertIn("| weekly | 42% |", shared)
+        self.assertTrue(shared.endswith("| 2 of 3 |"))
+        self.assertNotIn("| claude-3 |", table)
+        self.assertNotIn("| claude-4 |", table)
+
+        store = usage_page.Store()
+        payload = upload.call_args.args[0]
+        old_rows = [row for row in payload if row["provider"] in ("claude-3", "claude-4")]
+        store.upload([{**row, "subscription_pace": {"provider": row["provider"]}} for row in old_rows])
+        store.upload(payload)
+        rows = store.snapshot()["readings"]
+        self.assertEqual(
+            {row["provider"] for row in rows if row["provider"].startswith("claude")},
+            {slot for slot, *_ in samples},
+        )
+        subscriptions = dict(usage_page.build(rows, datetime.fromtimestamp(now, timezone.utc))["subscriptions"])
+        self.assertEqual(set(subscriptions), {"claude", "claude-2"})
+        self.assertIn("42% used", subscriptions["claude-2"])
+        self.assertIn("2 of 3 slots running", subscriptions["claude-2"])
+
     def test_usage_upload_remembers_the_limit_of_an_account_without_a_meter(self):
         now = 1_800_000_000.0
         runner = station.Station(GitHub("token", transport=self.fake), self.settings, now=now)
