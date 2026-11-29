@@ -1294,7 +1294,12 @@ def _pull_request_line(gh: GitHub, repo: str, pr: Dict[str, Any],
     """Build one status line, including brain and goal-home blockers."""
     node = data["prs"].get(int(pr["number"]))
     line = _status_pr_line(gh, repo, pr, node, bot, check)
-    ticket = _safe_ticket_association(repo, pr)
+    try:
+        ticket = _ticket_association(repo, pr)
+    except ValueError as err:
+        ticket = None
+        if isinstance(err, OtherRepoTicket) and str(err) == "ticket references span multiple repositories":
+            line = _add_blocker(line, "ticket references span multiple repositories")
     line = _docs_criterion_override(gh, repo, ticket, line)
     stacked = _stacked_base_blocker(gh, repo, pr, str(data.get("trunk") or ""), ticket)
     if stacked:
