@@ -6810,7 +6810,7 @@ def _loom_head_ok(repo: str, pr: Dict[str, Any], details: Dict[str, Any],
     rule merge and status share for the head branch."""
     head_ref = str((pr.get("head") or {}).get("ref") or details.get("headRefName") or "")
     trusted_lane_head = (
-        _ticket_association(repo, pr) is not None
+        _safe_ticket_association(repo, pr) is not None
         and _pr_author(pr).lower() in {a.lower() for a in trusted_authors(env)})
     return head_ref.startswith("loom/") or trusted_lane_head
 
