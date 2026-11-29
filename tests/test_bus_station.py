@@ -13619,6 +13619,32 @@ class TranscriptUploadTest(Base):
         self.assertNotIn("usage snapshot upload failed", out)
         pause.assert_called_once_with(station.USAGE_RETRY_PAUSE)
 
+    def _spool(self):
+        with open(station.usage.spool_path(self.settings.home), encoding="utf-8") as stream:
+            return json.load(stream)
+
+    def test_the_snapshot_is_spooled_on_disk_without_a_dashboard_url(self):
+        # The cluster station cannot reach the dashboard (its lanes share its
+        # network), so a relay in a pod of its own uploads the spool.
+        self.settings.transcript_url = ""
+        self.usage()
+        self.assertEqual(getattr(self, "usage_sent", []), [])
+        spool = self._spool()
+        self.assertEqual(spool["readings"], [{"lane": "codex"}])
+        self.assertIsNotNone(station.usage._parse(spool["written_at"]))
+        self.assertEqual(self.reads, 0)
+
+    def test_the_snapshot_is_spooled_and_still_sent_with_a_dashboard_url(self):
+        self.usage()
+        self.assertEqual(self.usage_sent, [[{"lane": "codex"}]])
+        self.assertEqual(self._spool()["readings"], [{"lane": "codex"}])
+
+    def test_a_spool_that_cannot_be_written_still_sends_the_snapshot(self):
+        with mock.patch.object(station.usage, "write_spool", side_effect=OSError("disk full")):
+            out, _ = self.usage()
+        self.assertIn("could not spool the usage snapshot: OSError", out)
+        self.assertEqual(self.usage_sent, [[{"lane": "codex"}]])
+
     def test_a_usage_snapshot_that_fails_twice_says_why_without_the_token(self):
         self.fail = 2
         out, _ = self.usage()
