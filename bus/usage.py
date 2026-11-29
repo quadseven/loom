@@ -712,6 +712,32 @@ def write(home: str, records: List[Dict[str, Any]]) -> str:
     return path
 
 
+# The snapshot the station uploads (POST /api/usage), kept on its own disk on
+# every pass. In the cluster the station cannot reach the dashboard: its lane
+# containers share its network, and the dashboard is one of their must-stay-
+# closed egress probes (infra#7853). A relay in a pod of its own reads this
+# file and uploads it (infra#7591). Host-local: state/usage/ stays a file under
+# every state backend (bus/state_store.py HOST_LOCAL_PREFIXES).
+SPOOL_FILE = "dashboard-upload.json"
+
+
+def spool_path(home: str) -> str:
+    return os.path.join(home, "state", "usage", SPOOL_FILE)
+
+
+def write_spool(home: str, readings: List[Dict[str, Any]], now: float) -> str:
+    """Replace the spool with this pass's upload body and the time it was made."""
+    path = spool_path(home)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as stream:
+        json.dump({"written_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+                   "readings": readings}, stream)
+        stream.write("\n")
+    os.replace(tmp, path)
+    return path
+
+
 def read_snapshot(home: str) -> List[Dict[str, Any]]:
     try:
         rows = json.loads((Path(home) / "state" / "usage" / "limits.json").read_text(encoding="utf-8"))
@@ -803,7 +829,8 @@ def newest_heartbeat(home: str) -> Optional[float]:
     """The newest lane heartbeat time under home, or None."""
     newest = None
     for path in (Path(home) / "state" / "usage").glob("*.json"):
-        if path.name.endswith((".provider-limit.json", ".last-limit.json")) or path.name == "limits.json":
+        if (path.name.endswith((".provider-limit.json", ".last-limit.json"))
+                or path.name in ("limits.json", SPOOL_FILE)):
             continue
         try:
             beat = json.loads(path.read_text())
