@@ -16714,6 +16714,39 @@ class PaceTest(Base):
     """loom#3630: each pass the station paces every windowed subscription and
     the lane status shows used, elapsed and verdict per subscription."""
 
+    def test_pass_end_uses_a_weekly_meter_observed_during_the_pass(self):
+        from bus import pace
+
+        started = 1_800_000_000
+        observed = started + 300
+        completed = started + 600
+        runner = station.Station(GitHub("token", transport=self.fake), self.settings, now=started)
+        meters = Path(self.home) / "state" / "usage"
+        self.write(str(meters / "codex.meter.json"), json.dumps({"at": observed, "windows": [
+            {"window": "weekly", "window_minutes": 10080, "used_pct": 42,
+             "resets_at": completed + 6 * 86400, "at": observed},
+        ]}))
+        self.write(str(meters / "codex.json"), json.dumps({"at": completed - 10, "available": True}))
+        # AI-REVIEW 2026-11-29 [Codex GPT-6/independent review] usage-clock-test (issue #3630):
+        # A beat valid at pass start must age out before the dashboard snapshot.
+        old_beat = started - station.HEARTBEAT_MAX_AGE + 60
+        self.write(str(meters / "codex-2.json"), json.dumps({"at": old_beat, "available": True}))
+        with mock.patch.object(station.time, "time", return_value=completed), \
+                mock.patch.object(station.labels, "LANES", ["codex", "codex-2"]), \
+                mock.patch.dict(os.environ, LOOM_CODEX_SESSIONS=str(Path(self.home) / "absent")), \
+                mock.patch.multiple(runner, prune_trees=mock.DEFAULT, tend_watchdog=mock.DEFAULT,
+                                    tend_disk=mock.DEFAULT, _refresh_model_catalogue=mock.DEFAULT,
+                                    post_chain=mock.DEFAULT, upload_usage_limits=mock.DEFAULT) as stubs:
+            runner._end_pass_locally(ask_about_disk=False)
+
+        [weekly] = station.usage.read_snapshot(self.home)
+        self.assertEqual((weekly["source"], weekly["used_pct"]), ("codex lane meter", 42))
+        payload = stubs["upload_usage_limits"].call_args.args[0]
+        [row] = [item["subscription_pace"] for item in payload if item["provider"] == "codex"]
+        self.assertEqual((row["used_pct"], row["running"]), (42, 1))
+        plan = pace.read(self.home)
+        self.assertEqual((plan["at"], plan["providers"]["codex"]["used"]), (completed, 42))
+
     def test_usage_upload_carries_one_summary_per_subscription(self):
         # The serialized same-tick observation rounds up to a microsecond.
         now = 1_800_000_000.000_000_8

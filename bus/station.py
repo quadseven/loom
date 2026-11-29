@@ -3605,18 +3605,19 @@ class Station:
         return _read_json(os.path.join(self.s.home, "state", "usage", lane + ".json"),
                           None, strict=False)
 
-    def _usage_slot_running_until(self, slot: str) -> Optional[float]:
+    def _usage_slot_running_until(self, slot: str, *, now: Optional[float] = None) -> Optional[float]:
         """Expiry of the freshest evidence that a runner is running or held."""
         if slot not in LANES or slot in self._missing_lane_jobs:
             return None
+        now = self.now if now is None else now
         expiries = []
         beat = self._local_beat(slot)
         if isinstance(beat, dict) and isinstance(beat.get("available"), bool):
             at = lane_state.epoch(beat.get("at"))
-            if at is not None and beat_fresh(at, self.now):
+            if at is not None and beat_fresh(at, now):
                 expiries.append(at + HEARTBEAT_MAX_AGE)
         at = lane_state.epoch(self._keepalive_stamp(slot))
-        if at is not None and beat_fresh(at, self.now, ALIVE_MAX_AGE):
+        if at is not None and beat_fresh(at, now, ALIVE_MAX_AGE):
             expiries.append(at + ALIVE_MAX_AGE)
         return max(expiries, default=None)
 
@@ -6515,7 +6516,7 @@ class Station:
             return True
         if self._move_ticked_merged(repo, issue, found):
             return True
-        return self._apply_brief_hold(repo, number, found)
+        return self._apply_brief_hold(repo, number, found, comments)
 
     def _move_ticked_merged(self, repo: str, issue: Dict[str, Any],
                             found: brief_check.Verdict) -> bool:
@@ -6568,7 +6569,16 @@ class Station:
              % (repo, number))
         return True
 
-    def _apply_brief_hold(self, repo: str, number: int, found: brief_check.Verdict) -> bool:
+    def _stale_hold_posted(self, comments: Sequence[Any], note: str) -> bool:
+        """Whether a trusted login already posted this exact stale-brief hold note."""
+        allowed = {author.lower() for author in self.s.authors}
+        return any(isinstance(c, dict)
+                   and tickets._login(c.get("user")) in allowed
+                   and str(c.get("body") or "").strip() == note
+                   for c in comments)
+
+    def _apply_brief_hold(self, repo: str, number: int, found: brief_check.Verdict,
+                          comments: Sequence[Any] = ()) -> bool:
         """Send a brief that needs review back to the brain."""
         try:
             brain.move(self.gh, repo, number, "queued")
@@ -6606,9 +6616,11 @@ class Station:
                 self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
                              {"labels": ["needs-brain"]})
                 # Keep the evidence note outside the body the stale gate checks.
-                notify.post(self.gh, repo, number, brief_check.HEALTH_NOTE % (
+                note = brief_check.HEALTH_NOTE % (
                     found.reason, "Check what shipped and rewrite the brief around "
-                    "any remaining work."), notify.HELD)
+                    "any remaining work.")
+                if not self._stale_hold_posted(comments, note):
+                    notify.post(self.gh, repo, number, note, notify.HELD)
         except ValueError as err:
             _say("%s#%d gets no lane (%s), but holding it failed: %s"
                  % (repo, number, found.reason, err))
@@ -19797,22 +19809,23 @@ class Station:
                 self._check_disk_guard_ask()
             except (GitHubError, OSError) as err:
                 _say("disk guard ask failed: %s" % err)
-        self._tend_usage()
+        # Lane meters and heartbeats can advance during a long pass.
+        self._tend_usage(now=time.time())
 
-    def _tend_usage(self) -> None:
+    def _tend_usage(self, *, now: Optional[float] = None) -> None:
+        now = self.now if now is None else now
         try:
-            records = usage.collect(self.s.home, now=self.now)
+            records = usage.collect(self.s.home, now=now)
             usage.write(self.s.home, records)
-            published = subscription_view.dashboard_records(self.s.home, records, self.now, persist=True)
+            published = subscription_view.dashboard_records(self.s.home, records, now, persist=True)
             subscriptions = subscription_view.read(
-                self.s.home, self.now, os.environ, published,
-                slot_running_until=self._usage_slot_running_until)
-            allowances = daily_allowance.snapshot(records, self.now, os.environ)
-            payload = subscription_view.for_upload(published, subscriptions, self.now)
-            self.upload_usage_limits(daily_allowance.for_upload(payload, allowances, self.now))
+                self.s.home, now, os.environ, published,
+                slot_running_until=partial(self._usage_slot_running_until, now=now))
+            allowances = daily_allowance.snapshot(records, now, os.environ)
+            payload = subscription_view.for_upload(published, subscriptions, now)
+            self.upload_usage_limits(daily_allowance.for_upload(payload, allowances, now))
             waits = _read_json(os.path.join(self.state, "ticket-waits.json"), {}, strict=False)
-            pace.write(self.s.home, pace.plan(self.s.home, records, pace.queued(waits),
-                                              os.environ, self.now))
+            pace.write(self.s.home, pace.plan(self.s.home, records, pace.queued(waits), os.environ, now))
         except OSError as err:
             _say("could not write usage limits: %s" % err)
         try:
