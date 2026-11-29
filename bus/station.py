@@ -9080,9 +9080,11 @@ class Station:
             repo = keys[0].rpartition("#")[0]
             if repo in probed:
                 continue
-            # A probe on the head the last one failed on can only fail again.
+            # A probe on the head the last one failed on fails again unless
+            # the lane host changed, so it waits a day there, not an hour.
             head = self._default_head(repo)
-            if head and head == entry.get("base"):
+            if head and head == entry.get("base") and self._num(at) \
+                    and 0 <= self.now - at < incident_probe.SAME_HEAD_EVERY:
                 continue
             lane = self._probe_lane(free, repo)
             if lane is None:
