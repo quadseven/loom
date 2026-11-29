@@ -16747,6 +16747,35 @@ class PaceTest(Base):
         plan = pace.read(self.home)
         self.assertEqual((plan["at"], plan["providers"]["codex"]["used"]), (completed, 42))
 
+    def test_late_lane_status_uses_a_weekly_meter_observed_during_the_pass(self):
+        started = 1_800_000_000
+        observed = started + 300
+        published_at = started + 600
+        reset = published_at + 6 * 86400
+        self.settings.status_repo = REPO
+        with mock.patch.object(station.time, "time", return_value=started):
+            runner = station.Station(GitHub("token", transport=self.fake), self.settings)
+        meters = Path(self.home) / "state" / "usage"
+        self.write(str(meters / "codex.meter.json"), json.dumps({"at": observed, "windows": [
+            {"window": "weekly", "window_minutes": 10080, "used_pct": 42,
+             "resets_at": reset, "at": observed},
+        ]}))
+        self.write(str(meters / "codex.json"), json.dumps({"at": published_at - 10, "available": True}))
+        old_beat = started - station.HEARTBEAT_MAX_AGE + 60
+        self.write(str(meters / "codex-2.json"), json.dumps({"at": old_beat, "available": True}))
+
+        with mock.patch.object(station.time, "time", return_value=published_at), \
+                mock.patch.object(station.labels, "LANES", ["codex", "codex-2"]), \
+                mock.patch.dict(os.environ, LOOM_PACE_MAX_CODEX="2", LOOM_PACE_SLACK="10"), \
+                mock.patch.object(runner, "_lane_rows", return_value=[]), \
+                mock.patch.object(runner, "_lanes_issue", return_value=1), \
+                mock.patch.object(runner, "_remote_claim_count", return_value=0), \
+                mock.patch.object(runner, "_upsert_lanes_comment", return_value=2) as post:
+            runner.publish_lanes(refresh_pr_counts=False)
+
+        self.assertIn(f"| codex | weekly | 42% | 14% | {station.usage._iso(reset)} | ahead | 1 of 2 |",
+                      post.call_args.args[2])
+
     def test_usage_upload_carries_one_summary_per_subscription(self):
         # The serialized same-tick observation rounds up to a microsecond.
         now = 1_800_000_000.000_000_8
@@ -16963,8 +16992,8 @@ class PaceTest(Base):
 
     def test_daily_status_republishes_on_expiry_but_not_as_the_clock_ticks(self):
         self.settings.status_repo = REPO
-        runner = station.Station(GitHub("token", transport=self.fake), self.settings)
-        runner.now = datetime(2026, 10, 18, 14, tzinfo=timezone.utc).timestamp()
+        now = datetime(2026, 10, 18, 14, tzinfo=timezone.utc).timestamp()
+        runner = station.Station(GitHub("token", transport=self.fake), self.settings, now=now)
         station.usage.write(self.home, [self.daily_reading(runner.now, age=7190)])
         with mock.patch.object(runner, "_lane_rows", return_value=[]), \
                 mock.patch.object(runner, "_lanes_issue", return_value=1), \
