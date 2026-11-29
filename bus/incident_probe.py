@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import calendar
 import hashlib
+import os
 import re
 import sys
 import time
@@ -34,6 +35,25 @@ SAME_HEAD_EVERY = 86400
 # The station's record of each held incident: when it was last read and
 # probed, when it opened, its last repeat, and when a probe last finished.
 LEDGER = "incident_probe.json"
+
+
+def host_started(proc: str = "/proc") -> Optional[float]:
+    """When this container's PID 1 started, as epoch seconds, or None.
+
+    The station and its lanes share a pod, so a new lane image restarts
+    PID 1: a failed probe older than this start ran on a lane host that may
+    have changed (loom#3757). Read from /proc/stat btime plus the start
+    ticks in /proc/1/stat; None where /proc cannot be read (a Mac host).
+    """
+    try:
+        with open(os.path.join(proc, "stat"), encoding="ascii") as fh:
+            btime = next(int(line.split()[1]) for line in fh if line.startswith("btime "))
+        with open(os.path.join(proc, "1", "stat"), encoding="ascii") as fh:
+            fields = fh.read().rsplit(")", 1)[1].split()
+        ticks = int(fields[19])  # field 22, starttime; fields after ")" begin at 3
+        return btime + ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, StopIteration, IndexError):
+        return None
 INCIDENT_MARKER = "<!-- loom:factory-incident v1 -->"
 # The runner's running count on an open incident (lanes/run_lane.sh).
 REPEAT_MARKER = "<!-- loom:incident-repeat v1 -->"
