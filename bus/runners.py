@@ -549,7 +549,8 @@ class Runners:
                          % type(err).__name__)
             return
         repo = brief_field(brief, "Repo")
-        if not repo or not self.public(repo):
+        from . import confidential
+        if not repo or confidential.is_confidential(repo) or not self.public(repo):
             self._refuse(ledger, entry, "runner slots take public repos only, and %s is not one"
                          % (repo or "the brief's repo"))
             return

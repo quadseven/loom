@@ -19,7 +19,7 @@ from . import runners
 from .github import (GitHub, GitHubError, RateLimited, ShadowHeld, _next_link, _utc, auth_from_env,
                      rest_login, unreadable)
 from . import already_done, audit, change_class, close_audit, closing, criteria_gate, handoff, hunt_plan, journal, live_check_due, lock, merge_effect, notify, pr_repair, proof, quiet, stale_claims, sweep, text, ticket_move, tickets
-from . import answer, ci_facts, ci_gap, comment_findings, decision_claim, fixrounds, history, hold_boxes, human_claims, hunk_overlap, issue_reads, landing, merge_tier, merge_verdict, naming, operator_hold, per_repo, rebuttal, shadow
+from . import answer, ci_facts, ci_gap, comment_findings, confidential, decision_claim, fixrounds, history, hold_boxes, human_claims, hunk_overlap, issue_reads, landing, merge_tier, merge_verdict, naming, operator_hold, per_repo, rebuttal, shadow
 from .merge_verdict import by_bot, head_commit as _head_commit
 from .status import (add as add_status_event, is_status as is_status_comment,
                      parse as parse_status_events, resort as resort_events,
@@ -4472,6 +4472,9 @@ def brief(gh: GitHub, repo: str, epic: Optional[int], title: str, body: str,
         # A forbidden model is written as its stand-in (tickets.allowed_model).
         model = tickets.allowed_model(model)
     _check_brief_args(title, body, lane, model, base)
+    if (lane is not None and confidential.is_confidential(repo, env=env)
+            and not confidential.lane_may_read(lane, repo, private=True, model=model or "", env=env)):
+        raise ValueError("lane %s is not on the confidential allowlist for %s" % (lane, repo))
     _check_laneable(body)
     if not_before is not None and not tickets.NOT_BEFORE_RE.fullmatch(not_before):
         raise ValueError("not-before is not a UTC time like 2026-10-13T17:00:00Z")
@@ -5742,6 +5745,10 @@ def move(gh: GitHub, repo: str, number: int, state: str,
                          % (number, owner))
     if state == "queued" and lane in REMOTE_LANES:
         _check_remote_queue(gh, repo, number, issue, lane)
+    if (lane is not None and state in ("queued", "briefed")
+            and confidential.is_confidential(repo)
+            and not confidential.lane_may_read(lane, repo, private=True, model=model or "")):
+        raise ValueError("lane %s is not on the confidential allowlist for %s" % (lane, repo))
     if lane is not None and state == "briefed":
         from .station import model_lanes
         body = str(issue.get("body") or "").split("\n\n", 1)[0]
@@ -8023,6 +8030,9 @@ def fix(gh: GitHub, repo: str, number: int, ticket: Tuple[str, int], notes: str,
         raise ValueError("unknown lane")
     if lane is not None and lane in REMOTE_LANES:
         raise ValueError("remote lane %s only works with --to queued" % lane)
+    if (lane is not None and (confidential.is_confidential(repo) or confidential.is_confidential(ticket[0]))
+            and not confidential.lane_may_read(lane, ticket[0], private=True, model=model or "")):
+        raise ValueError("lane %s is not on the confidential allowlist for %s" % (lane, ticket[0]))
     _check_model(model)
     _check_written_text(notes)
     _check_decision_claim(gh, ticket[0], ticket[1], notes)
@@ -9773,8 +9783,12 @@ def escalate(gh: GitHub, repo: str, number: int, notes: str = "",
 
     def rung_lanes(n: int) -> Tuple[str, ...]:
         """The rung's lanes that take this repo: a public-only lane (agy)
-        never takes a private repo's work. Unreadable counts as private."""
-        lanes = factory.CLIMB[n - 1][0]
+        never takes a private repo's work, and a confidential repo keeps only
+        its allowlist. Unreadable counts as private."""
+        lanes, rung_model = factory.CLIMB[n - 1]
+        if confidential.is_confidential(repo):
+            return tuple(lane for lane in lanes
+                         if confidential.lane_may_read(lane, repo, private=True, model=rung_model))
         if any(lane in factory.PUBLIC_ONLY for lane in lanes):
             if not private:
                 data = gh.rest("GET", "/repos/%s" % repo).data

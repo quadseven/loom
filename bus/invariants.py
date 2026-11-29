@@ -52,6 +52,7 @@ from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Se
 
 from . import brain
 from . import closing
+from . import confidential
 from . import journal
 from . import naming
 from . import notify
@@ -323,6 +324,10 @@ class Run(NamedTuple):
     done: bool
     at: float
     reason: str
+    repo: str = ""
+    model: str = ""
+    alias: str = ""
+    cluster_runner: bool = False
 
 
 class Check(NamedTuple):
@@ -1470,6 +1475,44 @@ def scheduled_workflow_red(f: Facts) -> List[Breach]:
     return out
 
 
+CONFIDENTIAL_UNLISTED_LANE = "confidential-unlisted-lane"
+
+
+def confidential_unlisted_lane(f: Facts) -> List[Breach]:
+    """An unlisted or unconditionally refused lane touched a confidential repo.
+    Files an alias-only breach so the confidential repo name never reaches a
+    public issue."""
+    if f.runs is None:
+        return []
+    seen: Dict[Tuple[str, str], Run] = {}
+    for r in f.runs:
+        if not r.repo or not confidential.is_confidential(r.repo):
+            continue
+        if not r.cluster_runner and confidential.lane_may_read(r.lane, r.repo, private=True, model=r.model):
+            continue
+        alias = r.alias or confidential.repo_alias_fallback(r.repo)
+        key = (alias, r.lane)
+        prev = seen.get(key)
+        if prev is None or r.at > prev.at:
+            seen[key] = r
+    out: List[Breach] = []
+    for (alias, lane), r in sorted(seen.items()):
+        where = "private repo %s" % alias
+        subject = "%s/%s" % (where, lane)
+        title = "unlisted lane %s touched confidential repo %s" % (lane, alias)
+        evidence = (
+            "Lane: %s" % lane,
+            "Repo: %s" % where,
+            "Model: %s" % (r.model or "unspecified"),
+            "At: %s" % utc(r.at),
+            "An unlisted lane touched a confidential repo; check LOOM_CONFIDENTIAL_REPOS "
+            "and LOOM_CONFIDENTIAL_LANES.",
+        )
+        out.append(Breach(CONFIDENTIAL_UNLISTED_LANE, subject, title, evidence, r.at,
+                          where=where))
+    return out
+
+
 INVARIANTS: Tuple[Callable[[Facts], List[Breach]], ...] = (
     brain_failing, brain_silent, marker_cadence, lane_no_success, lane_failing_streak,
     lane_held,
@@ -1477,7 +1520,8 @@ INVARIANTS: Tuple[Callable[[Facts], List[Breach]], ...] = (
     epic_title_shared, plan_check_failed, lane_pr_stalled, remote_silent, silent_lane, gate_hold,
     repeated_failure, ticket_waiting,
     untrusted_labeler, roll_pin_off, merged_not_shipped, review_overdue, guard_no_check,
-    guard_unreadable, queued_ticket_no_headers, incident_unprobed, scheduled_workflow_red)
+    guard_unreadable, queued_ticket_no_headers, incident_unprobed, scheduled_workflow_red,
+    confidential_unlisted_lane)
 
 
 def check(facts: Facts, say: Say,

@@ -41,6 +41,10 @@ decision_peer() {
     *) return 1 ;;
   esac
   [[ "$peer" =~ ^(claude/claude|codex/gpt)-[A-Za-z0-9._-]+$ ]] || return 1
+  if [ -n "${LOOM_CONFIDENTIAL_REPOS:-}" ] && [ -n "${REPO:-}" ]; then
+    (cd "$LOOM_ROOT" && python3 -EsB -m bus.confidential allowed \
+      --repo "$REPO" --lane "${peer%%/*}" --model "$peer") || return 1
+  fi
   printf '%s\n' "$peer"
 }
 
