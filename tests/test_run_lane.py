@@ -8403,6 +8403,12 @@ exit %d
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls, ["%s|python install --no-config --no-bin --no-cache 3.9 3.11"
                                  % (shared / "python")])
+        # At most the first 5 unique versions a contract names.
+        _, shared, calls = self.check_uv_prepare(
+            "example/many", contract_check=" && ".join(
+                "uv run --python 3.%d x" % n for n in (9, 9, 10, 11, 12, 13, 14, 15)))
+        self.assertEqual(calls, ["%s|python install --no-config --no-bin --no-cache 3.9 3.10 3.11 3.12 3.13"
+                                 % (shared / "python")])
         # A named Python already installed is not asked for again.
         _, _, calls = self.check_uv_prepare(
             "example/other", contract_check="uv run --python 3.9 pytest",
