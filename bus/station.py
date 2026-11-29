@@ -2565,6 +2565,7 @@ class Station:
         self.codex_sessions = Path.home() / ".codex" / "sessions"
         self.discord = discord or discord_call
         self._goals: Optional[List[Tuple[str, Dict[str, Any]]]] = None
+        self._fixed_pass_time = now is not None
         self.now = time.time() if now is None else now
         self._causes_filed: Dict[str, str] = {}
         self._pass_started = time.monotonic()
@@ -11768,12 +11769,15 @@ class Station:
         # Claims paused or resumed for disk republishes (loom#1808).
         values["disk"] = "paused" if self._disk_status_line() else "ok"
         values["disk watchdog"] = self._watchdog_notice() or ""
+        # AI-REVIEW 2026-11-29 [Codex GPT-6/independent review] usage-clock-lane-status (PR #3730):
+        # Meters and runner heartbeats can advance before a late publication.
+        usage_now = self.now if self._fixed_pass_time else time.time()
         records = usage.read_snapshot(self.s.home)
-        published = subscription_view.dashboard_records(self.s.home, records, self.now)
+        published = subscription_view.dashboard_records(self.s.home, records, usage_now)
         subscriptions = subscription_view.read(
-            self.s.home, self.now, os.environ, published,
-            slot_running_until=self._usage_slot_running_until)
-        allowances = daily_allowance.snapshot(records, self.now, os.environ)
+            self.s.home, usage_now, os.environ, published,
+            slot_running_until=partial(self._usage_slot_running_until, now=usage_now))
+        allowances = daily_allowance.snapshot(records, usage_now, os.environ)
         values["pace"] = subscription_view.signature(subscriptions)
         values["daily allowances"] = daily_allowance.signature(allowances)
         if refresh_pr_counts:
