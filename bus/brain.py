@@ -1296,7 +1296,7 @@ def _pull_request_line(gh: GitHub, repo: str, pr: Dict[str, Any],
     line = _status_pr_line(gh, repo, pr, node, bot, check)
     try:
         ticket = _ticket_association(repo, pr)
-    except OtherRepoTicket as err:
+    except ValueError as err:
         ticket = None
         line = _add_blocker(line, str(err))
     line = _docs_criterion_override(gh, repo, ticket, line)
