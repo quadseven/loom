@@ -1296,7 +1296,7 @@ def _pull_request_line(gh: GitHub, repo: str, pr: Dict[str, Any],
     line = _status_pr_line(gh, repo, pr, node, bot, check)
     try:
         ticket = _ticket_association(repo, pr)
-    except ValueError as err:
+    except InvalidTicketAssociation as err:
         ticket = None
         line = _add_blocker(line, str(err))
     line = _docs_criterion_override(gh, repo, ticket, line)
@@ -7795,7 +7795,11 @@ _BARE_TICKET_REF = re.compile(r"^Refs #([0-9]+)[ \t]*$", re.M)
 _BRANCH_TICKET = re.compile(r"^loom/([0-9]+)(?:-[A-Za-z0-9._/-]+)?$")
 
 
-class OtherRepoTicket(ValueError):
+class InvalidTicketAssociation(ValueError):
+    """The pull request's ticket references cannot identify one local ticket."""
+
+
+class OtherRepoTicket(InvalidTicketAssociation):
     """The pull request's ticket references span or name another repository."""
 
 
@@ -7812,7 +7816,7 @@ def _ticket_association(repo: str, pr: Dict[str, Any]) -> Optional[Tuple[str, in
         refs = {(repo, int(match.group(1)))
                 for match in _BARE_TICKET_REF.finditer(str(pr.get("body") or ""))}
     if len(refs) > 1:
-        raise ValueError("pull request has conflicting ticket references")
+        raise InvalidTicketAssociation("pull request has conflicting ticket references")
     if not refs:
         return None
     association = next(iter(refs))

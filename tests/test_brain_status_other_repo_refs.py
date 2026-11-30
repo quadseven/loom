@@ -94,6 +94,16 @@ class SameRepoRefsStatusTest(unittest.TestCase):
         section = report.split("### Pull requests", 1)[1].split("\n###", 1)[0]
         self.assertIn("- #7 Build fix - blocked: pull request has conflicting ticket references", section)
 
+    @unittest.skipUnless(sys.get_int_max_str_digits(), "integer string conversion limit is disabled")
+    def test_status_surfaces_ticket_ref_parse_errors(self):
+        transport = SameRepoRefsTransport()
+        digits = "9" * (sys.get_int_max_str_digits() + 1)
+        transport.pull["body"] = "Refs %s#%s" % (REPO, digits)
+        with self.assertRaisesRegex(ValueError, "integer string conversion"):
+            brain.status(
+                GitHub("token", transport=transport), [REPO], REPO,
+                env={"LOOM_BRIEF_AUTHORS": AUTHORS[0]}, authors=AUTHORS[:1])
+
 
 if __name__ == "__main__":
     unittest.main()
