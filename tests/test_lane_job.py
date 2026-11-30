@@ -327,6 +327,7 @@ class LaneJobTest(unittest.TestCase):
         beat = json.loads((self.job / "home" / "state" / "usage" / "opencode-go-2.json").read_text())
         self.assertFalse(beat["available"])
         self.assertIn("bwrap narrows no network", beat["reason"])
+        self.assertRegex(beat["host_id"], r"^[0-9a-f]{16}$")
 
     def test_run_gives_run_lane_no_actions_token_or_aws_session(self):
         self.assertEqual(self.step("prepare").returncode, 0)

@@ -9505,6 +9505,7 @@ echo fixed > fix.txt
         self.assertIn("base check passed", log)
         done = (self.inbox / "done" / "example.repo-base-check-1.md").read_text()
         self.assertIn("\nBase-check-exit: 0\n", done)
+        self.assertRegex(done, r"\nBase-check-host-id: [0-9a-f]{16}\n")
 
     def test_a_red_base_check_brief_updates_its_incident_and_runs_no_agent(self):
         log, marker = self.run_base_check_brief("exit 2")
@@ -9515,6 +9516,7 @@ echo fixed > fix.txt
         self.assertTrue(marker.exists())
         failed = (self.inbox / "failed" / "example.repo-base-check-1.md").read_text()
         self.assertIn("\nBase-check-exit: 2\n", failed)
+        self.assertRegex(failed, r"\nBase-check-host-id: [0-9a-f]{16}\n")
 
     def test_a_base_check_brief_for_a_repo_with_no_contract_is_not_a_pass(self):
         # The default remote carries no .loom/validation.conf.

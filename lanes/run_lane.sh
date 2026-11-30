@@ -5537,6 +5537,12 @@ for BRIEF in "$INBOX"/*.md; do
   # remote's default branch, which is not always where work lands.
   BASE_BRANCH="$(field Base "$BRIEF" || true)"
   DELIVERABLE="$(field Deliverable "$BRIEF" || true)"
+  BASE_CHECK_HOST_ID=""
+  if [ "$DELIVERABLE" = base-check ]; then
+    BASE_CHECK_HOST_ID="$(PYTHONPATH="$LOOM_ROOT" python3 -B -c \
+      'from bus.lane_state import host_identity; print(host_identity())' 2>/dev/null)"
+    [[ "$BASE_CHECK_HOST_ID" =~ ^[0-9a-f]{16}$ ]] || BASE_CHECK_HOST_ID=""
+  fi
   ISSUE_REF="$(field Issue "$BRIEF" || true)"
   ISSUE_NUMBER="${ISSUE_REF##*#}"
   [[ "$ISSUE_NUMBER" =~ ^[0-9]+$ ]] || ISSUE_NUMBER="$(printf '%s' "$TICKET" | sed -nE 's/^[^0-9]*([0-9]+).*/\1/p')"
@@ -5810,8 +5816,11 @@ for BRIEF in "$INBOX"/*.md; do
   if [ "$DELIVERABLE" != verify ] && [ "$DELIVERABLE" != review ] && ! prepare_validation >> "$LOG" 2>&1; then
     # A probe brief carries the check's exit only when the check ran: the
     # station counts the probe as run on that stamp alone (loom#3084).
-    [ "$DELIVERABLE" != base-check ] || [ -z "$BASELINE_EXIT" ] ||
+    if [ "$DELIVERABLE" = base-check ] && [ -n "$BASELINE_EXIT" ]; then
       printf 'Base-check-exit: %s\n' "$BASELINE_EXIT" >> "$BRIEF"
+      [ -z "$BASE_CHECK_HOST_ID" ] ||
+        printf 'Base-check-host-id: %s\n' "$BASE_CHECK_HOST_ID" >> "$BRIEF"
+    fi
     park "$BRIEF" "setup failed: $SETUP_REASON; the agent did not run" "$PARK_CLASS"; continue
   fi
   if [ "$DELIVERABLE" = base-check ]; then
@@ -5823,6 +5832,8 @@ for BRIEF in "$INBOX"/*.md; do
       park "$BRIEF" "base check: $REPO has no validation contract, so no base check ran"; continue
     fi
     printf 'Base-check-exit: %s\n' "$BASELINE_EXIT" >> "$BRIEF"
+    [ -z "$BASE_CHECK_HOST_ID" ] ||
+      printf 'Base-check-host-id: %s\n' "$BASE_CHECK_HOST_ID" >> "$BRIEF"
     echo "[$(date -u +%FT%TZ)] $TICKET done, base check passed on $BASE" >> "$LOG"
     mv "$BRIEF" "$INBOX/done/"
     continue

@@ -4,6 +4,7 @@ A probe on the head the last probe ran on can only fail again and takes a free
 lane from real work."""
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
@@ -37,6 +38,25 @@ class SameBaseProbe(tbs.Base):
         for name in self.briefs():
             os.remove(self.inbox("codex", name))
 
+    def set_host(self, host_id):
+        path = os.path.join(self.home, "state", "usage", "codex.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"lane": "codex", "at": time.time(), "available": True,
+                       "host_id": host_id}, fh)
+
+    def record_failed_host(self, host_id=None):
+        path = os.path.join(self.home, "state", "station", incident_probe.LEDGER)
+        with open(path, encoding="utf-8") as fh:
+            ledger = json.load(fh)
+        ledger["%s#99" % tbs.REPO]["ran"] = time.time()
+        if host_id is None:
+            ledger["%s#99" % tbs.REPO].pop("host_id", None)
+        else:
+            ledger["%s#99" % tbs.REPO]["host_id"] = host_id
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(ledger, fh)
+
     def test_a_probe_waits_for_the_head_to_move_and_a_failed_read_probes(self):
         self.open_incident()
         self.hold(12)
@@ -55,8 +75,7 @@ class SameBaseProbe(tbs.Base):
         self.assertEqual(len(self.briefs()), 1)
 
     def test_the_same_head_is_probed_again_after_a_day(self):
-        # The lane host can change under an unmoved head (a new lane image
-        # with the compiler the check needed), so the wait is not forever.
+        # When no changed host incarnation is visible, a day bounds the wait.
         self.open_incident()
         self.hold(12)
         self.assertEqual(self.probe_at("a" * 40), [])
@@ -66,24 +85,44 @@ class SameBaseProbe(tbs.Base):
         self.assertEqual(self.probe_at("a" * 40, incident_probe.SAME_HEAD_EVERY + 60), [])
         self.assertEqual(len(self.briefs()), 1)
 
-    def test_a_restart_after_the_failed_probe_probes_within_the_hour(self):
-        # A new lane image restarts the pod under an unmoved head: the probe
-        # it failed on is stale, so the hourly cadence applies (loom#3757).
+    def test_a_changed_lane_host_retries_an_unmoved_head_after_the_hour(self):
         self.open_incident()
         self.hold(12)
         self.assertEqual(self.probe_at("a" * 40), [])
         self.clear_briefs()
-        with mock.patch.object(incident_probe, "host_started", return_value=time.time() + 30):
-            self.assertEqual(self.probe_at("a" * 40, LATER), [])
+        self.record_failed_host("1111111111111111")
+        self.set_host("2222222222222222")
+        self.assertEqual(self.probe_at("a" * 40, LATER), [])
         self.assertEqual(len(self.briefs()), 1)
 
-    def test_a_host_started_before_the_failed_probe_keeps_the_day_wait(self):
+    def test_an_unchanged_lane_host_keeps_the_day_wait_on_an_unmoved_head(self):
         self.open_incident()
         self.hold(12)
         self.assertEqual(self.probe_at("a" * 40), [])
         self.clear_briefs()
-        with mock.patch.object(incident_probe, "host_started", return_value=time.time() - 3600):
-            self.assertEqual(self.probe_at("a" * 40, LATER), ["codex"])
+        self.record_failed_host("1111111111111111")
+        self.set_host("1111111111111111")
+        self.assertEqual(self.probe_at("a" * 40, LATER), ["codex"])
+        self.assertEqual(self.briefs(), [])
+
+    def test_a_legacy_record_gets_one_host_identity_reseed_probe(self):
+        self.open_incident()
+        self.hold(12)
+        self.assertEqual(self.probe_at("a" * 40), [])
+        self.clear_briefs()
+        self.record_failed_host()
+        self.set_host("2222222222222222")
+
+        self.assertEqual(self.probe_at("a" * 40, LATER), [])
+        self.assertEqual(len(self.briefs()), 1)
+        path = os.path.join(self.home, "state", "station", incident_probe.LEDGER)
+        with open(path, encoding="utf-8") as fh:
+            ledger = json.load(fh)
+        self.assertAlmostEqual(ledger["%s#99" % tbs.REPO]["host_reseed_attempted_at"],
+                               time.time() + LATER, delta=1)
+
+        self.clear_briefs()
+        self.assertEqual(self.probe_at("a" * 40, 2 * LATER), ["codex"])
         self.assertEqual(self.briefs(), [])
 
     def test_a_head_read_that_fails_is_an_empty_head(self):
