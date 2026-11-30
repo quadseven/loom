@@ -4319,6 +4319,22 @@ exec /usr/bin/git "$@"
         kind, _, _ = self.classified("\n".join(["working", limit]), limit, status=0)
         self.assertEqual(kind, "limit")
 
+    def test_a_timeout_ignores_limit_phrases_only_in_the_run_body(self):
+        tail = "agent timed out"
+        for body in ("provider usage limit reached",
+                     "Copilot monthly usage limit reached"):
+            with self.subTest(body=body):
+                kind, retry_at, credit = self.classified(
+                    "\n".join([body, tail]), tail, status=124)
+                self.assertEqual((kind, retry_at, credit), ("transient", 0, "none"))
+
+    def test_a_timeout_keeps_a_provider_limit_line_in_the_tail(self):
+        tail = "HTTP 429 Too Many Requests: provider usage limit reached"
+        kind, retry_at, _ = self.classified(
+            "the repo documents monthly limits\n" + tail, tail, status=124)
+        self.assertEqual(kind, "limit")
+        self.assertGreater(retry_at, int(time.time()))
+
     def test_a_stated_reset_time_wins_over_a_credit_pattern(self):
         limit = ("ERROR: You've hit your usage limit. Upgrade to Pro, visit the usage page to "
                  "purchase more credits or try again at 10:28 AM.")

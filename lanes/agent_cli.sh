@@ -279,8 +279,9 @@ if not done:
 # exit status $1 and output $2, where $3 is "edited" when the agent changed
 # the tree. $2 is the run's whole output (from LOG_START in the lane runner,
 # log_start in the brain) and $4 is the short tail (its last five non-blank
-# lines); the limit and credit patterns match $2 while auth and transient
-# match $4. On limit also sets RETRY_AT, and STATED_RETRY_AT when the provider
+# lines); limit patterns use the whole output for ordinary failures and the
+# tail for clean exits, timeouts and signals. Auth and transient patterns use
+# the tail. On limit also sets RETRY_AT, and STATED_RETRY_AT when the provider
 # gives a reset time or duration. A key the provider will not take is
 # auth: no retry and no attempt can fix it, so the runner takes its lanes
 # offline until the operator renews it. A crash before any edit, a timeout,
@@ -306,12 +307,13 @@ next_utc_month() {
 classify_failure() {
   local status="$1" whole="$2" edited="$3" now n tail cap stated monthly=0 seen
   tail="${4:-$whole}"
-  # A run that exited 0 wrote its answer: a limit phrase earlier in its
-  # output came from a file or test it read (a Makefile echoing "Rate-limiting
-  # wrapper deployed", a test named test_..._rate_limited parked two codex
-  # lanes until midnight, 2026-10-25), so only what its CLI said last counts.
+  # A clean exit wrote its answer; a timeout or signal stopped the run before
+  # an answer. Earlier output can be text the agent read, so these endings use
+  # only the final lines as provider-limit evidence.
   seen="$whole"
-  [ "$status" -eq 0 ] && seen="$tail"
+  if [ "$status" -eq 0 ] || [ "$status" -eq 124 ] || [ "$status" -gt 128 ]; then
+    seen="$tail"
+  fi
   FAIL_CLASS=work RETRY_AT="" STATED_RETRY_AT="" OUT_OF_CREDIT="" FAIL_REASON=""
   now="$(date +%s)"
   shopt -s nocasematch
@@ -335,19 +337,19 @@ classify_failure() {
     # A reset time or duration the provider states wins: codex's five-hour
     # limit says "purchase more credits or try again at 10:28 AM", agy's
     # "Resets in 87h14m1s" (2026-10-21).
-    if stated="$(stated_reset "$whole")" && [ -n "$stated" ]; then
+    if stated="$(stated_reset "$seen")" && [ -n "$stated" ]; then
       RETRY_AT="$stated" cap=$RESET_WAIT_MAX
-    elif [[ "$whole" =~ $OUT_OF_CREDIT_RE ]] || [[ "$tail" =~ $CREDIT_CODE_RE ]]; then
+    elif [[ "$seen" =~ $OUT_OF_CREDIT_RE ]] || [[ "$tail" =~ $CREDIT_CODE_RE ]]; then
       OUT_OF_CREDIT=1 RETRY_AT=$((now + LIMIT_WAIT_MAX))
-    elif [[ "$whole" =~ $EPOCH_RE ]]; then
+    elif [[ "$seen" =~ $EPOCH_RE ]]; then
       RETRY_AT="${BASH_REMATCH[2]}" stated="${BASH_REMATCH[2]}"
-    elif [[ "$whole" =~ $AFTER_RE ]]; then
+    elif [[ "$seen" =~ $AFTER_RE ]]; then
       n="${BASH_REMATCH[2]}"
       case "${BASH_REMATCH[3]}" in h*) n=$((n * 3600)) ;; m*) n=$((n * 60)) ;; esac
       RETRY_AT=$((now + n)) stated=$((now + n))
-    elif [[ "$whole" =~ $DAILY_RE ]]; then
+    elif [[ "$seen" =~ $DAILY_RE ]]; then
       RETRY_AT=$((now - now % 86400 + 86400))
-    elif [[ "$whole" =~ $MONTHLY_RE ]]; then
+    elif [[ "$seen" =~ $MONTHLY_RE ]]; then
       monthly=1
       RETRY_AT="$(next_utc_month)"
     fi
