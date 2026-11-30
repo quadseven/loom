@@ -2414,12 +2414,13 @@ cannot query the viewer or any other local service.
   for days (the provider's `Retry-After` was never read, so every limit fell
   back to a week) and the lane-held invariant fired while 33 tickets of the
   tier waited.
-- A run killed with SIGTERM (exit 143) is a `[transient]` ending, never a
-  `[limit]`: a limit phrase in its output came from what it read, so it writes
-  no provider limit and no hold. Only the runner's own watchdog, which kills a
-  run after the provider's limit line, holds the lane. A codex run killed this
-  way had read about a monthly limit and held the lane until the next month
-  (loom#2683).
+- A run that times out (exit 124) or is stopped by a signal does not become a
+  provider limit just because an earlier line mentions one: limit classification
+  uses only the final output tail for those endings. Exit 124 still holds the
+  lane when the tail contains a provider-limit line; SIGTERM (exit 143) is
+  transient unless the runner's watchdog recorded the limit. A codex run killed
+  by SIGTERM had read about a monthly limit and held the lane until the next
+  month (loom#2683).
 - Go and Zen slots pick each run's model (`bus/model_pick.py`). The picker
   reads the live Go and Zen lists and models.dev, the catalogue the CLI reads,
   drops what is deprecated or paused, probes each candidate, and takes the first
