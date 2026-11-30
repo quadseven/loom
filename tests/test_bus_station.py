@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from bus import __main__ as cli  # noqa: E402
 from bus import answer, audit, brain, factory, fixrounds, invariants, proof, spend, station, status, tickets  # noqa: E402
-from bus import incident_probe, lock, rebuttal, urgency  # noqa: E402
+from bus import ask_block, incident_probe, lock, rebuttal, urgency  # noqa: E402
 from bus import quiet as quiet_rule  # noqa: E402
 from bus import github as github_module  # noqa: E402
 from bus import watch as watch_module  # noqa: E402
@@ -11179,6 +11179,12 @@ class AsksTest(Base):
         self.sent = []
         self.fail_post = False
         self.read = []
+        # The fixtures' ask blocks are dated months before NOON; the expiry has
+        # its own test (test_an_expired_block_waits_with_the_brains).
+        if not getattr(self, "keep_block_expiry", False):
+            patch = mock.patch.object(ask_block, "STALE_SECONDS", 10 ** 9)
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def go(self, now=NOON, urgency_client=None):
         def post(url, payload):
@@ -11660,6 +11666,16 @@ class HumanDigestTest(AsksTest):
             "Asks waiting for you: 2\n%s#7: Buy example.com for 12 dollars? Recommend: Yes, buy it.\n"
             "%s#8: Sign the form Recommend: Yes." % (REPO, REPO)])
         self.assertEqual(self.sent[0][1]["flags"], station.SUPPRESS_EMBEDS)
+
+    def test_an_expired_block_waits_with_the_brains(self):
+        # A block older than STALE_SECONDS vouches for facts that may have
+        # moved, so the digest neither lists the ask nor tags (loom#3785).
+        self.settings.mention = "123456"
+        self.fake.add_human(7, title="Run the OS update", vetted=False)
+        self.fake.vet(7, "Run the OS update?", created="2030-05-01T00:00:00Z")
+        with mock.patch.object(ask_block, "STALE_SECONDS", 3 * 86400):
+            self.go(NOON)
+        self.assertEqual(self.contents(), ["1 ask is with the brains."])
 
     def test_an_unvetted_ask_is_not_listed_and_does_not_tag(self):
         self.settings.mention = "123456"

@@ -16,6 +16,7 @@ posting a new one.
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from typing import Any, Dict, Mapping, NamedTuple, Optional, Sequence
 
 MARKER = "<!-- loom:ask v1 -->"
@@ -71,3 +72,22 @@ def line(ref: str, block: Block, question_max: int = 160, answer_max: int = 160)
         return text if len(text) <= size else text[:size - 3].rstrip(" \\") + "..."
     answer = clip(block.recommend.rstrip().rstrip("."), answer_max)
     return "%s: %s Recommend: %s." % (ref, clip(block.ask, question_max), answer)
+
+
+# A block vouches for the live facts it was written on, and those move: an
+# ask block older than this no longer vets its ask, so the digest stops
+# sending it until a brain re-reads the facts and posts a new block, or
+# answers the ask (loom#3785). The brain's asks step brings every ask back
+# for review after needs_you.RECHECK_SECONDS, which is shorter.
+STALE_SECONDS = 3 * 86400
+
+
+def stale(block: Block, now: float) -> bool:
+    """True when the block is older than STALE_SECONDS. A block whose time
+    cannot be read is stale: an unvouched ask costs a day, a stale one is
+    sent every day."""
+    try:
+        at = datetime.strptime(block.at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return True
+    return now - at.timestamp() > STALE_SECONDS
