@@ -37,6 +37,12 @@ top-level shell here-document temp files (``sh-thd-*``) and ``*.patch`` files,
 and .loom metadata other than the validation contract. New .github files are
 never dropped.
 
+With ``--drop``, it prints every file the runner drops before a push in one
+process (#3662): each sandbox probe (bus/probe_drop.py) as ``probe:<path>``,
+then each ``--scratch`` file as ``scratch:<path>``::
+
+    python3 -m bus.scope_check --drop <tree> <base> <head> <brief> [<rev>...]
+
 It exits 2 on a usage error or when git cannot read a revision, so the
 runner never mistakes a failed check for a clean one.
 """
@@ -47,7 +53,9 @@ import os
 import re
 import subprocess
 import sys
-from typing import Iterable, List, Optional, Sequence, Set
+from typing import List, Optional, Sequence, Set
+
+from . import probe_drop
 
 # Characters that may sit inside a path token in the brief's prose.
 _PATH_CHAR = r"[\w./-]"
@@ -252,26 +260,41 @@ def printable(path: str) -> str:
     return "".join(c if " " <= c <= "~" else "?" for c in path)
 
 
+def drop_lines(tree: str, base: str, head: str, brief_text: str,
+               also: Sequence[str] = ()) -> List[str]:
+    """The runner's drop list: ``probe:<path>`` for each sandbox probe, then
+    ``scratch:<path>`` for each scratch file, so one Python start answers
+    both questions (#3662). Probe paths stay as git names them, as
+    bus.probe_drop prints them; scratch paths are made printable."""
+    probes = ["probe:" + path for path in probe_drop.find_probes(tree, base, head)]
+    scratch = ["scratch:" + printable(path)
+               for path in scratch_files(tree, base, head, brief_text, also)]
+    return probes + scratch
+
+
 def main(argv: List[str]) -> int:
     args = argv[1:]
-    scratch = bool(args and args[0] == "--scratch")
-    if scratch:
+    mode = args[0] if args and args[0] in ("--scratch", "--drop") else ""
+    if mode:
         args = args[1:]
     if len(args) < 4:
-        print("usage: python3 -m bus.scope_check [--scratch] <tree> <base> <head> <brief> [<rev>...]",
+        print("usage: python3 -m bus.scope_check [--scratch|--drop] <tree> <base> <head> <brief> [<rev>...]",
               file=sys.stderr)
         return 2
     tree, base, head, brief = args[:4]
     try:
         with open(brief, encoding="utf-8", errors="replace") as fh:
             text = fh.read()
-        find = scratch_files if scratch else stray_files
-        paths: Iterable[str] = find(tree, base, head, text, args[4:])
+        if mode == "--drop":
+            lines = drop_lines(tree, base, head, text, args[4:])
+        else:
+            find = scratch_files if mode == "--scratch" else stray_files
+            lines = [printable(path) for path in find(tree, base, head, text, args[4:])]
     except (OSError, GitError) as exc:
         print("scope_check: %s" % exc, file=sys.stderr)
         return 2
-    for path in paths:
-        print(printable(path))
+    for line in lines:
+        print(line)
     return 0
 
 
