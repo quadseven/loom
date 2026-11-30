@@ -30,6 +30,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from functools import partial
 from pathlib import Path
 from urllib.parse import quote
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
@@ -48,6 +49,7 @@ from . import lane_feed
 from . import claim_referee
 from . import close_audit
 from . import closing
+from . import daily_allowance
 from . import decision_claim
 from . import evidence_close
 from . import journal
@@ -55,6 +57,7 @@ from . import lane_markers
 from . import log_capture
 from . import operator_budget
 from . import pace
+from . import subscription_view
 from . import fabric, fabric_reviews
 from . import fixrounds
 from . import logrotate
@@ -661,6 +664,10 @@ OPERATOR_FIRST_LOOKBACK = 600
 # within REPLY_LOOKBACK are forwarded at all.
 REPLY_OVERLAP = 3600
 REPLY_LOOKBACK = 24 * 3600
+# A relayed reply quotes the channel message it answers, so the brain can
+# see what a short reply points at; the quote is capped so a long digest
+# cannot swamp the note.
+REPLY_QUOTE_MAX = 1500
 DISCORD_API = "https://discord.com/api/v10"
 DISCORD_EPOCH_MS = 1420070400000
 CHECKMARK = "%E2%9C%85"  # U+2705, URL-encoded for the reactions path
@@ -2016,9 +2023,9 @@ class UploadRefused(OSError):
 def post_transcript(url: str, token: str, body: Dict[str, Any]) -> None:
     """POST one transcript to the dashboard. Errors never carry the URL or
     the token."""
-    if not url.startswith("https://"):
-        raise OSError("the transcript URL is not https")
-    req = urllib.request.Request(  # noqa: S310 - https only, checked above
+    if not brain_memory.dashboard_url_allowed(url):
+        raise OSError("the transcript URL is not https or an in-cluster service")
+    req = urllib.request.Request(  # noqa: S310 - scheme checked above
         url, data=json.dumps(body).encode("utf-8"), method="POST",
         headers={"Content-Type": "application/json", "User-Agent": "loom-station",
                  "Authorization": "Bearer " + token})
@@ -2548,10 +2555,14 @@ class Station:
         self._evidence: Optional[evidence_close.Pass] = None
         # Rewrite agent jobs this pass started, by issue (_start_rewrite).
         self._rewrite_procs: Dict[str, Any] = {}
+        # Each silent lane's runner as _silent_lanes read it (loom#1281).
+        self._silent_seen: Dict[str, str] = {}
         self.read_secret = read_secret or read_ssm
         self.post = post or post_webhook
         self.upload = upload or post_transcript
         self.fetch = fetch or brain_memory.fetch_handoff
+        self.fetch_transcript_coverage = fetch or partial(
+            brain_memory.fetch_json, what="transcript coverage", timeout=6, retry_delays=())
         self.ancestor = ancestor or _is_ancestor
         self.head = head or _checkout_head
         # Where Claude Code and codex keep their sessions (the claude lane's
@@ -2560,6 +2571,7 @@ class Station:
         self.codex_sessions = Path.home() / ".codex" / "sessions"
         self.discord = discord or discord_call
         self._goals: Optional[List[Tuple[str, Dict[str, Any]]]] = None
+        self._fixed_pass_time = now is not None
         self.now = time.time() if now is None else now
         self._causes_filed: Dict[str, str] = {}
         self._pass_started = time.monotonic()
@@ -3386,21 +3398,26 @@ class Station:
         # on and opened the run's pull request (loom#2094).
         return self._agent_group_alive(lock) is not None
 
-    def _keepalive_age(self, lane: str) -> Optional[float]:
-        """Seconds since lane's runner last stamped state/usage/<lane>.alive
-        (a unix time, written every minute while the runner lives); None when
-        there is no readable stamp. A runner writes its heartbeat only between
-        runs, so a lane deep in a run is told alive by this stamp (loom#1281)."""
+    def _keepalive_stamp(self, lane: str) -> Optional[float]:
+        """Read the runner's process keepalive timestamp, if present."""
         if lane not in LANES:
             return None
         path = os.path.join(self.s.home, "state", "usage", lane + ".alive")
         try:
             with open(path) as fh:
-                at = float(fh.read().strip())
+                return float(fh.read().strip())
         except (OSError, ValueError):
             return None
-        if at - max(self.now, time.time()) > 60:
-            return None  # from the future: not a stamp this runner wrote
+
+    def _keepalive_age(self, lane: str) -> Optional[float]:
+        """Seconds since the runner last stamped its keepalive, or None when unknown.
+
+        Runners write their heartbeats between runs, so the keepalive is their
+        liveness signal during a run (loom#1281).
+        """
+        at = self._keepalive_stamp(lane)
+        if at is None or at - max(self.now, time.time()) > 60:
+            return None
         return max(0.0, self.now - at)
 
     def _keepalive_fresh(self, lane: str) -> bool:
@@ -3512,8 +3529,10 @@ class Station:
                           for issue in open_issues)
             if pending:
                 continue
-            brain.brief_intake(self.gh, repo, int(goal["number"]), title, body,
-                               difficulty="medium")
+            # Loom's own template, not a ticket filed by hand: the claim-time
+            # test hold passes it over (brief_check.hand_filed_verdict).
+            brain.brief_intake(self.gh, repo, int(goal["number"]), title,
+                               brief_check.with_test_marker(body), difficulty="medium")
 
     def _still_ours(self, issue: Dict[str, Any], lane: str) -> bool:
         names = _label_names(issue)
@@ -3592,6 +3611,22 @@ class Station:
     def _local_beat(self, lane: str) -> Any:
         return _read_json(os.path.join(self.s.home, "state", "usage", lane + ".json"),
                           None, strict=False)
+
+    def _usage_slot_running_until(self, slot: str, *, now: Optional[float] = None) -> Optional[float]:
+        """Expiry of the freshest evidence that a runner is running or held."""
+        if slot not in LANES or slot in self._missing_lane_jobs:
+            return None
+        now = self.now if now is None else now
+        expiries = []
+        beat = self._local_beat(slot)
+        if isinstance(beat, dict) and isinstance(beat.get("available"), bool):
+            at = lane_state.epoch(beat.get("at"))
+            if at is not None and beat_fresh(at, now):
+                expiries.append(at + HEARTBEAT_MAX_AGE)
+        at = lane_state.epoch(self._keepalive_stamp(slot))
+        if at is not None and beat_fresh(at, now, ALIVE_MAX_AGE):
+            expiries.append(at + ALIVE_MAX_AGE)
+        return max(expiries, default=None)
 
     def _refresh_lane_jobs(self) -> None:
         """Only the launchd station has an authoritative list of local jobs."""
@@ -3700,12 +3735,14 @@ class Station:
 
     def down_lanes(self) -> List[str]:
         """Lanes whose fresh heartbeat says unavailable for a reason other
-        than a limit (an expired key, a lane stopped on purpose). A stale or
-        missing heartbeat is not counted: a lane deep in a long run can go
-        quiet without being down."""
+        than a limit (an expired key, a lane stopped on purpose, a slot the
+        operator holds with LOOM_<SLOT>_HELD). A stale or missing heartbeat
+        is not counted: a lane deep in a long run can go quiet without being
+        down."""
         out: List[str] = []
+        down = (lane_state.RUNNER_UNAVAILABLE, lane_state.HELD_REASON)
         for lane in LANES:
-            if lane_state.evaluate(self._local_beat(lane), self.now).reason == lane_state.RUNNER_UNAVAILABLE:
+            if lane_state.evaluate(self._local_beat(lane), self.now).reason in down:
                 out.append(lane)
         return out
 
@@ -6486,7 +6523,7 @@ class Station:
             return True
         if self._move_ticked_merged(repo, issue, found):
             return True
-        return self._apply_brief_hold(repo, number, found)
+        return self._apply_brief_hold(repo, number, found, comments)
 
     def _move_ticked_merged(self, repo: str, issue: Dict[str, Any],
                             found: brief_check.Verdict) -> bool:
@@ -6539,7 +6576,16 @@ class Station:
              % (repo, number))
         return True
 
-    def _apply_brief_hold(self, repo: str, number: int, found: brief_check.Verdict) -> bool:
+    def _stale_hold_posted(self, comments: Sequence[Any], note: str) -> bool:
+        """Whether a trusted login already posted this exact stale-brief hold note."""
+        allowed = {author.lower() for author in self.s.authors}
+        return any(isinstance(c, dict)
+                   and tickets._login(c.get("user")) in allowed
+                   and str(c.get("body") or "").strip() == note
+                   for c in comments)
+
+    def _apply_brief_hold(self, repo: str, number: int, found: brief_check.Verdict,
+                          comments: Sequence[Any] = ()) -> bool:
         """Send a brief that needs review back to the brain."""
         try:
             brain.move(self.gh, repo, number, "queued")
@@ -6563,7 +6609,8 @@ class Station:
                 self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
                              {"labels": ["needs-brain"]})
                 self._routine(repo, number, brief_check.HEALTH_NOTE % (
-                    found.reason, "A lane gets it once its body names each acceptance "
+                    found.reason, brief_check.TEST_HINT if found.key.startswith("test-")
+                    else "A lane gets it once its body names each acceptance "
                     "criterion as a checkbox under `## Acceptance criteria`, stated as "
                     "an observable result: the brief restates each one as the check "
                     "that proves it."))
@@ -6576,9 +6623,11 @@ class Station:
                 self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
                              {"labels": ["needs-brain"]})
                 # Keep the evidence note outside the body the stale gate checks.
-                notify.post(self.gh, repo, number, brief_check.HEALTH_NOTE % (
+                note = brief_check.HEALTH_NOTE % (
                     found.reason, "Check what shipped and rewrite the brief around "
-                    "any remaining work."), notify.HELD)
+                    "any remaining work.")
+                if not self._stale_hold_posted(comments, note):
+                    notify.post(self.gh, repo, number, note, notify.HELD)
         except ValueError as err:
             _say("%s#%d gets no lane (%s), but holding it failed: %s"
                  % (repo, number, found.reason, err))
@@ -6722,7 +6771,7 @@ class Station:
         return None
 
     def _reconcile_pr_ticket(self, repo: str, pr: dict, tickets_by_number: dict,
-                             landed: Sequence[dict] = ()) -> None:
+                             landed: Sequence[dict] = (), *, drop_lane: bool = False) -> None:
         number = self._pr_ticket_number(repo, pr)
         ticket = tickets_by_number.get(number) if number is not None else None
         if ticket is None:
@@ -6759,7 +6808,9 @@ class Station:
         left: List[str] = []
         merged = target == "loom:merged"
         if merged:
-            left = self._unbuilt_criteria(ticket, [pr, *landed])
+            left = self._unbuilt_criteria(
+                ticket, [pr, *landed],
+                allow_unreported=bool({"loom:queued", "loom:briefed"}.intersection(labels)))
             if left:
                 events = self._paginate("/repos/%s/issues/%d/events" % (repo, number))
                 if (tickets.merged_before_requeue(pr.get("merged_at"), events)
@@ -6773,7 +6824,8 @@ class Station:
         states = {"loom:" + state for state in state_names}
         kept = self._drop_claim(
             name for name in labels
-            if name not in states and not (target == "loom:queued" and name.startswith("lane:")))
+            if name not in states
+            and not ((drop_lane or target == "loom:queued") and name.startswith("lane:")))
         # A merged pull request lands the lane's run, so a runaway hold the run
         # caused is cleared even when the ticket is requeued to build criteria
         # the pull request left unbuilt; otherwise a runaway ticket can never
@@ -6800,11 +6852,13 @@ class Station:
                  % (repo, number, int(pr["number"]), len(every)))
 
     @staticmethod
-    def _unbuilt_criteria(ticket: dict, merged: Sequence[dict]) -> List[str]:
+    def _unbuilt_criteria(ticket: dict, merged: Sequence[dict], *,
+                          allow_unreported: bool = False) -> List[str]:
         """The ticket's code criteria that no merged pull request for it ticks
         built: a box marked "not built: <reason>" is still unbuilt (loom#2026)."""
         return factory.unbuilt_criteria(str(ticket.get("body") or ""),
-                                        [str(pr.get("body") or "") for pr in merged])
+                                        [str(pr.get("body") or "") for pr in merged],
+                                        allow_unreported=allow_unreported)
 
     def _reconcile_adoptions(self, repo: str, open_tickets: List[Dict[str, Any]]) -> None:
         """Move each open adoption ticket to loom:merged once the pull
@@ -6870,8 +6924,7 @@ class Station:
             and not TREE_DONE_STATES.intersection(_label_names(i))}
         self._reconcile_adoptions(repo, open_tickets)
         # Only a closed pull request changes a ticket. Those PRs are the most
-        # recently updated closed ones, so one page of them is read, never the
-        # repo's whole PR history. A merged one delivers the ticket even while
+        # recently updated closed ones first. A merged one delivers the ticket even while
         # a second PR for it is still open (a duplicate lane run would
         # otherwise keep taking fix rounds on work already on main). A merge
         # before a regression re-queue cannot deliver its newer attempt. A
@@ -6939,8 +6992,8 @@ class Station:
         waiting = {n: t for n, t in tickets_by_number.items()
                    if not any(_linked_pr(t, repo, p) for p in open_prs)}
         # Fetch ALL closed PRs (paginated). The reconcile window uses only the
-        # first 100 (most recently updated); _clear_pull_gone uses the full
-        # list to find merged PRs beyond the 100-item window.
+        # first 100 (most recently updated) for linked tickets; the full list
+        # also finds older merges for unlinked tickets and vanished pulls.
         all_closed = self._paginate("/repos/%s/pulls?state=closed&sort=updated"
                                     "&direction=desc&per_page=100" % repo)
         closed = all_closed[:100] if isinstance(all_closed, list) else []
@@ -6954,6 +7007,11 @@ class Station:
                 self._reconcile_pr_ticket(repo, pr, pool, landed)
                 if merged:
                     self._deliver_unlinked(repo, pr, unlinked)
+        for pr in all_closed[100:]:
+            if not unlinked:
+                break
+            if isinstance(pr, dict) and self._terminal_label(pr) == "loom:merged":
+                self._deliver_unlinked(repo, pr, unlinked)
         for number, ticket in tickets_by_number.items():
             self._clear_pull_gone(repo, number, ticket, open_prs, all_closed)
 
@@ -7094,24 +7152,32 @@ class Station:
         outside loom/. A branch outside loom/ also takes the lane label off,
         and its note names the merge commit (loom#2938)."""
         number = self._pr_ticket_number(repo, pr)
-        ticket = unlinked.get(number) if number is not None else None
-        was = self._deliverable(repo, pr, ticket) if ticket is not None else None
+        if number not in unlinked:
+            return
+        base = (pr.get("base") or {}).get("ref")
+        if base and base != self._default_branch(repo):
+            return
+        ticket = self._issue(repo, number)
+        if ticket.get("state") != "open" or tickets.ticket_state(ticket) in tickets.MERGED_STATES:
+            del unlinked[number]
+            return
+        was = self._deliverable(repo, pr, ticket)
         if was is None:
             return
-        self._reconcile_pr_ticket(repo, pr, {number: ticket})
+        branch = str((pr.get("head") or {}).get("ref") or "")
+        outside_lane = not branch.startswith("loom/")
+        self._reconcile_pr_ticket(repo, pr, {number: ticket}, drop_lane=outside_lane)
         if "loom:merged" not in _label_names(ticket):
             return
         del unlinked[number]
         note = ("Pull request #%d merged while this ticket was at %s, so it moved to "
                 "loom:merged." % (int(pr["number"]), was))
-        branch = str((pr.get("head") or {}).get("ref") or "")
-        if not branch.startswith("loom/"):
-            self._drop_lane_label(repo, ticket)
+        if outside_lane:
             note += (" It merged from branch %s, outside loom/ (merge commit %s), so the "
                      "ticket no longer holds a lane." % (
                          branch, str(pr.get("merge_commit_sha") or "")[:12] or "unknown"))
-            _say("%s#%d merged from a non-lane branch: pull request #%d"
-                 % (repo, number, int(pr["number"])))
+        _say("%s#%d: merged pull request #%d moved %s ticket to loom:merged"
+             % (repo, number, int(pr["number"]), was))
         self._comment(repo, number, note, notify.MERGED)
 
     def _deliverable(self, repo: str, pr: Dict[str, Any],
@@ -7127,7 +7193,9 @@ class Station:
                 or not _linked_pr(ticket, repo, pr)):
             return None
         labels = _label_names(ticket)
-        was = next((s for s in UNLINKED_STATES if s in labels), "loom:queued")
+        was = next((s for s in UNLINKED_STATES if s in labels), None)
+        if was is None:
+            return None
         if str(head.get("ref") or "").startswith("loom/") and was not in (
                 "loom:queued", "loom:briefed"):
             return None
@@ -7137,17 +7205,6 @@ class Station:
         if tickets.merged_before_requeue(pr.get("merged_at"), events):
             return None
         return was
-
-    def _drop_lane_label(self, repo: str, ticket: Dict[str, Any]) -> None:
-        """Take the lane: labels off a ticket a pull request outside loom/
-        delivered: no lane run holds it, and the label read as lane load."""
-        names = _label_names(ticket)
-        kept = [n for n in names if not n.startswith("lane:")]
-        if kept == names:
-            return
-        self.gh.rest("PUT", "/repos/%s/issues/%d/labels" % (repo, int(ticket["number"])),
-                     {"labels": kept})
-        ticket["labels"] = [{"name": n} for n in kept]
 
     def _contributor_ticket(self, repo: str, pr: Dict[str, Any],
                             author: str) -> Optional[Dict[str, Any]]:
@@ -7545,8 +7602,11 @@ class Station:
             self._adoption_refused(repo, rec, "no goal home to file adoption tickets on")
             return
         try:
+            # Loom's own template, not a ticket filed by hand: the claim-time
+            # test hold passes it over (brief_check.hand_filed_verdict).
             url = brain.brief_intake(self.gh, repo, goal, self._adoption_title(repo, pr),
-                              adoption_body(number), difficulty="medium")
+                                     brief_check.with_test_marker(adoption_body(number)),
+                                     difficulty="medium")
         except ValueError as err:
             # The goal is at its cap or holds too much unproven work: tried
             # again after ADOPT_RETRY.
@@ -9026,13 +9086,28 @@ class Station:
             repo = keys[0].rpartition("#")[0]
             if repo in probed:
                 continue
-            # A probe on the head the last one failed on can only fail again.
             head = self._default_head(repo)
-            if head and head == entry.get("base"):
-                continue
-            lane = self._probe_lane(free, repo)
+            same_head_wait = (head and head == entry.get("base") and self._num(at)
+                              and 0 <= self.now - at < incident_probe.SAME_HEAD_EVERY)
+            stored_host = entry.get("host_id")
+            previous_host = (stored_host if same_head_wait and isinstance(stored_host, str)
+                             and lane_state.HOST_ID_RE.fullmatch(stored_host) else None)
+            lane = self._probe_lane(free, repo, changed_from=previous_host)
             if lane is None:
                 continue
+            current_host = self._lane_host_id(lane)
+            if same_head_wait:
+                changed_host = (previous_host and current_host
+                                and current_host != previous_host)
+                legacy_reseed = (
+                    not previous_host and current_host
+                    and self._num(entry.get("ran")) and self._num(at)
+                    and entry["ran"] >= at
+                    and "host_reseed_attempted_at" not in entry)
+                if not changed_host and not legacy_reseed:
+                    continue
+                if legacy_reseed:
+                    entry["host_reseed_attempted_at"] = self.now
             name, text = incident_probe.brief(keys[0].rpartition("#")[0], lane, ref, int(self.now))
             claiming = self._write_brief(lane, name, text)
             os.replace(claiming, claiming[:-len(".claiming")] + ".md")
@@ -9045,8 +9120,14 @@ class Station:
         _write_json(path, ledger)
         return free
 
-    def _default_head(self, repo: str) -> str:
-        """The head of the repo's default branch, or "" when it cannot be read."""
+    def _lane_host_id(self, lane: str) -> Optional[str]:
+        """The opaque host incarnation from a lane's latest heartbeat."""
+        beat = self._local_beat(lane)
+        value = beat.get("host_id") if isinstance(beat, dict) else None
+        return value if isinstance(value, str) and lane_state.HOST_ID_RE.fullmatch(value) else None
+
+    def _default_commit(self, repo: str) -> Dict[str, Any]:
+        """The head commit of the repo's default branch, {} when it cannot be read."""
         try:
             branch = self._default_branch(repo)
             commit = self.gh.rest(
@@ -9055,8 +9136,19 @@ class Station:
         except RateLimited:
             raise
         except GitHubError:
-            return ""
-        return str(commit.get("sha") or "") if isinstance(commit, dict) else ""
+            return {}
+        return commit if isinstance(commit, dict) else {}
+
+    def _default_head(self, repo: str) -> str:
+        """The head of the repo's default branch, or "" when it cannot be read."""
+        return str(self._default_commit(repo).get("sha") or "")
+
+    def _default_commit_at(self, repo: str) -> Optional[float]:
+        """When the default branch's head was committed, None when unread."""
+        commit = self._default_commit(repo).get("commit")
+        committer = commit.get("committer") if isinstance(commit, dict) else None
+        return self._epoch(str((committer or {}).get("date") or "")) \
+            if isinstance(committer, dict) else None
 
     def _read_probed_incident(self, ref: str, entry: Dict[str, Any], keys: List[str]) -> bool:
         """Read one held incident into its ledger entry and release its fix
@@ -9085,6 +9177,7 @@ class Station:
         for key in keys:
             self._release_fix(ref, key, comments)
         self._file_cause(ref, issue, comments)
+        self._escalate_incident(ref, issue, entry, keys)
         return True
 
     def _file_cause(self, ref: str, issue: Dict[str, Any], comments: List[Any]) -> None:
@@ -9101,28 +9194,99 @@ class Station:
                 {a.lower() for a in self.s.authors}):
             return
         try:
-            goal = next((int(g["number"]) for r, g in self._goal_homes() if r == repo), None)
-            line = self._causes_filed.get(ref) or "none filed, %s has no goal home" % repo
-            if goal is not None and ref not in self._causes_filed:
-                title, text = incident_probe.cause_ticket(ref, body)
-                try:
-                    url = brain.brief_intake(self.gh, repo, goal, title, text,
-                                             difficulty="medium")
-                    line = "%s#%s" % (repo, str(url).rstrip("/").rpartition("/")[2])
-                    # Kept so a failed write of the line below retries only
-                    # the write, not a second ticket.
-                    self._causes_filed[ref] = line
-                except ValueError as err:
-                    line = "none filed, no intake epic could take it (%s)" % err
-            self.gh.rest("PATCH", "/repos/%s/issues/%s" % (incident_repo, raw),
-                         {"body": incident_probe.with_cause(body, line)})
+            line = self._cause_line(ref, repo, body, "medium", public=True)
+            written = incident_probe.with_cause(body, line)
+            self.gh.rest("PATCH", "/repos/%s/issues/%s" % (incident_repo, raw), {"body": written})
             self._causes_filed.pop(ref, None)
         except RateLimited:
             raise
         except GitHubError as err:
             _say("incident probe: could not file a cause for incident %s: %s" % (ref, err))
             return
+        # The escalation reads this body next, and must not file a second ticket.
+        issue["body"] = written
         _say("incident probe: incident %s names its cause: %s" % (ref, line))
+
+    def _cause_line(self, ref: str, repo: str, body: Any, difficulty: str, public: bool) -> str:
+        """File one cause ticket for the incident in `repo` and return the
+        incident's Cause line. The incident is on the public factory repo, so
+        a private repo and its ticket are named in words. A ticket filed on
+        an earlier pass whose line was not written is not filed again."""
+        if ref in self._causes_filed:
+            return self._causes_filed[ref]
+        where = repo if public else "the held private repo"
+        goal = next((int(g["number"]) for r, g in self._goal_homes() if r == repo), None)
+        if goal is None:
+            return "none filed, %s has no goal home" % where
+        title, text = incident_probe.cause_ticket(ref, body)
+        try:
+            url = brain.brief_intake(self.gh, repo, goal, title, text, difficulty=difficulty)
+        except ValueError as err:
+            return "none filed, no intake epic could take it (%s)" % (
+                err if public else "the intake refused it")
+        number = str(url).rstrip("/").rpartition("/")[2]
+        line = "%s#%s" % (repo, number) if public else "issue %s of %s" % (number, where)
+        # Kept so a failed write of the line retries only the write.
+        self._causes_filed[ref] = line
+        return line
+
+    # -- unowned incident escalation (loom#3538) ---------------------------
+    def _escalate_incident(self, ref: str, issue: Dict[str, Any], entry: Dict[str, Any],
+                           keys: List[str]) -> None:
+        """Escalate an open incident nobody owns, once: filed at least
+        ESCALATE_AFTER ago, no claim label, and no commit on the held repo's
+        default branch for as long (no probe runs on an unchanged base). It
+        files a hard-difficulty fix ticket in the held repo when no cause is
+        named, so the strongest model of the lane that claims it works it,
+        writes an Escalated line on the incident, and pages the operator
+        with the held count. A page that did not go out is sent again on a
+        later read; the Escalated line stops a second escalation."""
+        self._send_escalation_page(entry)
+        repo = keys[0].rpartition("#")[0] if keys else ""
+        if (not repo or not incident_probe.unowned(issue, self.now)
+                or tickets._login(issue.get("user")).lower()
+                not in {a.lower() for a in self.s.authors}):
+            return
+        committed = self._default_commit_at(repo)
+        if committed is None or self.now - committed < incident_probe.ESCALATE_AFTER:
+            return
+        body = str(issue.get("body") or "")
+        public = incident_probe.incident_repo(body) == repo
+        hours = int((self.now - (incident_probe.epoch(issue.get("created_at")) or self.now))
+                    // 3600)
+        _, _, raw = ref.rpartition("#")
+        try:
+            if not incident_probe.has_cause(body):
+                body = incident_probe.with_cause(
+                    body, self._cause_line(ref, repo, body, "hard", public))
+            body = incident_probe.with_line(
+                body, "Escalated", "%s, %d tickets held, no claim and no base commit for "
+                "%d hours" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now)),
+                              len(keys), incident_probe.ESCALATE_AFTER // 3600))
+            self.gh.rest("PATCH", "/repos/%s/issues/%s" % (FACTORY_REPO, raw), {"body": body})
+            self._causes_filed.pop(ref, None)
+        except RateLimited:
+            raise
+        except GitHubError as err:
+            _say("incident escalation: could not escalate incident %s: %s" % (ref, err))
+            return
+        issue["body"] = body
+        cause = next((line[len("Cause: "):] for line in body.splitlines()
+                      if line.startswith("Cause: ")), "none named")
+        entry["page"] = ("Factory incident %s has held %d tickets of %s for %d hours with no "
+                         "owner and no new base commit. Escalated; cause: %s. %s" % (
+                             ref, len(keys), repo if public else "a private repo", hours,
+                             cause, issue.get("html_url") or ""))
+        _say("incident escalation: escalated incident %s (%d tickets held)" % (ref, len(keys)))
+        self._send_escalation_page(entry)
+
+    def _send_escalation_page(self, entry: Dict[str, Any]) -> None:
+        """Page the operator with an escalation's line once; kept in the
+        ledger entry until it goes out (or no webhook is set)."""
+        line = entry.get("page")
+        if isinstance(line, str) and line and self._page_operator(line) is False:
+            return
+        entry.pop("page", None)
 
     def _release_fix(self, ref: str, key: str, comments: List[Any]) -> None:
         """Re-queue a held ticket that is the open incident's fix, with a
@@ -9150,7 +9314,8 @@ class Station:
             return
         _say("incident probe: %s re-queued as the fix of incident %s" % (key, ref))
 
-    def _probe_lane(self, free: List[str], repo: str) -> Optional[str]:
+    def _probe_lane(self, free: List[str], repo: str,
+                    changed_from: Optional[str] = None) -> Optional[str]:
         """A free local lane for a base-check brief: not a cluster runner
         slot, whose red check files no incident, and public-only lanes for
         public repos only. A base check needs no strong model, so the
@@ -9162,7 +9327,12 @@ class Station:
         slots = set(runners.runner_slots())
         eligible = [lane for lane in free if lane not in slots and self._inbox_empty(lane)
                     and (not needs_public_repo(lane, "") or self._public(repo))]
-        credit = ("claude",) + factory.ANTHROPIC
+        if changed_from:
+            changed = [lane for lane in eligible
+                       if (host_id := self._lane_host_id(lane)) and host_id != changed_from]
+            if changed:
+                eligible = changed
+        credit = factory.CLAUDE + factory.ANTHROPIC
         return next((lane for lane in eligible if lane not in credit),
                     eligible[0] if eligible else None)
 
@@ -9178,6 +9348,10 @@ class Station:
         ran = self._field(text, "Base-check-exit").isdigit()
         if ran and isinstance(ledger, dict) and isinstance(ledger.get(ref), dict):
             ledger[ref]["ran"] = self.now
+            host_id = self._field(text, "Base-check-host-id")
+            if lane_state.HOST_ID_RE.fullmatch(host_id):
+                ledger[ref]["host_id"] = host_id
+                ledger[ref].pop("host_reseed_attempted_at", None)
             _write_json(path, ledger)
         outcome = "passed" if kind == "done" else "failed: %s" % self._failure_reason(lane, name)
         _say("base check of %s on lane %s for factory incident %s %s"
@@ -10800,14 +10974,15 @@ class Station:
                   for run in sorted(entry.get("runs", {}))]
         for ticket, run in listed:
             # Each attempt writes the budget file through its own read, so
-            # the step is read afresh and stamped before the attempt: a raise
-            # inside it still restarts the window, and no stale copy is saved.
+            # the step is read afresh and stamped before the attempt. An outage
+            # restores the previous stamp so the next healthy pass can retry.
             data = self._no_change_data()
             step = data.get(ticket, {}).get("runs", {}).get(run, {})
             if step.get("done") or not step.get("waiting"):
                 continue
             if self.now - step.get("tried_at", 0) < NO_CHANGE_RETRY_EVERY:
                 continue
+            previous_stamp = step.get("tried_at")
             step["tried_at"] = self.now
             self._save_no_change(data)
             repo, _, number = ticket.rpartition("#")
@@ -10818,8 +10993,23 @@ class Station:
                     self._nothing_to_fix(repo, int(number), step["fix"], lane, name, brief)
                 else:
                     self._settle_no_change(repo, int(number), lane, name, brief)
+            except GitHubOutage:
+                self._restore_no_change_retry_stamp(ticket, run, previous_stamp)
+                raise
             except (GitHubError, OSError, StateError) as err:
                 _say("could not retry the no-change plan for %s: %s" % (ticket, err))
+
+    def _restore_no_change_retry_stamp(self, ticket: str, run: str,
+                                      previous_stamp: Optional[float]) -> None:
+        data = self._no_change_data()
+        step = data.get(ticket, {}).get("runs", {}).get(run, {})
+        if step.get("done") or not step.get("waiting") or step.get("tried_at") != self.now:
+            return
+        if previous_stamp is None:
+            step.pop("tried_at", None)
+        else:
+            step["tried_at"] = previous_stamp
+        self._save_no_change(data)
 
     def _reset_no_change(self, repo: str, number: int, lane: str, name: str) -> None:
         if not self._pushed(lane, name):
@@ -11487,10 +11677,21 @@ class Station:
         return None
 
     def _lanes_body(self, rows: List[Tuple[str, str, str, str]],
-                    pr_lines: Optional[List[str]] = None) -> str:
+                    pr_lines: Optional[List[str]] = None,
+                    subscriptions: Optional[List[Dict[str, Any]]] = None,
+                    allowances: Optional[List[Dict[str, Any]]] = None) -> str:
         summary = self._spend_shown()
         disk = [line for line in (self._disk_status_line(), self._watchdog_notice()) if line]
         probes = signin.by_slot(signin.read(self.s.home))
+        if subscriptions is None or allowances is None:
+            records = usage.read_snapshot(self.s.home)
+            if subscriptions is None:
+                published = subscription_view.dashboard_records(self.s.home, records, self.now)
+                subscriptions = subscription_view.read(
+                    self.s.home, self.now, os.environ, published,
+                    slot_running_until=self._usage_slot_running_until)
+            if allowances is None:
+                allowances = daily_allowance.snapshot(records, self.now, os.environ)
         body = "\n".join(
             [LANES_MARKER, "Updated " + self._utc(self.now),
              station_beat.stamp_line(station_beat.station_settings(os.environ)[0]), ""]
@@ -11501,7 +11702,8 @@ class Station:
                for row in rows]
             + ["", "Remote claims: muse %d/%d" % (
                 self._remote_claim_count("muse"), REMOTE_LANES["muse"]["slots"])]
-            + pace.lines(pace.read(self.s.home))
+            + subscription_view.lines(subscriptions)
+            + daily_allowance.lines(allowances)
             + (pr_lines or [])
             + self._scorecard_lines()
             + (["", summary.line()] if summary is not None else []))
@@ -11604,8 +11806,17 @@ class Station:
         # Claims paused or resumed for disk republishes (loom#1808).
         values["disk"] = "paused" if self._disk_status_line() else "ok"
         values["disk watchdog"] = self._watchdog_notice() or ""
-        # A new pace verdict or slot request republishes (loom#3630).
-        values["pace"] = pace.summary(pace.read(self.s.home))
+        # AI-REVIEW 2026-11-29 [Codex GPT-6/independent review] usage-clock-lane-status (PR #3730):
+        # Meters and runner heartbeats can advance before a late publication.
+        usage_now = self.now if self._fixed_pass_time else time.time()
+        records = usage.read_snapshot(self.s.home)
+        published = subscription_view.dashboard_records(self.s.home, records, usage_now)
+        subscriptions = subscription_view.read(
+            self.s.home, usage_now, os.environ, published,
+            slot_running_until=partial(self._usage_slot_running_until, now=usage_now))
+        allowances = daily_allowance.snapshot(records, usage_now, os.environ)
+        values["pace"] = subscription_view.signature(subscriptions)
+        values["daily allowances"] = daily_allowance.signature(allowances)
         if refresh_pr_counts:
             read_lines, read_at = self._repo_pr_lines(), self.now
             pr_lines = read_lines
@@ -11615,7 +11826,8 @@ class Station:
         if self._lanes_unchanged(repo, values):
             return
         number = self._lanes_issue(repo)
-        comment_id = self._upsert_lanes_comment(repo, number, self._lanes_body(rows, pr_lines))
+        comment_id = self._upsert_lanes_comment(
+            repo, number, self._lanes_body(rows, pr_lines, subscriptions, allowances))
         record = {"repo": repo, "issue": number, "comment_id": comment_id,
                   "values": values, "at": self.now}
         if read_lines is not None:
@@ -12878,14 +13090,20 @@ class Station:
         _say("triage %s: %d queued, %d triage, %d held" % (
             key, queued, triage_count, held))
 
-    def triage_backlogs(self) -> None:
+    def triage_backlogs(self, repos: Optional[Set[str]] = None) -> None:
         """Run brain.triage once an hour on every backlog goal home.
 
         A backlog goal is the goal home onboard opens: labelled loom:backlog,
         or titled "Backlog: ..." when opened before that label existed
         (docs/NAMING.md). The last run time per goal is kept in triage.json so a
         restart does not repeat a run. Goal homes are re-read at most once an
-        hour, so a pass that does no triage costs no extra GitHub calls."""
+        hour, so a pass that does no triage costs no extra GitHub calls.
+
+        With `repos`, only the goal homes of those repos are triaged, now,
+        whatever their hour: the intake calls it for the repos it just
+        labeled, so a ready issue is queued in the same pass (loom#3594).
+        brain.triage makes no model call, and the run stamps the goal's hour
+        as an hourly one does."""
         path = os.path.join(self.state, "triage.json")
         state = _read_json(path, {}, strict=False)
         if not isinstance(state, dict):
@@ -12895,7 +13113,9 @@ class Station:
             return
         fallback = set(state.get("_fallback", []))
         for key, (repo, number, last) in goals.items():
-            if self._triage_recent(last):
+            if repos is not None and repo not in repos:
+                continue
+            if repos is None and self._triage_recent(last):
                 continue
             try:
                 if key in fallback:
@@ -12918,7 +13138,8 @@ class Station:
                 continue
             state[key] = self.now
         _write_json(path, state)
-        self.file_validation_contracts()
+        if repos is None:
+            self.file_validation_contracts()
 
     # -- agent rewrites of loom:triage issues ----------------------------
     def _rewrite_goals(self) -> List[Tuple[str, str, int]]:
@@ -14187,6 +14408,7 @@ class Station:
             return
         cap = self.s.intake_per_run
         left, failed = cap, False
+        labeled: Set[str] = set()
         listings = [self._ready_issues] + ([self._open_issues] if self.s.intake_all else [])
         try:
             for listing in listings:
@@ -14194,7 +14416,10 @@ class Station:
                     if left <= 0 or self._deferred():
                         break
                     try:
-                        left -= self._intake_ready_repo(repo, left, listing)
+                        done = self._intake_ready_repo(repo, left, listing)
+                        left -= done
+                        if done:
+                            labeled.add(repo)
                     except RateLimited:
                         raise
                     except GitHubError as err:
@@ -14207,6 +14432,12 @@ class Station:
             done = cap - left
             _say("ready-for-agent intake: %d issue%s to loom:triage"
                  % (done, "" if done == 1 else "s"))
+        # Same pass (loom#3594): triage the repos just labeled now, so a ready
+        # issue with a complete brief is a loom:queued ticket before the pass
+        # ends, not an hour later. The budget check stands: deferred, it waits
+        # for the hourly triage as before.
+        if labeled and not self._deferred():
+            self.triage_backlogs(repos=labeled)
 
     def _intake_ready_repo(self, repo: str, left: int,
                            listing: Optional[Callable[[str], Iterator[Any]]] = None) -> int:
@@ -15466,6 +15697,7 @@ class Station:
                                       "filing and the rest of the settle step")
             raise
         self._read_facts = facts
+        self._report_transcript_coverage(facts.runs)
         self._unstick_lane_pulls(facts)
         self._create_verify_handoffs(facts)
         breaches = invariants.check(facts, _say)
@@ -15921,7 +16153,7 @@ class Station:
             self.gh, [repo for repo in self.s.repos if tickets.REPO_RE.fullmatch(repo)],
             state["scheduled_workflows"],
             lambda: (self._pass_counted() - read_start >= invariants.SCHEDULED_READ_MAX
-                     or self._deferred()), _say)
+                     or self._deferred()), _say, now=self.now)
         facts.unread = {**(facts.unread or {}), invariants.SCHEDULED_WORKFLOW_RED: unread}
 
     def _invariant_runs(self) -> List[invariants.Run]:
@@ -16216,6 +16448,28 @@ class Station:
             _say("could not read the transcript token parameter (%s); next pass"
                  % secret_read_reason(err))
             return None
+
+    def _report_transcript_coverage(self, runs: Optional[List[invariants.Run]]) -> None:
+        if not runs:
+            return
+        if not (self.s.transcript_url and self.s.transcript_token_ssm):
+            _say("transcript coverage: dashboard upload settings are missing")
+            return
+        token = self._transcript_token()
+        if token is None:
+            return
+        try:
+            url = brain_memory.dashboard_url(self.s.transcript_url, transcripts.COVERAGE_PATH)
+            slots = self.fetch_transcript_coverage(url, token).get("slots")
+        except (OSError, ValueError):
+            _say("transcript coverage: dashboard read unavailable")
+            return
+        if not isinstance(slots, list) or not all(isinstance(slot, str) for slot in slots):
+            _say("transcript coverage: dashboard sent an invalid slot list")
+            return
+        missing = {run.lane for run in runs}.difference(slots)
+        if missing:
+            _say("transcript coverage: no stored run in the last 24 hours for " + ", ".join(sorted(missing)))
 
     def upload_transcripts(self) -> None:
         """Upload each finished run's transcript to the dashboard once. A
@@ -17376,7 +17630,8 @@ class Station:
         for msg in messages:
             said = self._operator_said(msg)
             if said is not None:
-                self._relay_one(token, str(msg["id"]), *said)
+                self._relay_one(token, str(msg["id"]), *said,
+                                self._reply_quote(token, msg))
             ledger["after"] = str(msg["id"])
             _write_json(path, ledger)
 
@@ -17392,12 +17647,13 @@ class Station:
                 and str(f.get("url") or "").startswith("https://")]
         return (text, urls) if text or urls else None
 
-    def _relay_one(self, token: str, msg_id: str, text: str, urls: List[str]) -> None:
-        """Note one operator message, with a link to each attachment, on its
-        goal home, then acknowledge it in the channel. A GitHub error
-        propagates before the ledger moves, so the message is tried again
-        next pass; the acknowledgements are best effort once the note is
-        posted."""
+    def _relay_one(self, token: str, msg_id: str, text: str, urls: List[str],
+                   quote: str = "") -> None:
+        """Note one operator message, with a link to each attachment and a
+        quote of the channel message it answers, on its goal home, then
+        acknowledge it in the channel. A GitHub error propagates before the
+        ledger moves, so the message is tried again next pass; the
+        acknowledgements are best effort once the note is posted."""
         chan = self.s.channel_id
         goal = self._goal_for(text)
         if goal is None:
@@ -17424,6 +17680,11 @@ class Station:
                 "allowed_mentions": {"parse": []}})
             _say("operator message %s refused by the text checks" % msg_id)
             return
+        if quote:
+            # The quote copies a channel message the fleet or the operator
+            # already posted; it is appended after the text check, which
+            # guards the operator's own words.
+            note = note + "\n\n" + quote
         made = notify.post(self.gh, repo, number, OPERATOR_MARKER % msg_id + "\n" + note,
                            notify.RECORD).data
         link = str((made or {}).get("html_url") or "") if isinstance(made, dict) else ""
@@ -17436,6 +17697,47 @@ class Station:
                 "Noted for the brain", "on %s#%d" % (repo, number) if named else "", link])),
             "message_reference": {"message_id": msg_id, "fail_if_not_exists": False},
             "allowed_mentions": {"parse": []}})
+
+    def _reply_quote(self, token: str, msg: Dict[str, Any]) -> str:
+        """The block quoting the channel message an operator message
+        answers, or "" when it answers nothing quotable. Only the fleet's
+        own posts and the operator's own messages are quoted: a note is
+        public, and a bystander's words are not the operator's to relay.
+        Best effort throughout: an answered message that cannot be read
+        quotes as nothing, never an error."""
+        ref = msg.get("referenced_message")
+        if not isinstance(ref, dict):
+            ref = self._fetch_answered(token, msg)
+        if ref is None:
+            return ""
+        author = ref.get("author") if isinstance(ref.get("author"), dict) else {}
+        if not (author.get("bot") or str(author.get("id") or "") == self.s.mention):
+            return ""
+        content = str(ref.get("content") or "").strip()
+        if not content:
+            return ""
+        cut = len(content) > REPLY_QUOTE_MAX
+        if cut:
+            content = content[:REPLY_QUOTE_MAX]
+        lines = ["In reply to this channel message:"]
+        lines += ["> " + line for line in content.splitlines()]
+        if cut:
+            lines.append("> [truncated]")
+        return "\n".join(lines)
+
+    def _fetch_answered(self, token: str, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The channel message an operator message answers, read by the id
+        in its message_reference, or None when there is no reference or
+        the read fails."""
+        ref = msg.get("message_reference")
+        if not isinstance(ref, dict):
+            return None
+        mid = str(ref.get("message_id") or "")
+        if not mid.isdigit():
+            return None
+        ok, data = self._bot(token, "GET", "/channels/%s/messages/%s"
+                             % (self.s.channel_id, mid))
+        return data if ok and isinstance(data, dict) else None
 
     @staticmethod
     def _reply_text(body: str, link: str) -> str:
@@ -17604,6 +17906,11 @@ class Station:
             at = beat.get("at") if isinstance(beat, dict) else None
             if self._num(at):
                 out[lane] = max(0.0, self.now - at)
+                # What the read saw, for the silent line said after the
+                # factory's steps ran (loom#1281): by then a runner may be
+                # back, and the line would name it alive at the moment it
+                # was read as silent.
+                self.__dict__.setdefault("_silent_seen", {})[lane] = self._runner_state(lane)
         return out
 
     def _record_silent(self, found: Dict[str, List[Tuple[str, int]]],
@@ -17619,9 +17926,12 @@ class Station:
         for lane, held in found.items():
             saved[lane] = {"at": self.now, "silent_for": silent[lane],
                            "tickets": ["%s#%d" % item for item in held]}
-            _say("lane %s held %s while silent for %d minutes; runner seen as: %s"
+            now_state = self._runner_state(lane)
+            seen = getattr(self, "_silent_seen", {}).get(lane, now_state)
+            _say("lane %s held %s while silent for %d minutes; runner seen as: %s%s"
                  % (lane, ", ".join("%s#%d" % item for item in held),
-                    silent[lane] // 60, self._runner_state(lane)))
+                    silent[lane] // 60, seen,
+                    "" if seen == now_state else "; by this line: %s" % now_state))
         _write_json(path, saved)
 
     def _return_silent_briefs(self, found: Dict[str, List[Tuple[str, int]]]) -> None:
@@ -19596,16 +19906,23 @@ class Station:
                 self._check_disk_guard_ask()
             except (GitHubError, OSError) as err:
                 _say("disk guard ask failed: %s" % err)
-        self._tend_usage()
+        # Lane meters and heartbeats can advance during a long pass.
+        self._tend_usage(now=time.time())
 
-    def _tend_usage(self) -> None:
+    def _tend_usage(self, *, now: Optional[float] = None) -> None:
+        now = self.now if now is None else now
         try:
-            records = usage.collect(self.s.home, now=self.now)
+            records = usage.collect(self.s.home, now=now)
             usage.write(self.s.home, records)
-            self.upload_usage_limits(records)
+            published = subscription_view.dashboard_records(self.s.home, records, now, persist=True)
+            subscriptions = subscription_view.read(
+                self.s.home, now, os.environ, published,
+                slot_running_until=partial(self._usage_slot_running_until, now=now))
+            allowances = daily_allowance.snapshot(records, now, os.environ)
+            payload = subscription_view.for_upload(published, subscriptions, now)
+            self.upload_usage_limits(daily_allowance.for_upload(payload, allowances, now))
             waits = _read_json(os.path.join(self.state, "ticket-waits.json"), {}, strict=False)
-            pace.write(self.s.home, pace.plan(self.s.home, records, pace.queued(waits),
-                                              os.environ, self.now))
+            pace.write(self.s.home, pace.plan(self.s.home, records, pace.queued(waits), os.environ, now))
         except OSError as err:
             _say("could not write usage limits: %s" % err)
         try:
@@ -19699,7 +20016,14 @@ class Station:
                                    actor=actor, now=self.now).tend()
 
     def upload_usage_limits(self, records: List[Dict[str, Any]]) -> None:
-        """Send the current limits snapshot using the transcript upload token."""
+        """Spool the current limits snapshot on the station's disk, then send
+        it using the transcript upload token. The spool is written with or
+        without LOOM_TRANSCRIPT_URL: where the station cannot reach the
+        dashboard, a relay pod uploads it (bus/usage.py SPOOL_FILE)."""
+        try:
+            usage.write_spool(self.s.home, records, time.time())
+        except (OSError, TypeError, ValueError) as err:
+            _say("could not spool the usage snapshot: %s" % type(err).__name__)
         if not (self.s.transcript_url and self.s.transcript_token_ssm):
             return
         url = brain_memory.dashboard_url(self.s.transcript_url, "/api/usage")
@@ -19802,18 +20126,18 @@ def _inbox_pass(settings: Settings, state: str, gh: Optional[GitHub],
     consumer = event_inbox.select(os.environ, lease, _say)
     if consumer is None:
         return _locked_pass(settings, state, gh, hooks)
+    outcome: Dict[str, Any] = {}
     try:
         claimed = consumer.begin()
         priority = event_inbox.priority_repos([c.subject for c in claimed], settings.repos)
         if priority:
             _say("inbox: reading first: %s" % " ".join(priority))
-        outcome: Dict[str, Any] = {}
         code = _locked_pass(settings, state, gh, hooks, priority, outcome)
         if outcome.get("passed"):
             consumer.finish(event_inbox.run_ref(lease, time.time()))
         return code
     finally:
-        consumer.close()
+        consumer.close(github_outage=outcome.get("github_outage", False))
 
 
 def _locked_pass(settings: Settings, state: str, gh: Optional[GitHub],
@@ -19822,6 +20146,10 @@ def _locked_pass(settings: Settings, state: str, gh: Optional[GitHub],
     """The pass run() starts once it holds the lock. `priority` are the
     repos the inbox named; `outcome["passed"]` is set once run_pass returned,
     so the inbox marks its events done only after a pass that ran."""
+    # AI-REVIEW 2026-11-28 [claude-haiku-5-5/subscription] 3727-Elder-complexity (PR #3727):
+    # Create a local outcome only for callers without one, reducing two guards to one.
+    if outcome is None:
+        outcome = {}
     use_launchd = gh is None
     if gh is None:
         # The station calls GitHub only as its App (loom#3083).
@@ -19869,10 +20197,10 @@ def _locked_pass(settings: Settings, state: str, gh: Optional[GitHub],
         if isinstance(writers, set):
             writers.update(settings.authors)
         st.run_pass()
-        if outcome is not None:
-            outcome["passed"] = True
+        outcome["passed"] = True
     except GitHubOutage as err:
         paused = True
+        outcome["github_outage"] = True
         _say("GitHub outage: %s; the pass paused, nothing parked or failed" % err)
     except (RateLimited, TargetReached) as err:
         _say("%s; the pass stopped there" % err)

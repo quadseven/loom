@@ -216,6 +216,10 @@ SCHEDULED_STREAK = 3
 # Leave room in the 30-request allowance for the existing tracker filer.
 SCHEDULED_READ_MAX = 20
 SCHEDULED_PAGE_SIZE = 100
+# At most this many of those reads a pass go to the workflow lists that tell a
+# deleted or disabled workflow from a running one; each repo's list is read
+# again after a day, or when a failing workflow it does not name appears.
+WORKFLOW_READS = 2
 ROLL_MARKER = "<!-- loom:invariant roll v1 -->"
 ROLL_TITLE = "Invariant: %s in %s"
 ROLL_TITLE_RE = re.compile(r"^Invariant: [a-z-]+ in (.+)$")
@@ -1321,13 +1325,15 @@ def _scheduled_failures(runs: List[Dict[str, Any]], prior: Dict[str, str],
 
 
 def _read_scheduled_run_pages(gh: Any, repos: Sequence[str], deferred: Callable[[], bool],
-                              say: Say) -> Tuple[Dict[str, List[Dict[str, Any]]], set[str], int]:
-    """Read newest runs first, giving each repo a page before reading deeper."""
+                              say: Say, reserve: int = 0
+                              ) -> Tuple[Dict[str, List[Dict[str, Any]]], set[str], int]:
+    """Read newest runs first, giving each repo a page before reading deeper,
+    and leave `reserve` reads of the allowance unspent."""
     runs: Dict[str, List[Dict[str, Any]]] = {}
     complete = set()
     queue = [(repo, 1) for repo in repos]
     reads = first_pages = 0
-    while queue and reads < SCHEDULED_READ_MAX and not deferred():
+    while queue and reads < SCHEDULED_READ_MAX - reserve and not deferred():
         repo, page = queue.pop(0)
         reads += 1
         first_pages += page == 1
@@ -1352,29 +1358,104 @@ def _read_scheduled_run_pages(gh: Any, repos: Sequence[str], deferred: Callable[
     return runs, complete, first_pages
 
 
+def _workflows_stale(entry: Any, failing: Iterable[str], now: float) -> bool:
+    """A repo's cached workflow states need a new read: none yet, a day old,
+    or a failing workflow they do not name."""
+    if not isinstance(entry, dict) or now - float(entry.get("at") or 0) >= DAY:
+        return True
+    known = set(entry.get("active") or ()) | set(entry.get("inactive") or ())
+    return any(workflow not in known for workflow in failing)
+
+
+def _read_workflow_states(gh: Any, repo: str, failing: Iterable[str], now: float,
+                          say: Say) -> Optional[Dict[str, Any]]:
+    """The repo's active workflow ids and the failing ones that are not
+    active, or None when the list cannot be read whole."""
+    try:
+        data = gh.rest("GET", "/repos/%s/actions/workflows?per_page=100" % repo).data
+    except RateLimited:
+        raise
+    except (GitHubError, OSError) as err:
+        say("invariants: could not read the workflows of %s: %s" % (repo, err))
+        return None
+    rows = data.get("workflows") if isinstance(data, dict) else None
+    if (not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)
+            or data.get("total_count", len(rows)) != len(rows)):
+        say("invariants: could not read every workflow of %s" % repo)
+        return None
+    active = sorted(str(row.get("id")) for row in rows if row.get("state") == "active")
+    return {"at": now, "active": active,
+            "inactive": sorted(set(failing) - set(active))}
+
+
+def _drop_inactive_workflows(gh: Any, failures: Dict[str, Dict[str, str]],
+                             cache: Dict[str, Any], deferred: Callable[[], bool],
+                             now: float, say: Say) -> None:
+    """Drop the failing workflows a repo no longer runs: deleted, or not
+    active. Their last red runs stay in the run listing forever, so their
+    streak never breaks and the tracking issue never closes (loom#2526).
+    A repo whose workflow list cannot be read keeps every failure."""
+    for repo, failing in failures.items():
+        if not failing:
+            continue
+        if _workflows_stale(cache.get(repo), failing, now) and not deferred():
+            entry = _read_workflow_states(gh, repo, failing, now, say)
+            if entry is not None:
+                cache[repo] = entry
+        entry = cache.get(repo)
+        if isinstance(entry, dict):
+            for workflow in entry.get("inactive") or ():
+                failing.pop(workflow, None)
+
+
+def _workflow_cache(state: Dict[str, Any], repos: Sequence[str],
+                    prior: Dict[str, Any], now: float) -> Tuple[Dict[str, Any], int]:
+    """The cached workflow states of the scanned repos, and how many reads to
+    keep for the failing repos whose states need a new read."""
+    cache = state.get("workflows")
+    cache = {repo: cache[repo] for repo in repos if repo in cache} if isinstance(cache, dict) else {}
+    state["workflows"] = cache
+    stale = [repo for repo, failing in prior.items() if isinstance(failing, dict) and failing
+             and _workflows_stale(cache.get(repo), failing, now)]
+    return cache, min(WORKFLOW_READS, len(stale))
+
+
+def _is_public(rows: List[Dict[str, Any]]) -> bool:
+    repository = rows[0].get("repository") if rows else None
+    return isinstance(repository, dict) and repository.get("private") is False
+
+
 def read_scheduled_workflows(gh: Any, repos: Sequence[str], state: Dict[str, Any],
-                             deferred: Callable[[], bool], say: Say
+                             deferred: Callable[[], bool], say: Say,
+                             now: Optional[float] = None
                              ) -> Tuple[List[Tuple[str, str, Tuple[str, ...]]], Tuple[str, ...]]:
     """Update tracked failures and return the streaks and unread repos."""
+    now = time.time() if now is None else now
     repos = list(dict.fromkeys(repos))
     cursor = state.get("cursor", 0)
     cursor = cursor % len(repos) if repos and isinstance(cursor, int) else 0
     ordered = repos[cursor:] + repos[:cursor]
     prior = state.get("failures")
     prior = prior if isinstance(prior, dict) else {}
-    runs, complete, first_pages = _read_scheduled_run_pages(gh, ordered, deferred, say)
+    cache, reserve = _workflow_cache(state, repos, prior, now)
+    runs, complete, first_pages = _read_scheduled_run_pages(gh, ordered, deferred, say, reserve)
     state["cursor"] = cursor + (first_pages if first_pages < len(repos) else 1)
     state["failures"] = failures = {repo: prior[repo] for repo in repos
                                    if isinstance(prior.get(repo), dict)}
-    found = []
     for repo, rows in runs.items():
-        repository = rows[0].get("repository") if rows else None
-        public = isinstance(repository, dict) and repository.get("private") is False
-        failures[repo] = _scheduled_failures(rows, failures.get(repo, {}), repo in complete, public)
-        if failures[repo]:
-            found.append((repo, repo if public else "a private repo",
-                          tuple(name for _, name in sorted(failures[repo].items()))))
-    return found, tuple(repo for repo in repos if repo not in runs)
+        failures[repo] = _scheduled_failures(rows, failures.get(repo, {}), repo in complete,
+                                             _is_public(rows))
+    _drop_inactive_workflows(gh, {repo: failures[repo] for repo in runs}, cache, deferred, now, say)
+    return _streaks(runs, failures), tuple(repo for repo in repos if repo not in runs)
+
+
+def _streaks(runs: Dict[str, List[Dict[str, Any]]], failures: Dict[str, Dict[str, str]]
+             ) -> List[Tuple[str, str, Tuple[str, ...]]]:
+    """Each read repo with a failing workflow: its name as written, and the
+    failing workflows' labels."""
+    return [(repo, repo if _is_public(rows) else "a private repo",
+             tuple(name for _, name in sorted(failures[repo].items())))
+            for repo, rows in runs.items() if failures[repo]]
 
 
 def scheduled_workflow_red(f: Facts) -> List[Breach]:

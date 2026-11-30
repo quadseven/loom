@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import calendar
 import hashlib
+import os
 import re
+import subprocess
 import sys
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -27,9 +29,50 @@ from . import tickets
 # How often one incident gets a base-check run, and how often the station
 # reads it and its comments again.
 PROBE_EVERY = 3600
+# How long a failed probe on an unchanged head waits when no different
+# lane-host incarnation is recorded. A changed host ID permits retry after
+# the station's normal hourly read; otherwise one probe a day is cheap.
+SAME_HEAD_EVERY = 86400
 # The station's record of each held incident: when it was last read and
 # probed, when it opened, its last repeat, and when a probe last finished.
 LEDGER = "incident_probe.json"
+
+
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
+
+
+def host_incarnation(proc: str = "/proc") -> Optional[str]:
+    """Return boot/container incarnation material, or None if it is unknown.
+
+    macOS exposes a UUID for the current boot session. Linux combines its boot
+    UUID with PID 1's start ticks, distinguishing containers started during
+    the same kernel boot. Callers hash this material before publishing it.
+    """
+    if sys.platform == "darwin":
+        try:
+            result = subprocess.run(
+                ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"],
+                capture_output=True, check=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        boot_id = result.stdout.strip()
+        return "darwin\n" + boot_id.lower() if _UUID_RE.fullmatch(boot_id) else None
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        with open(os.path.join(proc, "sys", "kernel", "random", "boot_id"),
+                  encoding="ascii") as fh:
+            boot_id = fh.read().strip()
+        if not _UUID_RE.fullmatch(boot_id):
+            return None
+        with open(os.path.join(proc, "1", "stat"), encoding="ascii") as fh:
+            fields = fh.read().rsplit(")", 1)[1].split()
+        start_ticks = int(fields[19])  # field 22; fields after ")" begin at 3
+        if start_ticks < 0:
+            return None
+    except (OSError, ValueError, IndexError):
+        return None
+    return "linux\n%s\npid1-start-ticks:%d" % (boot_id.lower(), start_ticks)
 INCIDENT_MARKER = "<!-- loom:factory-incident v1 -->"
 # The runner's running count on an open incident (lanes/run_lane.sh).
 REPEAT_MARKER = "<!-- loom:incident-repeat v1 -->"
@@ -38,6 +81,11 @@ DELIVERABLE = "base-check"
 # in its own repo (loom#2983).
 CAUSE_AFTER = 3
 CAUSE_TITLE = "Fix the failing base check named by a factory incident"
+# An open incident this old with no claim, and no commit on its repo's
+# default branch for as long, is escalated once (loom#3538): a factory
+# incident held one repo for six days with no owner and no notice.
+ESCALATE_AFTER = 12 * 3600
+_ESCALATED_RE = re.compile(r"^Escalated:[ \t]*\S", re.M)
 _COUNT_RE = re.compile(r"^Still failing: (\d+) times since ", re.M)
 _CAUSE_RE = re.compile(r"^Cause:[ \t]*\S", re.M)
 _REPO_RE = re.compile(r"^Repo:[ \t]*([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)[ \t]*$", re.M)
@@ -185,6 +233,26 @@ def has_cause(body: Any) -> bool:
     return _CAUSE_RE.search(str(body or "")) is not None
 
 
+def unowned(issue: Dict[str, Any], now: float) -> bool:
+    """Whether an open incident is due its one escalation: filed at least
+    ESCALATE_AFTER ago, no claim label, and no Escalated line yet."""
+    opened = epoch(issue.get("created_at"))
+    claimed = any(str((label or {}).get("name") or "").lower().startswith("claim:")
+                  for label in issue.get("labels") or () if isinstance(label, dict))
+    return (issue.get("state") == "open" and opened is not None
+            and now - opened >= ESCALATE_AFTER and not claimed
+            and _ESCALATED_RE.search(str(issue.get("body") or "")) is None)
+
+
+def with_line(body: Any, key: str, line: str) -> str:
+    """The incident body with a `<key>: <line>` line after its `Ticket:` line
+    (at the end when it has none)."""
+    lines = str(body or "").rstrip("\n").split("\n")
+    at = next((i + 1 for i, text in enumerate(lines) if text.startswith("Ticket:")), len(lines))
+    lines.insert(at, "%s: %s" % (key, line))
+    return "\n".join(lines) + "\n"
+
+
 def incident_repo(body: Any) -> str:
     """The repo an incident names on its `Repo:` line, empty for a private
     repo, whose incident names a withheld alias instead."""
@@ -205,7 +273,8 @@ def cause_ticket(ref: str, body: Any) -> Tuple[str, str]:
             "Failing check and errors the incident records:\n\n%stext\n%s\n%s\n\n"
             "## What\nFind why the check fails on the default branch and fix it, so the "
             "incident closes.\n\n## Acceptance criteria\n- [ ] The repo's validation check "
-            "passes on the default branch.\n\n## Size\nS\n"
+            "passes on the default branch.\n\n## Out of scope\n- The held tickets "
+            "themselves: they resume once the base check passes.\n\n## Size\nS\n"
             % (ref, fence, detail.replace(fence, "'''"), fence))
     return CAUSE_TITLE, text
 
@@ -213,10 +282,7 @@ def cause_ticket(ref: str, body: Any) -> Tuple[str, str]:
 def with_cause(body: Any, line: str) -> str:
     """The incident body with a `Cause:` line after its `Ticket:` line (at the
     end when it has none)."""
-    lines = str(body or "").rstrip("\n").split("\n")
-    at = next((i + 1 for i, text in enumerate(lines) if text.startswith("Ticket:")), len(lines))
-    lines.insert(at, "Cause: " + line)
-    return "\n".join(lines) + "\n"
+    return with_line(body, "Cause", line)
 
 
 def main(argv: Sequence[str]) -> int:

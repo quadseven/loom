@@ -373,6 +373,32 @@ if [ -n "${LOOM_LANE_APPS:-}" ]; then
     unset LOOM_GITHUB_APP_KEY_FILE
   fi
 fi
+# A lane commit needs an author GitHub links to a login: the merge gate
+# refuses an unknown writer, and a host default such as loom-lane@local is one
+# (loom#3616). A lane LOOM_LANE_APPS does not map, whose author email is empty
+# or ends in @local, commits as its App's bot account instead.
+# LOOM_APP_IDENTITY_CMD, when set, prints the two lines (login, email) in place
+# of `python3 -m bus app git-identity`. A failed read changes nothing here: the
+# push step still refuses a commit whose author email ends in @local.
+lane_author_email="${GIT_AUTHOR_EMAIL:-$(git config --get user.email 2>/dev/null)}"
+if [ -z "${LANE_IDENTITY:-}" ] && [ -n "${LOOM_GITHUB_APP_ID:-}" ] &&
+   { [ -z "$lane_author_email" ] || [[ "$lane_author_email" == *@local ]]; }; then
+  if [ -n "${LOOM_APP_IDENTITY_CMD:-}" ]; then
+    APP_IDENTITY="$("$LOOM_APP_IDENTITY_CMD" 2>/dev/null)" || APP_IDENTITY=""
+  else
+    APP_IDENTITY="$(cd "$LOOM_ROOT" && timeout "$NET_TIMEOUT" python3 -B -m bus app git-identity 2>/dev/null)" ||
+      APP_IDENTITY=""
+  fi
+  APP_GIT_NAME="$(sed -n 1p <<< "$APP_IDENTITY")"
+  APP_GIT_EMAIL="$(sed -n 2p <<< "$APP_IDENTITY")"
+  if [[ "$APP_GIT_NAME" =~ ^[A-Za-z0-9-]+\[bot\]$ ]] &&
+     [[ "$APP_GIT_EMAIL" =~ ^[0-9]+\+[A-Za-z0-9-]+\[bot\]@users\.noreply\.github\.com$ ]]; then
+    export GIT_AUTHOR_NAME="$APP_GIT_NAME" GIT_COMMITTER_NAME="$APP_GIT_NAME" \
+      GIT_AUTHOR_EMAIL="$APP_GIT_EMAIL" GIT_COMMITTER_EMAIL="$APP_GIT_EMAIL"
+  else
+    echo "lane $SLOT: could not read the App's bot identity; commits keep the host author" >&2
+  fi
+fi
 # A lane writes only as its GitHub App (LOOM_GITHUB_APP_*, the Loom Lanes
 # App), never as the operator (loom#1142, loom#3083): lanes opened 58 pull
 # requests as the operator in a day. It clones over https, and each run mints
@@ -2348,6 +2374,32 @@ pick_held() {
   pick_refused "$out"
 }
 
+# A claude slot keeps to a share of its weekly allowance (bus/usage_cap.py,
+# loom#3660): before each run it reads its own meter and holds at its stop
+# (LOOM_<SLOT>_USAGE_STOP, default 90 percent) or while it is ahead of an even
+# pace to that stop by the reset (LOOM_<SLOT>_USAGE_SLACK, default 5 points),
+# the rule the Go plan keeps. 0 when the slot holds until CAP_UNTIL; CAP_NOTE
+# is the verdict either way. A check that gives no answer holds LIMIT_HOLD.
+CAP_UNTIL="" CAP_NOTE=""
+usage_capped() {
+  local out rc
+  CAP_UNTIL="" CAP_NOTE=""
+  [ "$LANE" = claude ] || return 1
+  out="$(PYTHONPATH="$LOOM_ROOT" timeout "$PROBE_TIMEOUT" python3 -B -m bus.usage_cap check \
+    "$LOOM_HOME/state/usage/$SLOT.meter.json" "$(lane_setting USAGE_STOP)" "$(lane_setting USAGE_SLACK)" 2>/dev/null)"
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    CAP_NOTE="$(printf '%s' "$out" | tr -cd '[:alnum:] ._:;()%/-' | cut -c1-200)"
+    return 1
+  fi
+  CAP_UNTIL="${out%%$'\t'*}" CAP_NOTE="${out#*$'\t'}"
+  if [ "$rc" -ne 3 ] || ! [[ "$CAP_UNTIL" =~ ^[0-9]+$ ]]; then
+    CAP_UNTIL=$(( $(date +%s) + LIMIT_HOLD )) CAP_NOTE="the usage cap check gave no answer"
+  fi
+  CAP_NOTE="$(printf '%s' "$CAP_NOTE" | tr -cd '[:alnum:] ._:;()%/-' | cut -c1-200)"
+  return 0
+}
+
 # The opencode binary a slot runs: LOOM_<SLOT>_OPENCODE, else opencode from
 # PATH. One slot can try a new major version (its installer would overwrite
 # the binary every other opencode lane runs) without moving the rest.
@@ -2952,6 +3004,48 @@ shared_incident_number() {  # kind
   fi
   printf '%s' "$listed" | head -1 | tr -cd '0-9'
 }
+# The incident a station probe brief names (Deliverable: base-check,
+# Incident: <factory repo>#N), when it is an open base-check incident whose
+# Repo: line is this repo or a private repo alias. An incident filed under a
+# per-host alias before the alias was derived from the repo id (loom#3573)
+# has a title no host rebuilds, so the title search never finds it: the
+# station's hourly probe of such a repo passed and the incident stayed open,
+# holding the repo's tickets. The station names the incident from the
+# tickets it holds, so the brief, not the title, ties it to this repo.
+probed_incident_number() {
+  local ref number issue
+  [ "${DELIVERABLE:-}" = base-check ] && [ -n "${BRIEF:-}" ] && [ -f "$BRIEF" ] || return 1
+  ref="$(field Incident "$BRIEF")" || return 1
+  case "$ref" in "$FACTORY_REPO#"*) number="${ref#"$FACTORY_REPO#"}" ;; *) return 1 ;; esac
+  [[ "$number" =~ ^[1-9][0-9]*$ ]] || return 1
+  issue="$(timeout "${NET_TIMEOUT:-30}" gh api "repos/$FACTORY_REPO/issues/$number" 2>>"${LOG:-/dev/null}")" || {
+    echo "could not read probed incident #$number on $FACTORY_REPO; it stays open until the next pass" >> "${LOG:-/dev/null}"
+    return 1
+  }
+  printf '%s' "$issue" | python3 -c '
+import json, re, sys
+try:
+    issue = json.load(sys.stdin)
+except (ValueError, TypeError):
+    sys.exit(1)
+if not isinstance(issue, dict):
+    sys.exit(1)
+body, labels = issue.get("body"), issue.get("labels")
+if not isinstance(body, str) or not isinstance(labels, list):
+    sys.exit(1)
+lines = body.splitlines()
+repos = [line for line in lines if line.startswith("Repo:")]
+valid = (issue.get("state") == "open" and "pull_request" not in issue
+         and any(isinstance(label, dict) and label.get("name") == "loom:factory" for label in labels)
+         and "<!-- loom:factory-incident v1 -->" in lines
+         and [line for line in lines if line.startswith("Kind:")] == ["Kind: base-check"]
+         and len(repos) == 1
+         and (repos[0] == "Repo: " + sys.argv[1]
+              or re.fullmatch(r"Repo: private repo [0-9a-f]{8}", repos[0]) is not None))
+sys.exit(0 if valid else 1)
+' "$REPO" || return 1
+  printf '%s' "$number"
+}
 # Close this repo's environment, contract and base-check incidents once the
 # check has passed on the unmodified base; the station then releases tickets.
 # A host-only red base (host_red_base) closes only the base-check one, with
@@ -2988,6 +3082,14 @@ resolve_factory_incidents() {
     fi
     rm -f "$file"
   done
+  case " $kinds " in
+    *" base-check "*)
+      number="$(probed_incident_number)" || return 0
+      PYTHONPATH="$LOOM_ROOT" python3 -B -m bus.shadow gh-guard --lane "$PWD" \
+        issue close --repo "$FACTORY_REPO" "$number" >>"$LOG" 2>&1 || return 0
+      gh issue close --repo "$FACTORY_REPO" "$number" --comment "Cleared: $text$(sign_tail)" >>"$LOG" 2>&1 || true
+      ;;
+  esac
 }
 # The factory repo is public, and an incident for a private repo once put
 # that repo's name, ticket and check command in it (loom#1040, loom#1273).
@@ -3062,6 +3164,34 @@ incident_filing_failed() {  # step, error file
   incident_text_clean "$line" || line="error text withheld"
   printf 'factory incident filing failed (%s: %s)' "$1" "$line"
 }
+# Lanes that hit one red base at once each find no open incident and each
+# file one: on 2026-11-29 three lanes opened three identical incidents in
+# the same second, and a pass closes one incident per title, so the other
+# two stayed open holding tickets. After filing, the lowest-numbered open
+# incident with this title and marker is the incident: a later one closes
+# itself as filed in the same moment and counts its run on the earlier one,
+# as settle_ask does for asks (loom#3536). Prints the surviving number. A
+# failed listing proves nothing, so the new incident then stays.
+settle_incident() {  # title, number, detail, ticket
+  local title="$1" number="$2" first
+  first="$(TITLE="$title" MARKER="$INCIDENT_MARKER" gh issue list --repo "$FACTORY_REPO" \
+             --state open --limit 200 --json number,title,body \
+             --jq '.[] | select(.title == env.TITLE and (.body | contains(env.MARKER))) | .number' \
+             2>>"$LOG" | tr -cd '0-9\n' | sort -n | head -1)" || first=""
+  if [ -z "$first" ] || [ "$first" -ge "$number" ]; then
+    printf '%s' "$number"
+    return 0
+  fi
+  if PYTHONPATH="$LOOM_ROOT" python3 -B -m bus.shadow gh-guard --lane "$PWD" \
+       issue close --repo "$FACTORY_REPO" "$number" >>"$LOG" 2>&1; then
+    gh issue close --repo "$FACTORY_REPO" "$number" --reason "not planned" --comment "Filed in the same moment as #$first, which holds this incident.$(sign_tail)" >/dev/null 2>>"$LOG" ||
+      echo "could not close the duplicate incident $FACTORY_REPO#$number" >> "$LOG"
+  fi
+  printf '%s' "$3" | upsert_sticky_comment "$FACTORY_REPO" "$first" "$INCIDENT_REPEAT_MARKER" repeat \
+    --headline "Still failing" --items-label "Tickets seen" --item "$4" ||
+    echo "could not update the open incident $FACTORY_REPO#$first" >> "$LOG"
+  printf '%s' "$first"
+}
 file_factory_incident() {  # kind, detail
   local kind="$1" detail="$2" title body number existing subject ticket err
   err="$(mktemp "${TMPDIR:-/tmp}/loom-incident-err.XXXXXX")" || err=/dev/null
@@ -3097,6 +3227,7 @@ file_factory_incident() {  # kind, detail
     fi
     number="${number##*/}"
     case "$number" in ''|*[!0-9]*) number="" ;; esac
+    [ -z "$number" ] || number="$(settle_incident "$title" "$number" "$detail" "$ticket")"
   fi
   if [ -n "$number" ]; then
     mkdir -p "$INCIDENT_DIR" && printf '%s\n' "$number" > "$(incident_file "$kind")"
@@ -3498,6 +3629,15 @@ check_uv_prepare() {
     [ -n "$req" ] && [[ "$req" =~ $spec_re ]] && reqs+=("$req")
   fi
   read -r -a baseline <<< "${LOOM_CHECK_PYTHONS-3.12 3.13 3.14}"
+  # The versions the contract itself names (`uv run --python 3.9` in a
+  # subdirectory whose pyproject the tree read never sees), plain versions
+  # only, whatever LOOM_CHECK_PYTHONS says; the first 5 unique ones, as for
+  # .python-version, so a contract cannot ask for an install per word.
+  while IFS= read -r req; do
+    baseline+=("${req##*[= ]}")
+  done < <(printf '%s\n%s\n' "${C_SETUP:-}" "${C_CHECK:-}" |
+           grep -oE -- '--python[= ]+[0-9]+(\.[0-9]+){0,2}([^0-9.]|$)' | sed -E 's/[^0-9.]$//' |
+           awk '!seen[$0]++' | head -n 5)
   for req in ${baseline[@]+"${baseline[@]}"}; do
     if ! [[ "$req" =~ $ver_re ]]; then
       printf 'contract_run: ignoring LOOM_CHECK_PYTHONS entry [%s]: not a version\n' "$req" >> "$LOG"
@@ -5196,6 +5336,31 @@ lane_extra_ready() {
   fi
 }
 
+# An operator's hold on one slot, LOOM_<SLOT>_HELD: a new slot can be deployed
+# and beat without taking a ticket until the operator clears it. Only the
+# slot's own name is read, never the lane-wide name lane_setting falls back
+# to: LOOM_CLAUDE_HELD is the claude slot's own setting, and read as a
+# fallback it would hold claude-2 too. Unset, empty, 0, false, no or off (any
+# case) leave the slot free; any other value holds it, so a mistyped value
+# holds rather than releases. Sets SLOT_HELD_WHY while it holds.
+SLOT_HELD_WHY=""
+slot_held() {
+  local name value
+  name="$(setting_var "$SLOT" HELD)"
+  value="$(printf '%s' "${!name:-}" | tr '[:upper:]' '[:lower:]')"
+  case "$value" in ''|0|false|no|off) return 1 ;; esac
+  SLOT_HELD_WHY="held: $name is set; the slot takes no tickets until it is cleared"
+}
+
+# A held slot beats unavailable on every pass and runs nothing: the station
+# shows it parked as held (bus/lane_state.py HELD), routes it no ticket and
+# moves a ticket already briefed to it on, as for a down lane. A brief in its
+# inbox stays where it is.
+if slot_held; then
+  heartbeat false "$SLOT_HELD_WHY"
+  exit 0
+fi
+
 # Timeouts must be positive integers: `timeout 0` means no limit at all, and a
 # wedged agent would then hold the lane lock forever.
 for t in "AGENT_TIMEOUT:$AGENT_TIMEOUT:60" "NET_TIMEOUT:$NET_TIMEOUT:1" "CHECK_TIMEOUT:$CHECK_TIMEOUT:60"; do
@@ -5365,8 +5530,14 @@ elif picks_model && pick_held; then
   LIMITED=1
   LIMIT_WHY="no model can run: $PICK_WHY"
   heartbeat false "limit: $LIMIT_WHY; unavailable until $(utc "$PICK_UNTIL")" "$PICK_UNTIL"
+elif usage_capped; then
+  # The slot's weekly use is at its stop or ahead of its pace: said
+  # available, it would spend the account's share past what it may.
+  LIMITED=1
+  LIMIT_WHY="$CAP_NOTE"
+  heartbeat false "limit: $LIMIT_WHY; unavailable until $(utc "$CAP_UNTIL")" "$CAP_UNTIL"
 else
-  heartbeat true ""
+  heartbeat true "$CAP_NOTE"
   lane_meter
 fi
 # Only the sandboxed lanes need the snapshot (codex and claude read the
@@ -5395,6 +5566,12 @@ for BRIEF in "$INBOX"/*.md; do
   # remote's default branch, which is not always where work lands.
   BASE_BRANCH="$(field Base "$BRIEF" || true)"
   DELIVERABLE="$(field Deliverable "$BRIEF" || true)"
+  BASE_CHECK_HOST_ID=""
+  if [ "$DELIVERABLE" = base-check ]; then
+    BASE_CHECK_HOST_ID="$(PYTHONPATH="$LOOM_ROOT" python3 -B -c \
+      'from bus.lane_state import host_identity; print(host_identity())' 2>/dev/null)"
+    [[ "$BASE_CHECK_HOST_ID" =~ ^[0-9a-f]{16}$ ]] || BASE_CHECK_HOST_ID=""
+  fi
   ISSUE_REF="$(field Issue "$BRIEF" || true)"
   ISSUE_NUMBER="${ISSUE_REF##*#}"
   [[ "$ISSUE_NUMBER" =~ ^[0-9]+$ ]] || ISSUE_NUMBER="$(printf '%s' "$TICKET" | sed -nE 's/^[^0-9]*([0-9]+).*/\1/p')"
@@ -5620,6 +5797,12 @@ for BRIEF in "$INBOX"/*.md; do
       park "$BRIEF" "limit: $LIMIT_WHY" limit; continue
     fi
     heartbeat true "model $MODEL in use ($MODEL_KIND)"
+  elif usage_capped; then
+    # The run before this one in the same pass may have reached the cap.
+    LIMITED=1
+    LIMIT_WHY="$CAP_NOTE"
+    heartbeat false "limit: $LIMIT_WHY; unavailable until $(utc "$CAP_UNTIL")" "$CAP_UNTIL"
+    park "$BRIEF" "limit: $LIMIT_WHY" limit; continue
   elif provider_at_limit; then
     hold_provider_limit
     park "$BRIEF" "limit: $LIMIT_WHY" limit; continue
@@ -5662,8 +5845,11 @@ for BRIEF in "$INBOX"/*.md; do
   if [ "$DELIVERABLE" != verify ] && [ "$DELIVERABLE" != review ] && ! prepare_validation >> "$LOG" 2>&1; then
     # A probe brief carries the check's exit only when the check ran: the
     # station counts the probe as run on that stamp alone (loom#3084).
-    [ "$DELIVERABLE" != base-check ] || [ -z "$BASELINE_EXIT" ] ||
+    if [ "$DELIVERABLE" = base-check ] && [ -n "$BASELINE_EXIT" ]; then
       printf 'Base-check-exit: %s\n' "$BASELINE_EXIT" >> "$BRIEF"
+      [ -z "$BASE_CHECK_HOST_ID" ] ||
+        printf 'Base-check-host-id: %s\n' "$BASE_CHECK_HOST_ID" >> "$BRIEF"
+    fi
     park "$BRIEF" "setup failed: $SETUP_REASON; the agent did not run" "$PARK_CLASS"; continue
   fi
   if [ "$DELIVERABLE" = base-check ]; then
@@ -5675,6 +5861,8 @@ for BRIEF in "$INBOX"/*.md; do
       park "$BRIEF" "base check: $REPO has no validation contract, so no base check ran"; continue
     fi
     printf 'Base-check-exit: %s\n' "$BASELINE_EXIT" >> "$BRIEF"
+    [ -z "$BASE_CHECK_HOST_ID" ] ||
+      printf 'Base-check-host-id: %s\n' "$BASE_CHECK_HOST_ID" >> "$BRIEF"
     echo "[$(date -u +%FT%TZ)] $TICKET done, base check passed on $BASE" >> "$LOG"
     mv "$BRIEF" "$INBOX/done/"
     continue

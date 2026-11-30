@@ -249,6 +249,23 @@ def digest(rule: Dict[str, str]) -> str:
     return hashlib.sha256(json.dumps([rule["source_ref"], rule["text"]]).encode("utf-8")).hexdigest()
 
 
+# An in-cluster Service name: <service>.<namespace>.svc, optionally .cluster.local.
+_SVC_HOST = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?\.[a-z0-9]([a-z0-9-]*[a-z0-9])?\.svc(\.cluster\.local)?$")
+
+
+def dashboard_url_allowed(url: str) -> bool:
+    """True for an https URL, or a plain-http one whose host is an in-cluster
+    Service. The cluster station reaches the dashboard's Service directly
+    (traffic never leaves the cluster network), while every other host keeps
+    the https-only rule. A URL carrying credentials is always refused."""
+    parts = urlsplit(url)
+    if parts.username is not None or parts.password is not None:
+        return False
+    if parts.scheme == "https" and parts.hostname:
+        return True
+    return parts.scheme == "http" and bool(_SVC_HOST.match(parts.hostname or ""))
+
+
 def dashboard_url(transcript_url: str, path: str) -> str:
     """LOOM_TRANSCRIPT_URL with its /api/transcripts path replaced by path;
     the query string is kept."""
@@ -267,30 +284,32 @@ def opener_for(proxy: str = "") -> urllib.request.OpenerDirector:
         _NoRedirect, urllib.request.ProxyHandler({"https": proxy, "http": proxy}))
 
 
-def fetch_json(url: str, token: str, what: str = "handoff", proxy: str = "") -> Dict[str, Any]:
+def fetch_json(url: str, token: str, what: str = "handoff", proxy: str = "", *,
+               timeout: float = FETCH_TIMEOUT, retry_delays: Tuple[float, ...] = FETCH_RETRY_DELAYS
+               ) -> Dict[str, Any]:
     """GET one of the dashboard's bearer-token reads (the handoff packet, the
     usage snapshot) as a JSON object, through proxy when one is given. Errors
     never carry the URL, the proxy or the token. Retries on connection
     failures and 5xx server errors."""
-    if not url.startswith("https://"):
-        raise OSError("the %s URL is not https" % what)
+    if not dashboard_url_allowed(url):
+        raise OSError("the %s URL is not https or an in-cluster service" % what)
     opener = opener_for(proxy)
-    req = urllib.request.Request(  # noqa: S310 - https only, checked above
+    req = urllib.request.Request(  # noqa: S310 - scheme checked above
         url, method="GET", headers={"User-Agent": "loom-brain", "Authorization": "Bearer " + token})
-    for attempt in range(len(FETCH_RETRY_DELAYS) + 1):
+    for attempt in range(len(retry_delays) + 1):
         try:
-            with opener.open(req, timeout=FETCH_TIMEOUT) as resp:  # noqa: S310
+            with opener.open(req, timeout=timeout) as resp:  # noqa: S310
                 status, raw = resp.status, resp.read(FETCH_MAX)
         except urllib.error.HTTPError as err:
             status, raw = err.code, b""
             err.close()
         except (urllib.error.URLError, OSError):
-            if attempt == len(FETCH_RETRY_DELAYS):
+            if attempt == len(retry_delays):
                 raise OSError("the %s read failed to connect" % what) from None
-            time.sleep(FETCH_RETRY_DELAYS[attempt])
+            time.sleep(retry_delays[attempt])
             continue
-        if status in FETCH_RETRY_STATUSES and attempt < len(FETCH_RETRY_DELAYS):
-            time.sleep(FETCH_RETRY_DELAYS[attempt])
+        if status in FETCH_RETRY_STATUSES and attempt < len(retry_delays):
+            time.sleep(retry_delays[attempt])
             continue
         break
     if status != 200:

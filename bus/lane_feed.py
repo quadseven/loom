@@ -46,7 +46,10 @@ as a local one's does; the offer is then withdrawn and a late report ignored.
 
 The station's offer writes are fenced by its lease (bus/station_lease.py):
 on Postgres the write is one statement that needs the lease row to hold the
-station's epoch. Pod clocks are trusted as cluster runner clocks are.
+station's epoch. An offer records that epoch; a station that takes the lease
+after another (two replicas, one holder) finds the brief missing from its own
+inbox and writes it back from the offer row instead of withdrawing the offer,
+so a run in flight survives the handover. Pod clocks are trusted as cluster runner clocks are.
 
 On the file backend the rows are JSON files below the station's loom home and
 a writer names itself; there is no authorization, so it serves one host and
@@ -70,7 +73,7 @@ import sys
 import time
 import uuid
 import zlib
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 from . import runners, spend, state_store
 from .labels import LANES, REMOTE_LANES
@@ -128,6 +131,56 @@ PUT_GRANT = ("INSERT INTO lane_feed_grant (slot, principal) VALUES (%s, %s) "
              "ON CONFLICT (slot) DO UPDATE SET principal = EXCLUDED.principal")
 DROP_GRANTS = "DELETE FROM lane_feed_grant WHERE NOT (slot = ANY(%s))"
 DROP_ALL_GRANTS = "DELETE FROM lane_feed_grant"
+# The table rights a pod's role holds, kept by the station as the tables' owner
+# (loom#3622): exactly these, to exactly the roles the setting names, so the
+# operator makes only the role and a role dropped from the setting loses them.
+POD_TABLE_RIGHTS = {"lane_feed": ("SELECT", "INSERT", "UPDATE"), "lane_feed_grant": ("SELECT",)}
+HELD_RIGHTS = ("SELECT grantee, table_name, privilege_type FROM information_schema.role_table_grants "
+               "WHERE table_schema = current_schema() AND table_name IN ('lane_feed', 'lane_feed_grant') "
+               "AND grantor = current_user AND grantee <> current_user")
+ROLES_PRESENT = "SELECT rolname FROM pg_roles WHERE rolname = ANY(%s)"
+
+
+def _role(principal: str) -> str:
+    """A role name as a quoted identifier. Only a name PRINCIPAL_RE takes is
+    ever quoted, so it holds no quote to escape."""
+    if not PRINCIPAL_RE.fullmatch(principal):
+        raise ValueError("not a database role name: %r" % principal)
+    return '"%s"' % principal
+
+
+def grant_rights(role: str) -> Tuple[str, ...]:
+    return tuple("GRANT %s ON %s TO %s" % (", ".join(rights), table, _role(role))
+                 for table, rights in sorted(POD_TABLE_RIGHTS.items()))
+
+
+def revoke_rights(role: str) -> str:
+    return "REVOKE ALL ON lane_feed, lane_feed_grant FROM %s" % _role(role)
+
+
+def rights_changes(held: Iterable[Tuple[str, str, str]], principals: Iterable[str],
+                   present: Iterable[str]) -> List[str]:
+    """The GRANT and REVOKE statements that leave exactly POD_TABLE_RIGHTS with
+    each present principal and nothing with any other role, from what is held
+    now; none when that already holds. A role not yet made is skipped: its pod
+    cannot connect, and the next pass grants it once it exists."""
+    want = {(table, right) for table, rights in POD_TABLE_RIGHTS.items() for right in rights}
+    has: Dict[str, Set[Tuple[str, str]]] = {}
+    for grantee, table, right in held:
+        has.setdefault(str(grantee), set()).add((str(table), str(right).upper()))
+    keep = set(principals) & set(present)
+    out: List[str] = []
+    for role in sorted(has):
+        if role not in keep and PRINCIPAL_RE.fullmatch(role):
+            out.append(revoke_rights(role))
+    for role in sorted(keep):
+        held_now = has.get(role, set())
+        if held_now == want:
+            continue
+        if held_now - want:
+            out.append(revoke_rights(role))
+        out.extend(grant_rights(role))
+    return out
 
 
 def feed_slots(env: Mapping[str, str]) -> Dict[str, str]:
@@ -270,8 +323,9 @@ class PostgresRows:
                             % (slot, name, epoch))
 
     def grant(self, slots: Mapping[str, str]) -> None:
-        """Keep lane_feed_grant equal to the station's setting; an empty
-        setting revokes every grant."""
+        """Keep lane_feed_grant equal to the station's setting, and the table
+        rights of the pods' roles with it (rights_changes); an empty setting
+        revokes every grant and every right."""
         def write(cur: Any) -> None:
             for slot, principal in sorted(slots.items()):
                 cur.execute(PUT_GRANT, (slot, principal))
@@ -279,6 +333,15 @@ class PostgresRows:
                 cur.execute(DROP_GRANTS, (sorted(slots),))
             else:
                 cur.execute(DROP_ALL_GRANTS, ())
+            principals = sorted(set(slots.values()))
+            cur.execute(HELD_RIGHTS, ())
+            held = [tuple(row) for row in cur.fetchall()]
+            present: List[str] = []
+            if principals:
+                cur.execute(ROLES_PRESENT, (principals,))
+                present = [str(row[0]) for row in cur.fetchall()]
+            for statement in rights_changes(held, principals, present):
+                cur.execute(statement, ())
         self._run(write)
 
     def close(self) -> None:
@@ -396,7 +459,30 @@ class Feed:
         if self.lease is not None:
             self.lease.check()
             epoch = self.lease.epoch
-        self.rows.write(slot, "offer", offer, epoch)
+        self.rows.write(slot, "offer", dict(offer, epoch=epoch) if epoch is not None else offer,
+                        epoch)
+
+    def _handed_over(self, slot: str, offer: Dict[str, Any]) -> bool:
+        """Whether this station took the lease after the one that wrote the
+        offer, so a brief missing from its inbox never was here. An offer
+        with no recorded epoch, or a station with no lease, is not one."""
+        if self.lease is None:
+            return False
+        written = offer.get("epoch")
+        if isinstance(written, bool) or not isinstance(written, int):
+            return False
+        return written != self.lease.epoch
+
+    def _rebuild(self, slot: str, offer: Dict[str, Any]) -> bool:
+        """Write the offered brief back into this station's inbox from the
+        offer row, which carries the whole brief. False when the row's brief
+        or ticket cannot be trusted as one."""
+        ticket = str(offer.get("ticket") or "")
+        brief = offer.get("brief")
+        if not runners.TICKET_RE.fullmatch(ticket) or not isinstance(brief, str):
+            return False
+        _write(os.path.join(self.inbox(slot), ticket + ".md"), brief.encode("utf-8"))
+        return True
 
     def tend(self) -> None:
         slots = feed_slots(self.env)
@@ -449,6 +535,15 @@ class Feed:
             report = self._pod_row(slot, "report", pod) or {}
             self._apply(slot, ticket, str(offer.get("id")), report)
             state = "done"
+        elif (not os.path.exists(os.path.join(self.inbox(slot), ticket + ".md"))
+              and self._handed_over(slot, offer) and self._rebuild(slot, offer)):
+            # The lease changed hands: the brief sat in the old holder's
+            # inbox, so it is rebuilt here and the offer stays the pod's.
+            self.say("lane pod %s: took over the offer of %s; its brief is back in the inbox"
+                     % (slot, ticket))
+            offer = dict(offer, state="offered")
+            self._put_offer(slot, offer)
+            return offer
         elif not os.path.exists(os.path.join(self.inbox(slot), ticket + ".md")):
             self.say("lane pod %s: %s left the inbox before its report; offer withdrawn"
                      % (slot, ticket))

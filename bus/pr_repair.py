@@ -22,7 +22,7 @@ import sys
 import tempfile
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from . import bug_refs, criteria_gate, hunt_plan, signature, text, tickets
+from . import bug_refs, hunt_plan, signature, text
 
 # Headings the runner injects into the PR body, in order.
 GENERATED_HEADINGS = ("## Why", "## Summary", "## Acceptance criteria",
@@ -187,8 +187,14 @@ def _checklist(brief: str, current_body: str, summary: str) -> str:
 
 def build_checklist(brief: str, checklist: str) -> str:
     """Carry each deferred live criterion into the PR using the ticket's wording."""
+    # The ticket reader loads here, not at import: bus.risk_line and the
+    # runner's public_refs and --apply calls never read it (#3662).
+    from . import tickets
     if not tickets.needs_buildable_deliverable(brief):
         return checklist
+    # Imported here: the lane runner calls this module once a pass for other
+    # commands, and the close gate's import graph is most of its start time.
+    from . import criteria_gate
     live = set(criteria_gate.live_criteria(brief))
     out = []
     for line in _lane_ticks(_brief_criteria(brief), checklist).splitlines():
@@ -242,13 +248,12 @@ def public_refs(text: str, repo: str) -> str:
     "issue N of another repo"; refs to `repo` itself stay. A public repo's
     pull request body passes the leak scan's cross-repo rule this way. The
     runner's first build (lanes/run_lane.sh) and every fix round use it."""
-    from .factory import SCAN_REF_RE  # the factory imports this module
     owner, name = repo.lower().split("/", 1)
 
     def word(m: "re.Match[str]") -> str:
         own = m.group(2).lower() == name and (m.group(1) or owner).lower() == owner
         return m.group(0) if own else "issue %s of another repo" % m.group(3)
-    return SCAN_REF_RE.sub(word, text)
+    return bug_refs.SCAN_REF_RE.sub(word, text)
 
 
 def _render_generated(brief: str, lane: str, model: str, ticket: str,

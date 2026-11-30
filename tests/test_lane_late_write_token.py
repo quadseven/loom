@@ -89,7 +89,7 @@ class LateWriteToken(unittest.TestCase):
     def run_script(self, call: str, *, age: int, valid: str, mint_fail: bool = False) -> list[str]:
         """Run `call` with a token minted `age` seconds ago as ghs_old."""
         script = (functions("lane_app_token", "fresh_app_token", "incident_file",
-                            "incident_filing_failed", "file_factory_incident",
+                            "incident_filing_failed", "settle_incident", "file_factory_incident",
                             "note_factory_incident", "resolve_factory_incidents")
                   + STUBS
                   + 'export GH_TOKEN=ghs_old\n'
@@ -114,7 +114,10 @@ class LateWriteToken(unittest.TestCase):
         return out[0], out[1]
 
     def writes(self) -> list[str]:
-        return self.used.read_text().splitlines() if self.used.exists() else []
+        # The duplicate check after a filing lists the open incidents: a
+        # read, not a write.
+        calls = self.used.read_text().splitlines() if self.used.exists() else []
+        return [c for c in calls if not c.startswith("issue list ")]
 
     def test_an_incident_after_an_hour_long_setup_is_filed_with_a_new_token(self):
         reason, token = self.note_incident(age=3700, valid="ghs_mint1")

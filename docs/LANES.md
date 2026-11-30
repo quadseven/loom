@@ -34,6 +34,43 @@ never merges. Heartbeats usage + model catalog to `state/usage/<lane>.json`.
 - Each pass writes `state/usage/<lane>.json` with the lane state, runner
   readiness, and time. A lane whose CLI or key is missing reports unavailable
   and leaves its briefs alone. The station routes only to serving lanes.
+- A claude slot keeps to a share of its weekly allowance (`bus/usage_cap.py`).
+  On each pass and before each run it reads its own meter,
+  `state/usage/<slot>.meter.json`, which every run writes from the CLI's
+  rate-limit events. It holds at `LOOM_<SLOT>_USAGE_STOP` percent of the
+  weekly window (default 90), and while its use is ahead of an even pace to
+  that stop by the reset: the stop times the share of the week gone, plus
+  `LOOM_<SLOT>_USAGE_SLACK` points (default 5). Each setting falls back to
+  `LOOM_CLAUDE_USAGE_STOP` and `LOOM_CLAUDE_USAGE_SLACK`. This is the rule
+  the OpenCode Go plan keeps (`plan_stop` in `bus/model_pick.py`). A hold is a
+  `limit:` heartbeat with a retry time, at the reset for the stop and at the
+  time the pace allows the reading for the pace, so the station sends the
+  slot nothing and the lane status names why. A serving slot's heartbeat
+  reason names its pace. No reading (no meter, or one from a week that has
+  reset) holds nothing: the run goes and records one. Use within a week never
+  falls, so an older reading of the current week still holds as a floor, and
+  every hold ends by the reset. A setting that is not a number holds the slot
+  until it is fixed.
+- Each claude slot signs in with `LOOM_<SLOT>_AUTH_FILE`, else
+  `LOOM_CLAUDE_AUTH_FILE` (a file holding a `claude setup-token` OAuth
+  token). A slot with its own file is another account: it has its own meter
+  and cap, and the pod's sign-in probe checks it alone.
+
+### A second Claude account
+
+A second operator's subscription runs as another claude slot with its own
+token and a lower stop, so the account's owner keeps the rest of the week:
+
+1. The account's owner runs `claude setup-token` and stores the token as a
+   SecureString in SSM, beside the first one (for example
+   `<your-ssm-prefix>/llm/claude_code_oauth_token_2`).
+2. The lane container syncs that parameter to a file, as it does the first
+   token, and the deployment adds the slot and its settings, for example
+   `LOOM_POD_SLOTS=claude claude-2`,
+   `LOOM_CLAUDE_2_AUTH_FILE=<path of the synced file>` and
+   `LOOM_CLAUDE_2_USAGE_STOP=60`.
+3. After the first run on the slot, `state/usage/claude-2.meter.json` holds
+   that account's reading, and `state/usage/claude-2.json` names its pace.
 
 ## How a lane is told to work
 
@@ -221,6 +258,12 @@ unset variables.
   to its no-commit outcome and holds no check slot. Verdicts live under
   the host's `state/base-verdicts/`;
   each write sweeps the ones older than a day.
+- Lanes that hit one red base at once can each find no open incident and
+  file one. After filing, the lane lists the open incidents with that title
+  and marker again: when a lower-numbered one exists, the new incident
+  closes as not planned, filed in the same moment, and its run counts on
+  the earlier incident's repeat comment. A failed listing leaves the new
+  incident open.
 - A passing base check closes the repo's open base-check and contract
   incidents from any lane host. The host keeps one file per incident under
   `state/incidents/`, but a host with no file looks the incident up on the
@@ -248,13 +291,25 @@ unset variables.
   and `Incident:` naming the incident. The runner clones the default
   branch, runs setup and the base check only, and runs no agent: a pass
   closes the incident through the close path above and the station
-  re-queues the held tickets, and a fail updates the incident's repeat
+  re-queues the held tickets. A pass also closes the incident the brief's
+  `Incident:` line names, once the runner reads it as an open base-check
+  incident whose `Repo:` line is this repo or a private repo alias: one
+  filed under a per-host alias before the derived alias has a title no
+  host rebuilds, and before this its probe passed every hour while it
+  stayed open. A fail updates the incident's repeat
   count and parks the brief. The runner stamps the brief
   `Base-check-exit: <code>` only when the check ran, and the station counts
   a probe as run on that stamp alone; a repo with no validation contract
   parks the brief with no stamp, since nothing was checked. Nothing is posted on any ticket. The station
   reads each held incident and its comments at most once an hour and keeps
   `state/station/incident_probe.json` (`bus/incident_probe.py`).
+- A completed probe records an opaque lane-host incarnation ID when its
+  source is available: macOS uses the boot-session UUID, and Linux combines
+  the kernel boot UUID with PID 1's start ticks. The raw source is not
+  published. After a failed probe, an unchanged head normally waits a day,
+  but the station retries after its hourly read sees a different host ID. A
+  legacy completed record without an ID gets one reseed probe; if the host ID
+  cannot be read, no changed-host retry is inferred.
 - The incident's fix is not held by it. When that hourly read finds a held
   ticket whose body (its status section aside) names the incident, as
   `owner/name#N`, `name#N`, its URL or a `Repairs incident: #N` header, or
@@ -266,6 +321,17 @@ unset variables.
   repo's other tickets stay held. The factory repo is public, so only
   comments by a `LOOM_BRIEF_AUTHORS` login count, for the fix and for the
   last repeat alike: a stranger's comment lifts no hold.
+- An incident nobody owns is escalated once (loom#3538). When that hourly
+  read finds a held incident filed by a `LOOM_BRIEF_AUTHORS` login at least
+  12 hours ago (`incident_probe.ESCALATE_AFTER`), with no `claim:` label,
+  no `Escalated:` line, and no commit on the held repo's default branch for
+  12 hours, the station files a `Difficulty: hard` fix ticket under the
+  held repo's goal home when the incident names no cause (so the lane runs
+  its strongest model), writes the `Cause:` line and an `Escalated:` line
+  with the held count on the incident, and pages the operator once with
+  the incident, its age and the held count. A private repo is named in
+  words on both. A page that did not go out waits in the probe ledger for
+  the next read.
 - A base check red only on the lane host is not a broken default branch.
   The runner treats a fresh red base run (exit 1 to 123, after its second
   run) as host-only red when all of these hold: GitHub's own check runs on
@@ -886,7 +952,13 @@ with the mapped values, drops any `LOOM_GITHUB_APP_KEY_FILE`, and sets the
 git author and committer name and email, so the push, the pull request and
 every comment the run posts are the mapped App's. The lane's container needs
 the mapped key readable through the same SSM read as any other key. A lane the
-map does not name keeps the lanes App exactly as before. The leak scan, the
+map does not name keeps the lanes App, and keeps the host's git author unless
+that author has no GitHub login: when its email is empty or ends in `@local`,
+`run_lane.sh` sets the author and committer to the lanes App's bot account
+(`python3 -m bus app git-identity` prints `<slug>[bot]` and
+`<id>+<slug>[bot]@users.noreply.github.com`; `LOOM_APP_IDENTITY_CMD` replaces
+it), so the merge gate can name the writer (loom#3616). If that read fails, the
+push step still refuses any commit whose author email ends in `@local`. The leak scan, the
 scope checks and every refusal are unchanged. A failed mint parks the run
 `[transient]` before anything is posted, and a map that cannot be read stops
 every lane before it takes a brief: a lane never writes as another App in
@@ -1046,12 +1118,16 @@ the review bot to review it again (`LOOM_REVIEW_AGAIN`, default
 `/grug improve`), and returns the ticket to `loom:pr`. A pull request that
 merges while its ticket waits at `loom:queued` or `loom:briefed` (a fix round
 sent it back and nobody took it yet, or the pull request opened and merged
-between two passes) moves the ticket to `loom:merged` with a one-line note,
-under the same author and trust rules as an open pull request, unless the
-ticket went back to queued or briefed after the merge. Before a fix brief's
-agent runs, the runner merges the default branch into the pull request's
-branch (the agent's sandbox cannot fetch): a clean merge is pushed even when
-the agent changes nothing, and a conflict is handed to the agent with the
+between two passes) moves the ticket to `loom:merged` with a one-line log
+entry. The station checks the paginated closed pull list and rereads the
+ticket before moving it. The same author and trust rules apply as for an
+open pull request. A ticket sent back to the queue after the merge stays
+eligible for its next attempt. A merge without a checklist goes on to
+verification.
+
+Before a fix brief's agent runs, the runner merges the default branch into
+the pull request's branch (the agent's sandbox cannot fetch): a clean merge
+is pushed even when the agent changes nothing, and a conflict is handed to the agent with the
 file list, its markers in the tree; the runner completes the merge, or parks
 the brief with "conflict markers left in FILES".
 A lane at a limit (its heartbeat reason starts `limit:`, as the spark lane's
@@ -1354,6 +1430,12 @@ everything else; the reads are one request per 100 open issues of a repo.
 At 60 an hour, 375 unseen issues are labelled in about 7 hours. It writes
 no comment and logs one line a run with the count. A run in which a repo
 read failed does not count toward the hour, so the next pass retries.
+When a run labels any issue, the station then triages those repos' backlog
+goal homes in the same pass, whatever their hour (loom#3594), so a labelled
+issue whose brief is complete is a `loom:queued` ticket before the pass ends
+instead of waiting up to an hour for the next triage. Triage makes no model
+call, and that run stamps the goal's hour as the hourly one does. When the
+pass's request budget is spent, it waits for the hourly triage as before.
 
 Labelling is not triage. The issues it labels wait for the agent rewrites
 (at most 6 an hour across the station, `REWRITE_STATION_PER_HOUR`; Agent
@@ -1361,6 +1443,8 @@ rewrites in docs/BRAIN.md) and the brain's triage step (up to 5 a tick, a
 tick about every 30 minutes), so a large intake drains at about 15 issues an
 hour, not at the intake's rate; those two caps bound it. A repo with a backlog goal home also has `triage_backlogs` (25 a run,
 before this intake in the pass), which queues a ready issue with no model.
+
+The station takes the plain cases without a model call: a ready issue with every brief section becomes a `loom:queued` ticket under its goal's intake epic, and `assign_queued` briefs a queued ticket to the first free serving lane by cost (Sparks, free providers, opencode-go, then the rest of `LANE_ORDER`), leaving an anthropic slot parked under the spend floor out. The brain keeps what fails a check: an incomplete issue stays at `loom:triage`, and a queued ticket with a hard pin, a hold or no acceptance box is briefed or rewritten at the brain's step.
 
 Each Loom sets these for itself when it installs; a second operator running
 from a clone of another operator's checkout must not inherit them:
@@ -1576,7 +1660,12 @@ with a Discord bot, at most every 30 seconds:
   followed by an `Attachments:` list with the link of each attached image or
   file, so the brain can open a screenshot (a message with only an
   attachment is noted too). Discord's attachment links expire after about a
-  day.
+  day. When the message is a reply to a channel message, the note also
+  quotes the answered message under an `In reply to this channel message:`
+  heading, capped at 1500 characters with a truncation marker, so a short
+  reply keeps the thing it points at. Only the fleet's own posts and the
+  operator's own messages are quoted, and an answered message that cannot
+  be read adds no quote.
   Messages from anyone else, bots included, are ignored. The goal is the one
   the message names: `owner/name#N` or `#N` of an open `loom:goal` issue in
   `LOOM_REPOS`, else a word of four or more letters found in one goal title
@@ -1635,7 +1724,9 @@ OpenAI, AWS and Cloudflare key shapes and bearer tokens replaced by
 `[redacted]`; each event is cut at 20,000 characters (a log keeps its tail)
 and the body at 8 MB, dropping the oldest tool results first.
 
-The station POSTs the body as JSON to `LOOM_TRANSCRIPT_URL` (https only) with
+The station POSTs the body as JSON to `LOOM_TRANSCRIPT_URL` (https, or plain
+http only to an in-cluster Service host such as
+`http://loom-dashboard.loom.svc:8080/api/transcripts`) with
 `Authorization: Bearer <token>`, the token read from the SSM parameter named
 by `LOOM_TRANSCRIPT_TOKEN_SSM` (in `LOOM_AWS_REGION`) with the webhook's
 reader, which gives up after 30 seconds. Set both when running
@@ -1646,6 +1737,12 @@ after 5 failures the run is given up with one line in `station.log`. Errors
 name only their type, never the URL or the token. The first pass after
 uploads are turned on records the runs already finished without sending
 them, and one pass sends at most 10 and stops at its first failure.
+
+The invariant pass compares its finished lane runs in the last 24 hours with
+the dashboard's authenticated transcript coverage read. `station.log` names
+the slots with recent runs and no stored transcript. An unavailable read or
+missing upload configuration is reported separately. The read has one attempt
+with a six-second socket timeout.
 
 A brain tick is finished when `state/brain.json` has `outcome` `ok` or
 `failed` and a numeric `started` (when `lanes/mac/brain.sh` started the
@@ -1881,8 +1978,9 @@ sleeps exactly `LOOM_STATION_INTERVAL` seconds.
   `run_ref`, after it checks the station lease again. Every write is fenced by
   the inbox lease's epoch. The pass then gives the inbox lease up.
 - A pass that stops early marks nothing done, and the next pass claims those
-  events again. A pass that dies leaves the inbox lease to expire with its TTL.
-  An event claimed 5 times without finishing is `dead`.
+  events again. A pass paused by a GitHub outage gives back the attempt while
+  it still holds both leases. A pass that dies leaves the inbox lease to expire
+  with its TTL. An event that uses five attempts without finishing is `dead`.
 - Between passes, `python3 -m bus station-wait` LISTENs for up to
   `LOOM_STATION_INTERVAL` seconds. A NOTIFY for this inbox ends the wait
   `LOOM_INBOX_DEBOUNCE` seconds (default 15) after the first pending event, so
@@ -2401,6 +2499,39 @@ cannot query the viewer or any other local service.
   into `state/usage/<slot>.meter.json` (`python3 -m bus.meter
   --codex-sessions`), so a station that cannot see that Codex home still
   records Codex usage (loom#3630).
+
+### Holding a slot out of dispatch
+
+`LOOM_<SLOT>_HELD` keeps one slot of any lane from taking tickets, so a new
+slot can be deployed and checked before it works:
+
+```sh
+LOOM_CLAUDE_2_HELD=1 lanes/mac/install.sh claude-2
+```
+
+While it holds, every pass of `lanes/run_lane.sh` writes an unavailable
+heartbeat and runs nothing: no brief is read, no agent starts, and a brief
+already in the slot's inbox stays there. The reason names the setting:
+
+```
+held: LOOM_CLAUDE_2_HELD is set; the slot takes no tickets until it is cleared
+```
+
+The station reads a `held:` reason as parked, `Held by the operator
+(LOOM_<SLOT>_HELD)` in the lane status table, so the slot shows as present
+and held, not stale. It routes the slot no ticket and moves a ticket already
+briefed to it to another lane, as for a down lane. A hold is not a limit: it
+has no retry time and raises no lane-held invariant.
+
+Unset, empty, `0`, `false`, `no` or `off` (any case) mean not held; any other
+value holds, so a mistyped value holds rather than releases. To clear it,
+unset the setting or set it to `0` in the slot's environment (reinstall the
+slot's job, or edit the pod's env) and the next pass works as before.
+
+The setting is read for the slot's own name only, with no lane-wide
+fallback: `LOOM_CLAUDE_HELD` holds the `claude` slot alone, never
+`claude-2`, and `LOOM_CLAUDE_2_HELD` never holds `claude`. To hold every
+slot of a lane, set each slot's own name.
 
 ### One slot on opencode 2.0
 
@@ -3041,8 +3172,13 @@ before.
 - Lane pods run agent code, so they are trusted less than the station. A
   pod connects as a role of its own (`LOOM_LANE_DB_HOST`, `LOOM_LANE_DB_NAME`,
   `LOOM_LANE_DB_USER`, `LOOM_LANE_DB_PASSWORD`), never the station's, and
-  that role is granted `SELECT, INSERT, UPDATE` on `lane_feed` and `SELECT`
-  on `lane_feed_grant` only, never `loom_state` or `station_lease`. The
+  that role holds `SELECT, INSERT, UPDATE` on `lane_feed` and `SELECT` on
+  `lane_feed_grant` only, never `loom_state` or `station_lease`. The station
+  keeps those rights itself (loom#3622): each pass it grants them to every
+  role in its setting that exists, takes back any other right on the two
+  tables it granted, and revokes every right of a role no longer in the
+  setting, so the operator makes only the role and its password. A role
+  not made yet is skipped and picked up on the pass after it exists. The
   station owns both tables and makes them on first use, with row-level
   security on `lane_feed`: a role reads only the rows of the slots
   `lane_feed_grant` gives it, and writes only their `claim`, `beat` and
@@ -3075,7 +3211,13 @@ before.
   statement that needs the lease row at the station's epoch. A fed slot is
   never held by the station host's load, and is not a cluster runner slot
   (a slot in both settings is refused). Pod clocks are trusted as runner
-  clocks are.
+  clocks are. Each offer records the epoch that wrote it. With two station
+  replicas, a replica that takes the lease at another epoch finds the
+  offered brief missing from its own inbox (the old holder's disk) and
+  writes it back from the offer row, restamping the offer, so a run in
+  flight finishes and lands on its ticket instead of being withdrawn and
+  re-run. An offer with no recorded epoch, or a brief that left the inbox
+  under the same epoch, is withdrawn as before.
 - Needs the operator: a database role per lane pod with the grants above.
 
 ## Lanes on cluster runners

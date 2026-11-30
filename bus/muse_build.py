@@ -450,6 +450,33 @@ def _git(*args: str) -> str:
                           text=True).stdout.strip()
 
 
+def commit_author(gh: Any, login: str) -> Dict[str, str]:
+    """The git author and committer identity GitHub maps to `login`, using
+    GitHub's bot noreply address `<id>+<login>@users.noreply.github.com`."""
+    user = gh.rest("GET", "/users/%s" % urllib.parse.quote(login, safe="")).data
+    user_id = user.get("id") if isinstance(user, dict) else None
+    if not isinstance(user_id, int) or isinstance(user_id, bool) or user_id <= 0:
+        raise GitHubError("GitHub did not return a user id for %s" % login)
+    return {
+        "name": login,
+        "email": "%d+%s@users.noreply.github.com" % (user_id, login),
+    }
+
+
+def push(gh: Any, repo: str, number: int) -> str:
+    """Push the build branch through the API, writing each commit with the
+    agent-meta-muse App's bot noreply author and committer so GitHub maps
+    every commit to its login and the merge gate's writer check accepts it."""
+    login = check_identity(gh)
+    item = gh.rest("GET", "/repos/%s/issues/%d" % (repo, number)).data or {}
+    author = commit_author(gh, login)
+    return lane.push_branch(
+        gh, repo, number,
+        branch=branch_for(number, str(item.get("title") or "")),
+        author=author,
+    )
+
+
 def open_pr(gh: Any, repo: str, number: int, base: str, body: str,
             title: Optional[str] = None) -> Dict[str, Any]:
     check_identity(gh)
@@ -512,10 +539,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
         repo, number = _ticket(args.ticket)
         if args.command == "push":
-            check_identity(gh)
-            item = gh.rest("GET", "/repos/%s/issues/%d" % (repo, number)).data or {}
-            print(lane.push_branch(gh, repo, number,
-                                   branch=branch_for(number, str(item.get("title") or ""))))
+            print(push(gh, repo, number))
         elif args.command == "pr":
             with open(args.file, encoding="utf-8") as fh:
                 made = open_pr(gh, repo, number, args.base, fh.read(), args.title)

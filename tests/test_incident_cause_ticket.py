@@ -92,3 +92,30 @@ class CauseWriteFails(tbs.Base):
                 runner._read_probed_incident("%s#99" % tbs.REPO, {}, ["%s#12" % tbs.REPO])
         self.assertEqual(filed.call_count, 1)
         self.assertIn("Cause: %s#501\n" % tbs.REPO, self.fake.issues[99]["body"])
+
+
+class CauseTicketForm(unittest.TestCase):
+    """The cause ticket passes the intake's own form check (#3649): the
+    tests above mock brief_intake, so a body missing a required section was
+    refused live for every repo while they passed."""
+
+    BODY = ("<!-- loom:factory-incident v1 -->\n\nRepo: example-owner/example-repo\n"
+            "Kind: base-check\nTicket: example-owner.example-repo-1-r1\n\n"
+            "check: bash scripts/check.sh (exit 1)\nTypeError: expected str\n")
+    REF = "example-owner/example-repo" + "#" + "9"
+
+    def test_the_cause_ticket_meets_the_intake_form(self):
+        from bus import brain  # noqa: PLC0415
+        title, text = incident_probe.cause_ticket(self.REF, self.BODY)
+        brain._check_brief_args(title, text, None, None, None)
+
+    def test_a_missing_section_is_named_in_the_refusal(self):
+        from bus import brain  # noqa: PLC0415
+        title, text = incident_probe.cause_ticket(self.REF, self.BODY)
+        text = text.replace("## Out of scope", "## Elsewhere")
+        with self.assertRaisesRegex(ValueError, "## Out of scope"):
+            brain._check_brief_args(title, text, None, None, None)
+
+
+if __name__ == "__main__":
+    unittest.main()

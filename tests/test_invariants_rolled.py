@@ -470,6 +470,49 @@ class ScheduledWorkflowTest(StationBase):
                                 for _, path in self.gh.calls), repo)
 
 
+    def test_a_deleted_workflow_red_streak_clears_the_list(self):
+        # loom#2526: a workflow deleted after three red scheduled runs keeps
+        # those runs in the listing forever, so its streak never broke and
+        # the tracking issue could never close.
+        self.gh.scheduled_runs[REPO] = self.runs(1, "Nightly build", *("failure",) * 3)
+        self.run_at(T0)
+        (issue,) = self.breaches()
+        self.assertIn("Nightly build", issue["body"])
+
+        self.gh.workflows[REPO] = []
+        self.run_at(T0 + invariants.DAY + 300)
+        self.assertEqual([i["number"] for i in self.breaches()], [issue["number"]])
+        self.assertIn(invariants.ROLL_NONE, issue["body"])
+        self.assertNotIn("Nightly build", issue["body"])
+
+    def test_a_disabled_workflow_is_never_listed(self):
+        self.gh.scheduled_runs[REPO] = (self.runs(1, "Nightly build", *("failure",) * 3)
+                                        + self.runs(2, "Daily check", *("failure",) * 3))
+        self.gh.workflows[REPO] = [{"id": 1, "state": "disabled_manually"},
+                                   {"id": 2, "state": "active"}]
+        self.run_at(T0)
+        (issue,) = self.breaches()
+        self.assertIn("Daily check", issue["body"])
+        self.assertNotIn("Nightly build", issue["body"])
+
+    def test_an_unreadable_workflow_list_keeps_the_streak(self):
+        self.gh.scheduled_runs[REPO] = self.runs(1, "Nightly build", *("failure",) * 3)
+        self.gh.workflows[REPO] = GitHubError("Bad Gateway", 502)
+        self.run_at(T0)
+        (issue,) = self.breaches()
+        self.assertIn("Nightly build", issue["body"])
+
+    def test_the_workflow_list_is_read_again_only_after_a_day(self):
+        self.gh.scheduled_runs[REPO] = self.runs(1, "Nightly build", *("failure",) * 3)
+        self.run_at(T0)
+        listed = "/repos/%s/actions/workflows?per_page=100" % REPO
+        self.assertEqual(sum(p == listed for _, p in self.gh.calls), 1)
+        self.run_at(T0 + 300)
+        self.assertEqual(sum(p == listed for _, p in self.gh.calls), 1)
+        self.run_at(T0 + invariants.DAY + 300)
+        self.assertEqual(sum(p == listed for _, p in self.gh.calls), 2)
+
+
 class OldIssueSubjectTest(unittest.TestCase):
     """loom#2260 passed the 12-hex half of a breach key to settled(), and
     _invariant_settled reads only owner/name#N, so nothing could ever close.

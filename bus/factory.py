@@ -204,9 +204,9 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import quote
 
-from . import human_claims, no_change
+from . import bug_refs, human_claims, no_change
 from . import already_done, answer, bench, brain, brain_hold, brief_check, change_class, claimed, closing, comment_findings, converge, criteria_gate, flake, history, hold_boxes, hunk_overlap, hunt_plan, labels, landing, merge_tier, merge_verdict, naming, notify, operator_hold, pr_repair, scope_fit, split, stale_claims, status, tickets, vacuous
-from .github import GitHub, GitHubError, RateLimited, ShadowHeld, rest_login
+from .github import GitHub, GitHubError, GitHubOutage, RateLimited, ShadowHeld, rest_login
 from .labels import HUMAN_LABELS, NEEDS_HUMAN, REMOTE_LANES, needs_human
 from . import runners
 from .tickets import FIX_MARKER, PRIORITIES, priority_of
@@ -385,6 +385,12 @@ ANTHROPIC = ("anthropic",) + tuple("anthropic-%d" % n for n in range(2, 9))
 # lanes only, beat available and sat idle while medium and hard tickets
 # waited "no free lane in tier" (tests/test_bus_codex_slots.py).
 CODEX = ("codex",) + tuple("codex-%d" % n for n in range(2, 17))
+# The claude lane, claude-2 (a second subscription on its own sign-in) and
+# claude-3 and claude-4 (more parallel runs on that second account,
+# labels.SLOTS). LANE_ORDER names them all, so a queued ticket reaches any; the
+# LADDER rungs still name claude alone, so a climbing ticket keeps the rung
+# rules the factory tests pin (tests/test_bus_claude_slots.py).
+CLAUDE = ("claude", "claude-2", "claude-3", "claude-4")
 # The slots that draw on one API credit: an empty credit holds all of them.
 # run_lane.sh reads this set (`python3 -m bus.factory credit-slots`).
 SHARED_CREDIT = ANTHROPIC
@@ -432,7 +438,7 @@ OPENCODE_GO = ("opencode-go", "opencode-go-1", "opencode-go-2", "opencode-go-3",
 LANE_ORDER: Tuple[str, ...] = (
     SPARKS
     + FREE_POOL + ("openrouter", "tinker", "workersai", "zen", "zai", "copilot")
-    + OPENCODE_GO + CODEX + ("claude", "agy", "muse")
+    + OPENCODE_GO + CODEX + CLAUDE + ("agy", "muse")
     + ANTHROPIC)
 # What a lane costs, for the dashboard's Tiers and allowances page (loom#968):
 # own-hardware (the Sparks), free (a free provider's allowance), subscription
@@ -679,9 +685,8 @@ LEAK_HIT_RE = re.compile(r"^\s*\S+:(\d+)\s+\[([\w-]+)\]\s")
 LEAK_REF_RULE = "private-issue-ref"
 CRITERION_RE = re.compile(r"^-\s+\[([ xX])\]\s+(.+?)\s*$")
 NOT_BUILT_RE = re.compile(r"\s*;\s*not built:\s*\S.+$", re.I)
-# The scanner's cross-repo reference shape: [owner/]name#N.
-SCAN_REF_RE = re.compile(r"(?<![\w/-])(?:([a-z0-9][a-z0-9._-]*)/)?"
-                         r"([a-z][a-z0-9_]*(?:-[a-z0-9]+)*[a-z0-9])#(\d+)\b", re.I)
+# The scanner's cross-repo reference shape (bus/bug_refs.py).
+SCAN_REF_RE = bug_refs.SCAN_REF_RE
 BODY_LEAK_MARKER = "<!-- loom:body-leak-repaired %s -->"
 BODY_LEAK_HOLD_MARKER = "<!-- loom:body-leak-hold %s -->"
 # On the ticket: the station put it under an epic for this head commit.
@@ -719,6 +724,14 @@ NO_CRITERIA_NOTE = (
     "Held for the brain (needs-brain): this ticket has no acceptance criteria a lane "
     "can prove. Add an `## Acceptance criteria` section with at least one `- [ ]` "
     "checkbox; no lane takes it until then.")
+
+# The one note on a queued ticket filed by hand that names no test
+# (Factory._no_test, brief_check.hand_filed_verdict).
+NO_TEST_NOTE = (
+    "Held for the brain (needs-brain): none of this ticket's acceptance boxes names the "
+    "test that proves it. Add one `- [ ] ` box that names a test file path, a command "
+    "that runs tests in CI or a throwaway environment, or a test that fails without the "
+    "change and passes with it; no lane takes it until then.")
 
 NO_AREA_NOTE = (
     "Held for the brain (needs-brain): this repo files every ticket under an area of "
@@ -1519,11 +1532,15 @@ def unticked_criteria(ticket_body: str, pull_bodies: Sequence[str]) -> List[str]
     return left
 
 
-def unbuilt_criteria(ticket_body: str, pull_bodies: Sequence[str]) -> List[str]:
+def unbuilt_criteria(ticket_body: str, pull_bodies: Sequence[str], *,
+                     allow_unreported: bool = False) -> List[str]:
     """The unticked boxes that send a ticket back for more work: its code
     boxes. A box marked "not built: <reason>" answers a lane's gate but is
     still unbuilt, so a partial merge sends its ticket back (loom#2026). Live
-    and operator boxes are the verify path's, so alone they send nothing back."""
+    and operator boxes are the verify path's, so alone they send nothing back.
+    A pre-claim check can let verification judge a merge with no report."""
+    if allow_unreported and not any(acceptance_criteria(body) for body in pull_bodies):
+        return []
     return [text for text in unticked_criteria(ticket_body, pull_bodies)
             if criteria_gate.kind(NOT_BUILT_RE.sub("", text)) == criteria_gate.CODE]
 
@@ -2273,6 +2290,60 @@ class Factory:
         return found + vacuous.base_run_findings(repo, base, sha, modules,
                                                  self.base_clone)
 
+    def _prior_vacuous_fixture_findings(
+            self, issue: Dict[str, Any], comments: Sequence[Dict[str, Any]]) -> List[Tuple[int, str]]:
+        """Fixture findings from fix comments, attributed to the run's model rung."""
+        claim_models_by_comment = {id(comment): model for comment, model in
+                                   claim_models(issue, comments) if comment is not None}
+        prior: List[Tuple[int, str]] = []
+        current_model = None
+        for comment in comments:
+            body = str(comment.get("body") or "")
+            if any(int(match.group(1)) == 0 for match in RUNG_RE.finditer(body)):
+                prior.clear()
+                current_model = None
+            if id(comment) in claim_models_by_comment:
+                current_model = claim_models_by_comment[id(comment)]
+            if not body.startswith(FIX_MARKER) or not current_model:
+                continue
+            rung = next((rung_number for rung_number, (_, model) in enumerate(CLIMB, 1)
+                         if model == current_model), 0)
+            if not rung:
+                continue
+            for match in re.finditer(r"^Factory finding: (.+)$", body, re.M):
+                prior.extend((rung, item.strip()) for item in match.group(1).split("; ")
+                             if item.strip().startswith(vacuous.FIXTURE_FINDING_PREFIX))
+        return prior
+
+    def _repeated_vacuous_findings(
+            self, repo: str, full: Dict[str, Any], issue: Dict[str, Any],
+            comments: Sequence[Dict[str, Any]], findings: Sequence[str]) -> List[str]:
+        """Fixture findings repeated on a previous, lower ladder rung."""
+        footer = self._footer(repo, full)
+        model = footer[1] if footer else issue_model(issue)
+        rung = next((rung_number for rung_number, (_, name) in enumerate(CLIMB, 1)
+                     if name == model), 0)
+        return vacuous.repeated_fixture_findings(
+            findings, self._prior_vacuous_fixture_findings(issue, comments), rung)
+
+    def _hold_repeated_vacuous_findings(self, repo: str, issue: Dict[str, Any],
+                                        findings: Sequence[str]) -> None:
+        """Hold a repeated fixture gate finding for the brain, without a rung."""
+        names = _labels(issue)
+        if "needs-brain" in names:
+            return
+        finding = "; ".join(findings)
+        self._status_note(repo, int(issue["number"]),
+                          "Not climbing the model ladder: the vacuous-test gate found the same "
+                          "fixture finding on two rungs. The repeated finding is quoted here: "
+                          '"%s". The brain decides whether the ticket needs a fixture exemption.'
+                          % finding)
+        labels = names + ["needs-brain"]
+        self.gh.rest("PUT", "/repos/%s/issues/%d/labels" % (repo, int(issue["number"])),
+                     {"labels": labels})
+        issue["labels"] = [{"name": label} for label in labels]
+        self.actions += 1
+
     def _needs_test(self, repo: str, number: int, issue: Dict[str, Any]) -> bool:
         """Does this pull request change code and no test, in a repo and on a
         ticket that ask for tests?"""
@@ -2731,21 +2802,52 @@ class Factory:
             runs = self._runs[sha] = self._check_runs(repo, sha)
         return not any(r.get("conclusion") in brain.FAILED_CONCLUSIONS for r in (runs or ()))
 
-    def _close_past_ladder_pr(self, repo: str, pr: Dict[str, Any]) -> None:
+    def _past_ladder_pr_reopened(self, repo: str, number: int) -> bool:
+        """A different actor reversing the station's close takes over the pull request."""
+        notes = (str(c.get("body") or "") for c in self._comments(repo, number))
+        if not any(note.startswith("Closed by the station: its ticket ")
+                   and "past the last rung of the model ladder" in note for note in notes):
+            return False
+        events = self.gh.paginate("/repos/%s/issues/%d/events" % (repo, number))
+        lifecycle = sorted(
+            (e for e in events if isinstance(e, dict)
+             and e.get("event") in ("closed", "reopened")),
+            key=lambda e: (_ts(e.get("created_at")), str(e.get("id") or "").zfill(20)),
+        )
+        if len(lifecycle) < 2:
+            return False
+        closed, reopened = lifecycle[-2:]
+        if (closed["event"], reopened["event"]) != ("closed", "reopened"):
+            return False
+        closer, opener = (
+            rest_login(actor).lower() if isinstance(actor, dict) else ""
+            for actor in (closed.get("actor"), reopened.get("actor"))
+        )
+        if not closer or not opener or closer == opener:
+            return False
+        station = brain.writer_login(self.gh).lower()
+        return not station or closer == station
+
+    def _close_past_ladder_pr(self, repo: str, pr: Dict[str, Any],
+                              comment: str = "") -> bool:
         """Close an open lane pull request whose ticket is past the last rung of
         the model ladder, naming why, so the lane does not stall on it
         indefinitely. Leaves it open when its head has green checks and no
-        conflict, for the brain's ruling."""
+        conflict, or a different actor reopened it. Return whether it closed."""
         number = int(pr["number"])
         if self._past_ladder_pr_green(repo, pr):
             _say("%s#%d kept open past the model ladder: its head has green checks" % (repo, number))
-            return
-        comment = ("Closed by the station: its ticket is past the last rung of the "
+            return False
+        if self._past_ladder_pr_reopened(repo, number):
+            _say("%s#%d kept open past the model ladder: another actor reopened it" % (repo, number))
+            return False
+        comment = comment or ("Closed by the station: its ticket is past the last rung of the "
                    "model ladder and is left loom:failed for the brain, which re-briefs "
                    "the work as a new loom:ticket.")
         self.close(self.gh, repo, number, comment)
         self.actions += 1
         _say("closed %s#%d: its ticket is past the model ladder" % (repo, number))
+        return True
 
     def _send_back(self, repo: str, pr: Dict[str, Any], issue: Dict[str, Any],
                    comments: List[Dict[str, Any]], why: str,
@@ -3019,7 +3121,11 @@ class Factory:
                             prs: Sequence[Dict[str, Any]], closed: set) -> None:
         """Close the superseded lane pull requests of one ticket (item names it)."""
         ticket_number = int(item["number"])
-        ticket = ticket_map.get(ticket_number) or self._ticket(repo, ticket_number)
+        # Another operator's claim can exclude the ticket from the trusted map.
+        observed = ticket_map.get(ticket_number) or self._dependency(repo, ticket_number)
+        if observed and observed.get("state") == "open" and person_claim(observed):
+            return
+        ticket = observed if observed and self._trusted_ticket(observed) else None
         if ticket and _state(ticket) in ("merged", "shipped", "verified"):
             merged = self._merged_pull(repo, ticket_number)
             if merged is not None:
@@ -3036,14 +3142,16 @@ class Factory:
                 return
             if ticket.get("state") == "open":
                 return
-        ended =self._ended_note(repo, ticket, ticket_map) if ticket else None
+        ended = self._ended_note(repo, ticket, ticket_map) if ticket else None
         if ended is not None:
             for pr in prs:
                 if self.actions >= MAX_ACTIONS:
                     return
-                if "past the last rung of the model ladder" in ended and self._past_ladder_pr_green(repo, pr):
-                    continue
-                self._close_ended_pr(repo, pr, ended)
+                if "past the last rung of the model ladder" in ended:
+                    if not self._close_past_ladder_pr(repo, pr, ended):
+                        continue
+                else:
+                    self._close_ended_pr(repo, pr, ended)
                 closed.add(int(pr["number"]))
         elif len(prs) > 1:
             newest = max(prs, key=lambda p: (_ts(p.get("created_at")), int(p["number"])))
@@ -3343,6 +3451,11 @@ class Factory:
         faults = pr_faults(details, full, runs)
         vacuity = self._vacuous_findings(repo, number, full, issue)
         if vacuity:
+            repeated = self._repeated_vacuous_findings(
+                repo, full, issue, comments, vacuity)
+            if repeated:
+                self._hold_repeated_vacuous_findings(repo, issue, repeated)
+                return
             finding = "; ".join(vacuity)
             self._send_back(repo, full, issue, comments,
                             "vacuous-test gate: " + finding, finding=finding)
@@ -4262,7 +4375,11 @@ class Factory:
         body = ("Difficulty: medium\n\n## Why\nThe lane pull request marked these ticket criteria as not built.\n\n"
                 "## What\nComplete the remaining acceptance criteria.\n\n## Acceptance criteria\n" +
                 "\n".join("- [ ] " + item for item in criteria) +
-                "\n\n## Size\nS\n\n## Out of scope\n- None\n\nPart of #%d\n" % epic)
+                # The marker: the factory wrote this ticket from one a lane
+                # already built, no person by hand, so the claim-time test
+                # hold passes it over (brief_check.hand_filed_verdict).
+                "\n\n## Size\nS\n\n## Out of scope\n- None\n\n%s\n\nPart of #%d\n"
+                % (brief_check.TEST_MARKER, epic))
         made = self.gh.rest("POST", "/repos/%s/issues" % repo, {
             "title": title, "body": body, "labels": ["loom:ticket", "loom:queued"]}).data or {}
         if placed:
@@ -4350,6 +4467,8 @@ class Factory:
             names = flake.flaky_names(self.gh, repo, runs, (self.review_check, self.plan_check))
             if not names or not flake.rerun_once(self.gh, repo, runs, names):
                 return False
+        except GitHubOutage:
+            raise
         except GitHubError as err:
             _say("could not re-run infra-failed jobs on %s#%d (%s); judged as usual"
                  % (repo, number, err))
@@ -5640,11 +5759,15 @@ class Factory:
             self._waiting(repo, issue["number"], CAP_WAIT)
             return "waits: " + CAP_WAIT
         held = (self._brief_wait(repo, issue) or self._no_criteria(repo, issue)
-                or self._live_only_wait(repo, issue)
+                or self._live_only_wait(repo, issue) or self._no_test(repo, issue)
                 or self._no_split(repo, issue)
                 or self._no_area(repo, issue) or self._superseded_or_blocked(repo, issue))
         if held:
             return "waits: " + held
+        if "needs-brain" in _labels(issue):
+            reason = "waits for the brain (needs-brain)"
+            self._waiting(repo, issue["number"], reason)
+            return "waits: " + reason
         # A ticket held by After: is never briefed: the station refuses the
         # claim each pass, and the lane it was given counts it as load and
         # sits idle until the other ticket merges (2026-10-22).
@@ -5687,6 +5810,27 @@ class Factory:
             self.actions += 1
             _say("held queued %s#%d for the brain: no acceptance criteria" % (repo, number))
         reason = "has no acceptance criteria"
+        self._waiting(repo, number, reason)
+        return reason
+
+    def _no_test(self, repo: str, issue: Dict[str, Any]) -> str:
+        """Why a queued ticket filed by hand whose boxes name no test gets no
+        lane, or "" (brief_check.hand_filed_verdict, the reading the station's
+        claim and the lane's own check share). Like _no_criteria it gains
+        needs-brain and one note naming the missing box, once. A ticket the
+        brief command or the rewrite filed, and one created before the rule,
+        are never held here."""
+        if brief_check.hand_filed_verdict(issue) is None:
+            return ""
+        number = int(issue["number"])
+        if "needs-brain" not in _labels(issue):
+            self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
+                         {"labels": ["needs-brain"]})
+            issue["labels"] = list(issue.get("labels") or []) + [{"name": "needs-brain"}]
+            notify.post(self.gh, repo, number, NO_TEST_NOTE, notify.HELD)
+            self.actions += 1
+            _say("held queued %s#%d for the brain: no acceptance box names a test" % (repo, number))
+        reason = "names no test in an acceptance box"
         self._waiting(repo, number, reason)
         return reason
 
@@ -6378,10 +6522,11 @@ class Factory:
 
     @staticmethod
     def _guarded(step: Callable[..., None], repo: str, item: Dict[str, Any], *rest: Any) -> bool:
-        """One item's failure is logged and never stops the others; False
-        when the step failed."""
+        """Log item failures and return False. A GitHub outage stops the pass."""
         try:
             step(repo, item, *rest)
+        except GitHubOutage:
+            raise
         except (GitHubError, ValueError, KeyError, TypeError) as err:
             _say("%s on %s#%s failed: %s" % (getattr(step, "__name__", "step"), repo,
                                              item.get("number"), err))

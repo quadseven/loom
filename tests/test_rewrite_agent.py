@@ -4,6 +4,8 @@ and a fake aws on PATH, and the real sandbox-exec, as the station runs it."""
 import json
 import re
 import os
+import shutil
+import socket
 import subprocess
 import tempfile
 import time
@@ -80,6 +82,17 @@ shift 2
 exec "$@"
 """
 
+# Fake bwrap: records its argv, runs what follows the -- separator, and
+# succeeds for the readiness probe (no separator), as a pod's bwrap does.
+FAKE_BWRAP = """#!/usr/bin/env bash
+printf '%s\n' "$*" >> @BWRAP_LOG@
+while [ $# -gt 0 ]; do
+  [ "$1" = -- ] && { shift; exec "$@"; }
+  shift
+done
+exit 0
+"""
+
 FAKE_LANE = """#!/usr/bin/env bash
 log=@LANE_LOG@
 printf '%s|%s|%s|%s\n' "$(basename "$0")" "$*" "$HOME" "$PWD" >> "$log"
@@ -111,6 +124,7 @@ class RewriteAgentTest(unittest.TestCase):
         self.agent_log = root / "agent.log"
         self.lane_log = root / "lane.log"
         self.sandbox_log = root / "sandbox.log"
+        self.bwrap_log = root / "bwrap.log"
         self.write_fake_opencode("1.18.4")
         self.write_tool(self.bin / "aws", FAKE_AWS)
         self.write_tool(self.bin / "sandbox-exec", FAKE_SANDBOX.replace("@SANDBOX_LOG@", str(self.sandbox_log)))
@@ -368,6 +382,97 @@ class RewriteAgentTest(unittest.TestCase):
         argv = self.agent()["argv"]
         self.assertRegex(argv, rf"^run --server http://127\.0\.0\.1:\d+ --auto -m {re.escape(MODEL)} --print-logs --log-level ERROR --format json$")
         self.assertNotIn("--standalone", argv)
+
+    def no_seatbelt_path(self):
+        """A PATH like a Linux pod's: the system tools but no sandbox-exec
+        (macOS keeps one in /usr/bin, so the folders are linked in one by one)."""
+        system = Path(self._tmp.name) / "system-bin"
+        system.mkdir(exist_ok=True)
+        for folder in ("/usr/bin", "/bin", "/usr/sbin", "/sbin"):
+            for tool in sorted(Path(folder).iterdir()) if Path(folder).is_dir() else ():
+                link = system / tool.name
+                if tool.name != "sandbox-exec" and not link.exists() and os.access(tool, os.X_OK):
+                    link.symlink_to(tool)
+        extra = [d for d in ("/opt/homebrew/bin", "/usr/local/bin")
+                 if Path(d).is_dir() and not (Path(d) / "sandbox-exec").exists()]
+        return ":".join([str(self.bin), str(system), *extra])
+
+    def bwrap_env(self, **env):
+        (self.bin / "sandbox-exec").unlink()
+        self.write_tool(self.bin / "bwrap", FAKE_BWRAP.replace("@BWRAP_LOG@", str(self.bwrap_log)))
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)
+        self.addCleanup(listener.close)
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            closed_port = closed.getsockname()[1]
+        base = {"PATH": self.no_seatbelt_path(), "LOOM_SANDBOX": "bwrap", "KUBERNETES_SERVICE_HOST": "",
+                "LOOM_EGRESS_DENY_PROBES": "127.0.0.1:%d" % closed_port,
+                "LOOM_EGRESS_ALLOW_PROBE": "127.0.0.1:%d" % listener.getsockname()[1]}
+        base.update(env)
+        return base
+
+    @unittest.skipUnless(sandbox_caps.LOCALHOST, sandbox_caps.NO_LOCALHOST)
+    def test_a_cluster_pod_runs_the_rewriter_in_bwrap_with_no_sandbox_exec(self):
+        # The station moved to a Linux pod with bwrap and no sandbox-exec, and
+        # every rewrite failed with "sandbox-exec not available" (2026-11-28).
+        env = self.bwrap_env()
+        self.assertIsNone(shutil.which("sandbox-exec", path=env["PATH"]))
+        result = self.run_wrapper("Rewrite this", args=("-", "codex/test-model"), env_overrides=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '{"action":"skip","reason":"fake"}\n')
+        runs = self.bwrap_log.read_text().splitlines()
+        agent_runs = [line for line in runs if line.endswith(" -- codex exec --sandbox read-only "
+                                                             "--skip-git-repo-check --json --model test-model -")]
+        self.assertEqual(len(agent_runs), 1, runs)
+        # The lanes' bwrap profile: an empty root, HOME absent, the scratch
+        # home bound in, secrets masked.
+        for words in ("--unshare-pid", "--tmpfs /run/secrets", "--tmpfs /var/run/secrets", "--remount-ro /"):
+            self.assertIn(words, agent_runs[0])
+        self.assertIn("run/rewrite.", agent_runs[0])
+        self.assertNotIn("--bind %s %s" % (self.home, self.home), agent_runs[0])
+        self.assertFalse(self.sandbox_log.exists())
+
+    def test_bwrap_fails_closed_without_a_declared_egress_policy(self):
+        # bwrap narrows no network: with no egress probes no agent runs, and
+        # no key is read.
+        env = self.bwrap_env(LOOM_EGRESS_DENY_PROBES="", LOOM_EGRESS_ALLOW_PROBE="")
+        result = self.run_wrapper(env_overrides=env)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("set LOOM_EGRESS_DENY_PROBES", result.stderr)
+        self.assertFalse(self.agent_log.exists())
+        self.assertNotIn("aws ssm", self.log.read_text())
+
+    @unittest.skipUnless(sandbox_caps.LOCALHOST, sandbox_caps.NO_LOCALHOST)
+    def test_bwrap_refuses_a_pod_whose_blocked_address_connects(self):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)
+        self.addCleanup(listener.close)
+        env = self.bwrap_env(LOOM_EGRESS_DENY_PROBES="127.0.0.1:%d" % listener.getsockname()[1])
+        result = self.run_wrapper(args=("-", "codex/test-model"), env_overrides=env)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("egress not narrowed", result.stderr)
+        self.assertFalse(self.lane_log.exists())
+
+    def test_the_default_seatbelt_still_needs_sandbox_exec(self):
+        # Off a cluster pod nothing changes: seatbelt is the default and a
+        # host without sandbox-exec runs no agent.
+        (self.bin / "sandbox-exec").unlink()
+        result = self.run_wrapper(args=("-", "codex/test-model"),
+                                  env_overrides={"PATH": self.no_seatbelt_path()})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("rewrite_agent: sandbox-exec not available", result.stderr)
+        self.assertFalse(self.lane_log.exists())
+
+    def test_an_unknown_sandbox_is_refused(self):
+        result = self.run_wrapper(args=("-", "codex/test-model"), env_overrides={"LOOM_SANDBOX": "jail"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unknown LOOM_SANDBOX 'jail'", result.stderr)
+        self.assertFalse(self.lane_log.exists())
 
     def test_the_lanes_and_the_rewriter_share_one_sandbox(self):
         shared = LANES / "agent_sandbox.sh"

@@ -12,7 +12,7 @@ from unittest import mock
 from shadow_env import setUpModule, tearDownModule  # noqa: F401
 
 from bus import brain, claimed, comment_findings, factory, hunt_plan, labels, merge_tier, pr_repair, station, status, tickets
-from bus.github import GitHubError, RateLimited, Response, ShadowHeld
+from bus.github import GitHub, GitHubError, GitHubOutage, RateLimited, Response, ShadowHeld
 from bus.tickets import FIX_MARKER
 
 REPO = "example-org/example-repo"
@@ -30,7 +30,9 @@ NO_OPUS = ("claude",) + factory.ANTHROPIC
 
 # An acceptance criteria section with one box: a queued ticket without one
 # gets no lane (loom#2249).
-ACCEPTANCE = "\n## Acceptance criteria\n\n- [ ] x\n"
+# The box names a test: a ticket created after brief_check.TEST_RULE_SINCE
+# whose boxes name none gets no lane (#3299).
+ACCEPTANCE = "\n## Acceptance criteria\n\n- [ ] tests/test_x.py passes\n"
 
 
 def lane_models(**models):
@@ -161,6 +163,18 @@ class FakeGitHub:
         if method == "GET":
             return self._get(path)
         return self._write(method, path, body)
+
+    def fail_request(self, suffix, status_code):
+        rest = self.rest
+        client = GitHub("test", transport=lambda *_: (status_code, {}, b"{}"))
+        client.outage_aware = True
+
+        def route(method, path, body=None, etag=None, ok=()):
+            if path.endswith(suffix):
+                return client.rest(method, path, body, etag=etag, ok=ok)
+            return rest(method, path, body, etag=etag, ok=ok)
+
+        self.rest = route
 
     def _get(self, path):
         if "/rules/branches/main" in path:
@@ -512,6 +526,57 @@ class PullRequests(Base):
         self.assertEqual(self.merged, [])
         self.assertIn("_MonitorMap.__getitem__", f.notes)
 
+    def test_the_same_fixture_gate_finding_on_two_rungs_holds_for_the_brain(self):
+        finding = "changes a fixture used by test test_expected"
+        self.gh.ticket(5, "pr", lane="codex",
+                       body="Difficulty: medium\nModel: gpt-6-luna\n\n## Why\nx\n")
+        self.gh.pull(50, 5, created=factory.STUCK_AGE + 3600,
+                     body=footer("codex", "gpt-6-luna"))
+        claim = "Claimed for lane %s (body sha256 %s)"
+        self.gh.comments[5] = [
+            {"body": factory.RUNG_MARKER % 1, "user": ME},
+            {"body": claim % ("claude", "0" * 12), "user": ME},
+            {"body": FIX_MARKER + "\nPull request: %s#50, branch loom/5-test\n\n"
+                              "Factory finding: " % REPO + finding, "user": ME},
+            {"body": factory.RUNG_MARKER % 2, "user": ME},
+            {"body": claim % ("codex", "0" * 12), "user": ME},
+        ]
+
+        with mock.patch.object(factory.vacuous, "pull_findings", return_value=[finding]):
+            self.go()
+
+        names = [label["name"] for label in self.gh.issues[5]["labels"]]
+        self.assertIn("needs-brain", names)
+        self.assertIn("loom:pr", names)
+        self.assertEqual((self.fixed, factory.rung_of(self.gh.comments[5])), ([], 2))
+        self.assertTrue(any(('"%s"' % finding) in str(comment.get("body") or "")
+                            for comment in self.gh.comments[5]))
+
+    def test_a_different_fixture_gate_finding_still_climbs_to_the_next_rung(self):
+        earlier = "changes a fixture used by test test_previous"
+        current = "changes a fixture used by test test_current"
+        self.gh.ticket(5, "pr", lane="codex",
+                       body="Difficulty: medium\nModel: gpt-6-luna\n\n## Why\nx\n")
+        self.gh.pull(50, 5, created=factory.STUCK_AGE + 3600,
+                     body=footer("codex", "gpt-6-luna"))
+        claim = "Claimed for lane %s (body sha256 %s)"
+        self.gh.comments[5] = [
+            {"body": factory.RUNG_MARKER % 1, "user": ME},
+            {"body": claim % ("claude", "0" * 12), "user": ME},
+            {"body": FIX_MARKER + "\nPull request: %s#50, branch loom/5-test\n\n"
+                              "Factory finding: " % REPO + earlier, "user": ME},
+            {"body": factory.RUNG_MARKER % 2, "user": ME},
+            {"body": claim % ("codex", "0" * 12), "user": ME},
+        ]
+
+        with mock.patch.object(factory.vacuous, "pull_findings", return_value=[current]):
+            self.go()
+
+        self.assertNotIn("needs-brain", factory._labels(self.gh.issues[5]))
+        self.assertEqual(factory.rung_of(self.gh.comments[5]), 3)
+        self.assertEqual(self.model(5), "claude-opus-5-5")
+        self.assertTrue(self.fixed)
+
     def test_a_pull_request_with_unbuilt_non_live_criteria_goes_back(self):
         criteria = ["A%d" % n for n in range(1, 6)] + ["Live: observed after deploy"]
         ticket_body = ("Difficulty: medium\n\n## Why\nx\n\n## Acceptance criteria\n" +
@@ -588,6 +653,12 @@ class PullRequests(Base):
         self.assertEqual(self.merged, [(50, (REPO, 5))])
         self.assertEqual(len(self.gh.filed), 1)
         self.assertIn("- [ ] A5", self.gh.filed[0]["body"])
+        # The factory wrote the ticket, no person by hand: created after the
+        # cutoff with no test named, it is still not held (#3299).
+        from bus import brief_check
+        made = dict(self.gh.filed[0], created_at=brief_check.TEST_RULE_SINCE)
+        self.assertIsNotNone(brief_check.test_verdict(made["body"]))
+        self.assertIsNone(brief_check.hand_filed_verdict(made))
 
     def test_moves_are_counted_since_the_last_claim_or_hold(self):
         def note(at, body, who=ME["login"]):
@@ -1797,15 +1868,55 @@ class PullRequests(Base):
 
     def test_a_refused_rerun_of_an_infra_timeout_is_judged_as_usual(self):
         self.flaky_head(self.INSTALL_TIMEOUT)
-        write = self.gh._write
-
-        def refuse(method, path, body):
-            if path.endswith("/rerun-failed-jobs"):
-                raise GitHubError("POST %s -> 500" % path, 500)
-            return write(method, path, body)
-        self.gh._write = refuse
+        self.gh.fail_request("/rerun-failed-jobs", 403)
         self.go()
         self.assertEqual([f[:2] for f in self.fixed], [(50, (REPO, 5))])
+
+    def test_an_outage_rerunning_an_infra_timeout_does_not_send_back_the_ticket(self):
+        self.flaky_head(self.INSTALL_TIMEOUT)
+        self.gh.fail_request("/rerun-failed-jobs", 500)
+        with self.assertRaises(GitHubOutage):
+            self.go()
+        self.assertEqual(self.fixed, [])
+
+    def test_an_outage_reading_a_failed_job_log_does_not_send_back_the_ticket(self):
+        self.flaky_head(self.INSTALL_TIMEOUT)
+        self.gh.fail_request("/actions/jobs/501/logs", 500)
+        with self.assertRaises(GitHubOutage):
+            self.go()
+        self.assertEqual(self.fixed, [])
+
+    def test_an_outage_downloading_signed_logs_does_not_send_back_the_ticket(self):
+        self.flaky_head(self.INSTALL_TIMEOUT)
+        url = "https://logs.example.com/job?signature=fixture"
+        transport = mock.Mock(side_effect=[
+            (302, {"Location": url}, b""),
+            (500, {}, b"synthetic download body"),
+        ])
+        client = GitHub("test", transport=transport)
+        client.outage_aware = True
+        rest = self.gh.rest
+
+        def route(method, path, body=None, etag=None, ok=()):
+            if path.endswith("/actions/jobs/501/logs"):
+                return client.rest(method, path, body, etag=etag, ok=ok)
+            return rest(method, path, body, etag=etag, ok=ok)
+
+        self.gh.rest = route
+        self.gh.transport = transport
+        self.gh.download_actions_log = lambda target: client.download_actions_log(target)
+        with self.assertRaises(GitHubOutage) as raised:
+            self.go()
+        self.assertEqual(transport.call_count, 2)
+        self.assertEqual(client.requests, 2)
+        self.assertEqual(transport.call_args_list[0].args[2]["Authorization"], "Bearer test")
+        method, target, headers, body = transport.call_args.args
+        self.assertEqual((method, target, body), ("GET", url, None))
+        self.assertNotIn("authorization", {name.lower() for name in headers})
+        self.assertNotIn("signature", str(raised.exception))
+        self.assertNotIn("synthetic download body", str(raised.exception))
+        self.assertEqual(self.gh.writes, [])
+        self.assertEqual(self.fixed, [])
 
     def test_a_real_test_failure_beside_a_failed_review_is_not_run_again(self):
         self.flaky_head("FAILED tests/test_a.py::test_x - assert 1 == 2\n##[error]Process completed "
@@ -3305,6 +3416,14 @@ class Queued(Base):
         worker.assign_queued()
         return worker
 
+    def test_an_outage_assigning_a_queued_ticket_stops_before_the_next(self):
+        self.queued(7, age=60)
+        self.queued(8)
+        self.gh.fail_request("/issues/7/labels", 500)
+        with self.assertRaises(GitHubOutage):
+            self.assign(available=["codex"])
+        self.assertEqual(self.gh.writes, [])
+
     def test_a_queued_ticket_that_waits_says_why_in_waits(self):
         # The factory's reason for leaving a ticket where it is reached only
         # the log; nothing saw the same reason repeat for hours (2026-10-21).
@@ -3547,7 +3666,7 @@ class Queued(Base):
                          ["queued", "queued", "briefed"])
 
     OPUS = "Model: claude-opus-5-5\nDifficulty: hard\n\n## Why\nx\n"
-    OUT = factory.ANTHROPIC + ("claude",)
+    OUT = factory.ANTHROPIC + factory.CLAUDE
 
     def test_opus_pin_never_goes_to_agy_when_every_anthropic_lane_is_out(self):
         # Until 2026-10-21 it moved to agy on gemini-4-argon-high (EQUIVALENTS);
@@ -3570,13 +3689,15 @@ class Queued(Base):
         self.gh.private = False
         for n, lane in enumerate(self.OUT, 20):
             self.gh.ticket(n, "briefed", lane=lane)
-        self.gh.ticket(30, "briefed", lane="agy")
+        # Past the OUT tickets (20 on), so it never replaces one of them.
+        agy = 20 + len(self.OUT)
+        self.gh.ticket(agy, "briefed", lane="agy")
         self.queued(7, body=self.OPUS)
         self.assign()
         self.assertEqual((factory._state(self.gh.issues[7]), self.model(7)),
                          ("queued", "claude-opus-5-5"))
         # A free agy never takes it: agy runs gemini-3.8-flash only.
-        self.gh.issues[30]["labels"][1] = {"name": "loom:merged"}
+        self.gh.issues[agy]["labels"][1] = {"name": "loom:merged"}
         self.assign()
         self.assertEqual((self.lane(7), self.model(7)), ("", "claude-opus-5-5"))
 
@@ -3737,6 +3858,42 @@ class EveryLaneTriesEveryTicket(Base):
             self.queued(number, body="Difficulty: %s\n\n## Why\nx\n" % difficulty)
         self.assign(available=["anthropic", "codex", "spark", "free-ollama"])
         self.assertEqual([self.lane(n) for n in (7, 8, 9)], ["spark", "free-ollama", "codex"])
+
+    def test_a_plain_queued_ticket_takes_the_cheapest_free_serving_lane_without_a_model(self):
+        # loom#3594: the station briefs a plain queued ticket itself. The Sparks
+        # first, then the free providers, then opencode-go, never a lane that is
+        # not serving; no brain tick is involved.
+        body = "Priority: P2\n\n## Why\nx\n"
+        for available, expected in ((["opencode-go", "free-ollama", "codex"], "free-ollama"),
+                                    (["opencode-go", "codex", "spark-2"], "spark-2"),
+                                    (["opencode-go", "codex"], "opencode-go")):
+            self.setUp()
+            self.queued(7, body=body)
+            self.assign(available=available)
+            self.assertEqual(self.lane(7), expected)
+
+    def test_a_queued_ticket_with_no_acceptance_box_is_left_for_the_brain(self):
+        self.queued(7, body="Priority: P2\n\n## Why\nx\n", boxes=False)
+        self.assign(available=["spark", "free-ollama"])
+        self.assertEqual(factory._state(self.gh.issues[7]), "queued")
+
+    def test_a_queued_ticket_never_goes_to_an_anthropic_slot_under_the_spend_floor(self):
+        # lane_state parks an anthropic slot under the floor, the station leaves
+        # a parked slot out of `available`, and the factory then has no lane to
+        # give the ticket: it stays queued rather than reach an anthropic slot.
+        from bus import lane_state, spend
+        under = spend.Summary([], spend.Budget(usd=3.0, floor=5.0), NOW)
+        self.assertTrue(under.under_floor())
+        beat = {"at": NOW, "available": True}
+        serving = [lane for lane in factory.LANE_ORDER
+                   if lane_state.evaluate(beat, NOW, credit=under if lane in factory.ANTHROPIC else None).available]
+        self.assertIn("spark", serving)
+        self.assertFalse(set(serving) & set(factory.ANTHROPIC))
+        self.queued(7, body="Priority: P2\n\n## Why\nx\n")
+        self.assign(available=[])
+        self.assertEqual(factory._state(self.gh.issues[7]), "queued")
+        self.assign(available=serving)
+        self.assertEqual(self.lane(7), "spark")
 
     def test_a_private_ticket_never_gets_a_public_only_lane(self):
         self.gh.private = True
@@ -4054,6 +4211,63 @@ class Tickets(Base):
         self.assertIn({"name": "loom:failed"}, self.gh.issues[7]["labels"])
         self.go()  # once: nothing more on the next pass
         self.assertEqual(len(self.closed), 1)
+
+    def test_a_reopened_past_ladder_pull_request_is_not_closed_again(self):
+        self.gh.ticket(7, "failed")
+        self.gh.comments[7] += ALL_RUNGS + [
+            {"body": factory.GAVE_UP + " (x; ran on none).", "user": ME}]
+        self.gh.pull(70, 7, green=False, resolved=False)
+        self.go()
+        self.assertEqual([number for number, _ in self.closed], [70])
+
+        self.gh.events[70] = [
+            {"event": "reopened", "actor": {"login": "example-maintainer"},
+             "id": 2, "created_at": iso(3600)},
+            {"event": "closed", "actor": ME, "id": 1, "created_at": iso(3600)},
+            None,
+        ]
+        self.gh.pulls[70]["state"] = "open"
+        with mock.patch.object(brain, "writer_login", return_value=ME["login"]):
+            self.go()
+
+        self.assertEqual([number for number, _ in self.closed], [70])
+        self.assertEqual(self.gh.pulls[70]["state"], "open")
+
+    def test_only_a_different_actor_reversing_the_stations_latest_close_is_a_takeover(self):
+        maintainer = {"login": "example-maintainer"}
+        closed = {"event": "closed", "actor": ME, "id": 1, "created_at": iso(3600)}
+        reopened = {"event": "reopened", "actor": maintainer, "id": 2, "created_at": iso(3601)}
+        cases = {
+            "same actor": [closed, dict(reopened, actor=ME)],
+            "other closer": [dict(closed, actor={"login": "example-other"}), reopened],
+            "missing actor": [dict(closed, actor="unavailable"), reopened],
+            "stale reopen": [closed, reopened, dict(closed, id=3, created_at=iso(3602))],
+        }
+        self.gh.comments[70] = [{
+            "body": "Closed by the station: its ticket is past the last rung of the model ladder.",
+            "user": ME,
+        }]
+        f = factory.Factory(self.gh, [REPO], NOW, trusted=[ME["login"]])
+        with mock.patch.object(brain, "writer_login", return_value=ME["login"]):
+            for name, events in cases.items():
+                with self.subTest(name=name):
+                    self.gh.events[70] = events
+                    self.assertFalse(f._past_ladder_pr_reopened(REPO, 70))
+
+    def test_a_claim_keeps_a_failed_tickets_pull_requests_open(self):
+        self.gh.ticket(7, "failed")
+        self.gh.issues[7]["labels"].append({"name": "claim:example-maintainer"})
+        self.gh.comments[7] += ALL_RUNGS + [
+            {"body": factory.GAVE_UP + " (x; ran on none).", "user": ME}]
+        self.gh.pull(70, 7, green=False, resolved=False)
+        self.gh.pull(71, 7, green=False, resolved=False)
+
+        self.go()
+
+        self.assertEqual(self.closed, [])
+        self.assertEqual(self.moved, [])
+        self.assertEqual(self.gh.pulls[70]["state"], "open")
+        self.assertEqual(self.gh.pulls[71]["state"], "open")
 
     def test_a_ticket_rewritten_as_a_newer_ticket_closes_its_lane_pull_request(self):
         self.gh.ticket(7, "pr")
@@ -4566,7 +4780,7 @@ class Tickets(Base):
         self.setUp()
         self.gh.ticket(7, "briefed", lane="codex", body=body)
         busy = (factory.CODEX[1:] + factory.OPENCODE_GO + factory.SPARKS + factory.FREE_POOL
-                + ("openrouter", "workersai", "zen", "zai", "claude"))
+                + ("openrouter", "workersai", "zen", "zai") + factory.CLAUDE)
         for n, lane in enumerate(busy, 20):
             self.gh.ticket(n, "briefed", lane=lane)
         self.go(limited=["codex"])

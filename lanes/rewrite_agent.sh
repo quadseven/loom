@@ -13,8 +13,10 @@
 # Env: LOOM_HOME (default ~/loom; the scratch home goes under its run/),
 # LOOM_REWRITE_TIMEOUT (seconds for the agent, default 480, under the
 # station's 600), LOOM_NET_TIMEOUT (seconds for the SSM read, default 120),
-# LOOM_AWS_REGION, LOOM_REWRITE_OPENCODE (default opencode from PATH), and
-# LOOM_REWRITE_CLAUDE_TOKEN_SSM for a Claude subscription entry.
+# LOOM_AWS_REGION, LOOM_REWRITE_OPENCODE (default opencode from PATH),
+# LOOM_REWRITE_CLAUDE_TOKEN_SSM for a Claude subscription entry, and the
+# shared sandbox's LOOM_SANDBOX (seatbelt, the default, or bwrap) with its
+# LOOM_EGRESS_DENY_PROBES and LOOM_EGRESS_ALLOW_PROBE (lanes/agent_sandbox.sh).
 set -uo pipefail
 
 fail() { echo "rewrite_agent: $1" >&2; exit "${2:-1}"; }
@@ -50,7 +52,11 @@ AGENT_TIMEOUT="${LOOM_REWRITE_TIMEOUT:-480}"
 NET_TIMEOUT="${LOOM_NET_TIMEOUT:-120}"
 OPENCODE_PERMISSION='{"*": "deny"}'
 BIN="${LOOM_REWRITE_OPENCODE:-opencode}"
-command -v sandbox-exec > /dev/null || fail "sandbox-exec not available"
+# The lanes' readiness check, before any key is read: seatbelt (the default,
+# macOS sandbox-exec) or LOOM_SANDBOX=bwrap on a cluster pod, where it also
+# proves the pod's egress is narrowed (LOOM_EGRESS_DENY_PROBES must fail to
+# connect, LOOM_EGRESS_ALLOW_PROBE must connect). Fails closed either way.
+sandbox_ready || fail "$SANDBOX_WHY"
 
 # The run's own files (prompt, output, answer) sit beside the scratch home,
 # where the sandbox denies the agent: the wrapper is not sandboxed, and

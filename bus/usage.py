@@ -5,6 +5,7 @@ import argparse
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -46,6 +47,15 @@ def _utc_epoch(value: Any, now: float, relative: bool = True) -> Optional[str]:
     return None
 
 
+_CODEX_WINDOWS = (("primary", "5-hour"), ("secondary", "weekly"))
+_CODEX_WINDOW_BY_MINUTES = {300: "5-hour", 10080: "weekly"}
+
+
+def _codex_window(label: str, minutes: Any) -> str:
+    """Use the duration when a known window arrives under a different key."""
+    return _CODEX_WINDOW_BY_MINUTES.get(_minutes(minutes), label)
+
+
 def _codex_limits(item: Any, now: float) -> Dict[str, Dict[str, Any]]:
     payload = item.get("payload", item) if isinstance(item, dict) else {}
     # The current codex CLI puts rate_limits beside payload.info (token
@@ -61,19 +71,26 @@ def _codex_limits(item: Any, now: float) -> Dict[str, Dict[str, Any]]:
     observed_at = _parse(observed)
     anchor = now if observed_at is None else observed_at
     found = {}
-    for key, label in (("primary", "5-hour"), ("secondary", "weekly")):
+    for key, label in _CODEX_WINDOWS:
         window = limits.get(key)
         if not isinstance(window, dict):
             continue
         used = window.get("used_percent")
         if isinstance(used, (int, float)) and not isinstance(used, bool):
+            minutes = _minutes(window.get("window_minutes"))
             reset = window.get("resets_at")
             relative = reset is None
             if reset is None:
                 reset = window.get("resets_in_seconds")
-            found[label] = {"used": float(used), "reset": _utc_epoch(reset, anchor, relative),
-                            "minutes": _minutes(window.get("window_minutes")),
-                            "observed": observed}
+            reading = {"used": float(used), "reset": _utc_epoch(reset, anchor, relative),
+                       "minutes": minutes, "observed": observed}
+            reported_label = _CODEX_WINDOW_BY_MINUTES.get(minutes)
+            # AI-REVIEW 2026-11-28 [claude-haiku-5-5] 7245907095 (Elder, PR #3711):
+            # A positional fallback fills an empty window, while a reported length takes precedence.
+            if reported_label is None:
+                found.setdefault(label, reading)
+            else:
+                found[reported_label] = reading
     return found
 
 
@@ -141,23 +158,15 @@ def _read_codex_sessions(sessions: Path, now: float) -> Dict[str, Dict[str, Any]
                 continue
             for window, reading in found.items():
                 readings.setdefault(window, reading)
-            if len(readings) == 2:
+            if len(readings) == len(_CODEX_WINDOWS):
                 return readings
     return readings
 
 
 def codex_records(lanes: List[str], sessions: Path, now: float,
                   home: Optional[str] = None) -> List[Dict[str, Any]]:
-    if not sessions.is_dir():
-        # The collector reads the session logs of the machine it runs on. In
-        # the cluster they live in the codex lane's own Codex home, which the
-        # station does not mount, so the lane writes them to the shared Loom
-        # home as state/usage/<slot>.meter.json (bus/meter.py codex_record).
-        if home is not None and _newest_meter(home, lanes) is not None:
-            return _meter_records("codex", home, lanes, now)
-        return [_record("codex", lanes, "all", None, None, None, None, "codex session logs", now,
-                        "no codex session logs on this machine")]
-    found = _read_codex_sessions(sessions, now)
+    sessions_dir_exists = sessions.is_dir()
+    found = _read_codex_sessions(sessions, now) if sessions_dir_exists else {}
     records = []
     for window, data in found.items():
         record = _record("codex", lanes, window, data["used"], None, "percent", data["reset"],
@@ -165,9 +174,16 @@ def codex_records(lanes: List[str], sessions: Path, now: float,
         record["window_minutes"] = data["minutes"]
         record["observed_at"] = data["observed"]
         records.append(record)
-    return records or [
-        _record("codex", lanes, "all", None, None, None, None, "codex session logs", now,
-                "rate-limit fields not found")]
+    # Lane sessions can live outside the station's Codex home. Use the
+    # forwarded reading for each window without a current local reading.
+    if home is not None:
+        records = with_forwarded_codex(home, records, lanes, now)
+        if not sessions_dir_exists and len(records) < len(_CODEX_WINDOWS):
+            records.extend(_unavailable_codex_meter_rows(home, records, lanes, now))
+    note = ("rate-limit fields not found" if sessions_dir_exists
+            else "no codex session logs on this machine")
+    return records or [_record("codex", lanes, "all", None, None, None, None,
+                               "codex session logs", now, note)]
 
 
 # No Anthropic API reads the remaining prepaid credit: the Admin API's usage
@@ -243,7 +259,7 @@ def _limit_hold(home: str, lane: str, now: float) -> Optional[Dict[str, Any]]:
     return {"reason": why[:300], "until": until, "at": _epoch(beat.get("at")) or now}
 
 
-def _remember(home: str, lane: str, hold: Dict[str, Any]) -> Dict[str, Any]:
+def _remember(home: str, lane: str, hold: Dict[str, Any], *, persist: bool = True) -> Dict[str, Any]:
     """Keep the hold as the lane's last limit; the same hold keeps the time it
     was first seen."""
     path = Path(home) / "state" / "usage" / (lane + ".last-limit.json")
@@ -251,6 +267,8 @@ def _remember(home: str, lane: str, hold: Dict[str, Any]) -> Dict[str, Any]:
     if last and last.get("until") == hold["until"] and last.get("reason") == hold["reason"]:
         return last
     row = {"lane": lane, "reason": hold["reason"], "until": hold["until"], "seen": hold["at"]}
+    if not persist:
+        return row
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
@@ -273,14 +291,16 @@ def _iso(at: Optional[float]) -> Optional[str]:
     return datetime.fromtimestamp(at, timezone.utc).isoformat() if at is not None else None
 
 
-def limit_records(provider: str) -> Callable[[str, List[str], Dict[str, str], float], List[Dict[str, Any]]]:
+def limit_records(
+    provider: str, *, persist: bool = True,
+) -> Callable[[str, List[str], Dict[str, str], float], List[Dict[str, Any]]]:
     """A "limit" reading per lane: limited until the reset while the lane is
     held, else the last limit seen and when it lifted, else none seen."""
     def adapter(home: str, slots: List[str], _env: Dict[str, str], now: float) -> List[Dict[str, Any]]:
         records = []
         for slot in slots:
             hold = _limit_hold(home, slot, now)
-            last = _remember(home, slot, hold) if hold else _last_limit(home, slot)
+            last = _remember(home, slot, hold, persist=persist) if hold else _last_limit(home, slot)
             if hold:
                 note = "limited: %s" % hold["reason"]
             elif last:
@@ -296,11 +316,12 @@ def limit_records(provider: str) -> Callable[[str, List[str], Dict[str, str], fl
     return adapter
 
 
-def _cli_meter_records(provider: str, home: str, slots: List[str], now: float) -> List[Dict[str, Any]]:
+def _cli_meter_records(provider: str, home: str, slots: List[str], now: float, *,
+                       persist: bool = True) -> List[Dict[str, Any]]:
     """Use a lane's latest CLI /usage reading; retain limit history if absent."""
     meter = _newest_meter(home, slots)
     if meter is None:
-        rows = limit_records(provider)(home, slots, {}, now)
+        rows = limit_records(provider, persist=persist)(home, slots, {}, now)
         for row in rows:
             if row.get("note") == "no limit seen":
                 row["note"] = "no CLI /usage reading yet; no limit seen"
@@ -372,6 +393,16 @@ def _meter_note(window: Dict[str, Any]) -> Optional[str]:
     return ("%s of %s %s used" % (_amount(used), _amount(limit), window.get("unit") or "")).strip()
 
 
+def _daily_amount(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        amount = float(value)
+    except OverflowError:
+        return None
+    return amount if math.isfinite(amount) and amount >= 0 else None
+
+
 def _meter_records(provider: str, home: str, slots: List[str], now: float) -> List[Dict[str, Any]]:
     """The meter the lane read with its own key (bus/meter.py writes
     state/usage/<slot>.meter.json): the newest file among the slots, one
@@ -380,24 +411,117 @@ def _meter_records(provider: str, home: str, slots: List[str], now: float) -> Li
     if row is None:
         return [_record(provider, slots, "all", None, None, None, None, "lane meter", now,
                         "no meter reading yet: the lane reads it with its key on its next pass")]
+    return _records_from_meter(provider, slots, now, row)
+
+
+def _records_from_meter(provider: str, slots: List[str], now: float,
+                        row: Dict[str, Any]) -> List[Dict[str, Any]]:
     source = str(row.get("source") or "lane meter")
     observed = datetime.fromtimestamp(row["at"], timezone.utc).isoformat()
     records = []
     for window in row.get("windows") or []:
         if not isinstance(window, dict) or not window.get("window"):
             continue
-        record = _record(provider, slots, str(window["window"]), window.get("used_pct"),
+        label = str(window["window"])
+        minutes = window.get("window_minutes")
+        if provider == "codex" and label in _CODEX_WINDOW_BY_MINUTES.values():
+            label = _codex_window(label, minutes)
+        record = _record(provider, slots, label, window.get("used_pct"),
                          window.get("remaining"), window.get("unit"),
                          _utc_epoch(window.get("resets_at"), now, relative=False),
                          source, now, _meter_note(window))
-        record["window_minutes"] = window.get("window_minutes")
-        record["observed_at"] = _utc_epoch(window.get("at"), now, relative=False) or observed
+        if record["window"] == "daily":
+            record.update(used=_daily_amount(window.get("used")), limit=_daily_amount(window.get("limit")))
+        record["window_minutes"] = minutes
+        # Legacy meters omitted the window timestamp and used the file's time.
+        # An explicit null or invalid timestamp means the observation time is unknown.
+        record["observed_at"] = _utc_epoch(window["at"], now, relative=False) if "at" in window else observed
         records.append(record)
     if records:
         return records
     error = row.get("error") if isinstance(row.get("error"), str) else None
     return [_record(provider, slots, "all", None, None, None, None, source, now,
                     "meter read failed: %s" % (error or "the answer had no meter"))]
+
+
+def _unavailable_codex_meter_rows(home: str, records: List[Dict[str, Any]], slots: List[str],
+                                  now: float) -> List[Dict[str, Any]]:
+    """Keep known windows and meter errors visible on a station without session logs."""
+    meter = _newest_meter(home, slots)
+    if meter is None:
+        return []
+    try:
+        candidates = _records_from_meter("codex", slots, now, meter)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return []
+    missing = {window for _, window in _CODEX_WINDOWS} - {row["window"] for row in records}
+    if not records:
+        missing.add("all")
+    return [{**row, "used_pct": None} for row in candidates if row["window"] in missing]
+
+
+def _codex_windows_needing_meter(records: List[Dict[str, Any]], now: float) -> Dict[str, Optional[int]]:
+    missing: Dict[str, Optional[int]] = dict.fromkeys(window for _, window in _CODEX_WINDOWS)
+    for index, row in enumerate(records):
+        window = row.get("window")
+        if row.get("provider") != "codex" or not isinstance(window, str) or window not in missing:
+            continue
+        if current_window_reading(row, now) is None:
+            missing[window] = index
+        else:
+            del missing[window]
+    return missing
+
+
+def _matching_codex_meters(home: str, records: List[Dict[str, Any]], slots: List[str], now: float,
+                           missing: Dict[str, Optional[int]]) -> Dict[str, tuple[float, Dict[str, Any]]]:
+    available: Dict[str, tuple[float, Dict[str, Any]]] = {}
+    for slot in slots:
+        try:
+            meter_rows = _meter_records("codex", home, [slot], now)
+        except (TypeError, ValueError, OverflowError, OSError):
+            continue
+        for row in meter_rows:
+            window = row["window"]
+            if window not in missing:
+                continue
+            reading = current_window_reading(row, now)
+            if reading is None:
+                continue
+            index = missing[window]
+            if index is not None:
+                minutes = _daily_amount(records[index].get("window_minutes"))
+                if minutes and minutes != row["window_minutes"]:
+                    continue
+            _, observed, _, _ = reading
+            if window not in available or observed > available[window][0]:
+                available[window] = (observed, row)
+    return available
+
+
+def with_forwarded_codex(home: str, records: List[Dict[str, Any]], slots: List[str],
+                         now: float) -> List[Dict[str, Any]]:
+    """Fill missing or unusable Codex windows from the configured lane meters."""
+    if not slots:
+        return records
+    missing = _codex_windows_needing_meter(records, now)
+    if not missing:
+        return records
+    available = _matching_codex_meters(home, records, slots, now, missing)
+    if not available:
+        return records
+    result = list(records)
+    for window, (_, row) in available.items():
+        index = missing[window]
+        fields = {key: row[key] for key in ("used_pct", "resets_at", "observed_at", "window_minutes")}
+        if index is None:
+            template = _record("codex", slots, window, None, None, "percent", None,
+                               "codex lane meter", now)
+            template.update(host=this_host(), holds=lane_holds(home, slots))
+            result.append({**template, **fields})
+        else:
+            result[index] = {**records[index], **fields, "source": "codex lane meter", "note": None}
+    return [row for row in result if (row.get("provider"), row.get("window")) != ("codex", "all")]
 
 
 def _amount(value: float) -> str:
@@ -588,6 +712,32 @@ def write(home: str, records: List[Dict[str, Any]]) -> str:
     return path
 
 
+# The snapshot the station uploads (POST /api/usage), kept on its own disk on
+# every pass. In the cluster the station cannot reach the dashboard: its lane
+# containers share its network, and the dashboard is one of their must-stay-
+# closed egress probes (#3712). A relay in a pod of its own reads this file and
+# uploads it. Host-local: state/usage/ stays a file under every state backend
+# (bus/state_store.py HOST_LOCAL_PREFIXES).
+SPOOL_FILE = "dashboard-upload.json"
+
+
+def spool_path(home: str) -> str:
+    return os.path.join(home, "state", "usage", SPOOL_FILE)
+
+
+def write_spool(home: str, readings: List[Dict[str, Any]], now: float) -> str:
+    """Replace the spool with this pass's upload body and the time it was made."""
+    path = spool_path(home)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as stream:
+        json.dump({"written_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+                   "readings": readings}, stream)
+        stream.write("\n")
+    os.replace(tmp, path)
+    return path
+
+
 def read_snapshot(home: str) -> List[Dict[str, Any]]:
     try:
         rows = json.loads((Path(home) / "state" / "usage" / "limits.json").read_text(encoding="utf-8"))
@@ -616,6 +766,30 @@ def _parse(value: Any) -> Optional[float]:
     return moment.timestamp() if moment.tzinfo else None
 
 
+def observation_time(row: Dict[str, Any]) -> Optional[float]:
+    """Use the collection time only for legacy rows with no observation field."""
+    return _parse(row.get("observed_at", row.get("as_of")))
+
+
+def current_window_reading(row: Dict[str, Any], now: float) -> Optional[tuple[float, float, float, float]]:
+    """Return used share, observation, reset, and elapsed share for a current window."""
+    # Meter timestamps are stored as ISO datetimes with microsecond precision.
+    now = round(now, 6)
+    used = _daily_amount(row.get("used_pct"))
+    minutes = _daily_amount(row.get("window_minutes"))
+    observed = observation_time(row)
+    reset = _parse(row.get("resets_at"))
+    if used is None or used > 100 or not minutes or observed is None or reset is None:
+        return None
+    length = minutes * 60
+    if not math.isfinite(length):
+        return None
+    start = reset - length
+    if now >= reset or not max(start, now - STALE_AFTER) <= observed <= now:
+        return None
+    return used, observed, reset, (now - start) / length * 100
+
+
 def stale_reason(row: Dict[str, Any], now: float) -> Optional[str]:
     """Why a reading's figure cannot be taken as current, or None."""
     if row.get("used_pct") is None:
@@ -623,7 +797,9 @@ def stale_reason(row: Dict[str, Any], now: float) -> Optional[str]:
     reset = _parse(row.get("resets_at"))
     if reset is not None and reset <= now and row.get("window") not in ("credit",):
         return "its window reset after this reading"
-    observed = _parse(row.get("observed_at")) or _parse(row.get("as_of"))
+    observed = observation_time(row)
+    if observed is None and "observed_at" in row:
+        return "observation time is unknown"
     if observed is not None and now - observed > STALE_AFTER:
         return "read %dh ago" % ((now - observed) // 3600)
     return None
@@ -653,7 +829,8 @@ def newest_heartbeat(home: str) -> Optional[float]:
     """The newest lane heartbeat time under home, or None."""
     newest = None
     for path in (Path(home) / "state" / "usage").glob("*.json"):
-        if path.name.endswith((".provider-limit.json", ".last-limit.json")) or path.name == "limits.json":
+        if (path.name.endswith((".provider-limit.json", ".last-limit.json"))
+                or path.name in ("limits.json", SPOOL_FILE)):
             continue
         try:
             beat = json.loads(path.read_text())

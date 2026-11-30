@@ -7608,6 +7608,74 @@ exit %d
         self.assertFalse(self.beat()["available"])
         self.assertTrue((self.inbox / "T049-next.md").exists())
 
+    # A slot the operator holds (LOOM_<SLOT>_HELD): deployed and beating, it
+    # takes no ticket until the setting is cleared.
+    HELD_WHY = "held: LOOM_CODEX_2_HELD is set; the slot takes no tickets until it is cleared"
+
+    def slot_brief(self, slot, name="T042-fix-the-thing"):
+        inbox = self.loom / "briefs" / slot
+        inbox.mkdir(parents=True, exist_ok=True)
+        (inbox / (name + ".md")).write_text(BRIEF.replace("T042-fix-the-thing", name))
+        return inbox
+
+    def assert_ran(self, slot, inbox, name="T042-fix-the-thing"):
+        self.assertTrue(any(c.startswith("codex ") for c in self.calls()), (slot, self.calls()))
+        self.assertTrue((inbox / "done" / (name + ".md")).exists(), slot)
+        self.assertNotEqual(self.beat(slot).get("state"), "parked", self.beat(slot))
+
+    def test_a_held_slot_beats_held_every_pass_and_runs_nothing(self):
+        inbox = self.slot_brief("codex-2")
+        for _ in range(2):
+            (self.loom / "state" / "usage" / "codex-2.json").unlink(missing_ok=True)
+            result = self.run_lane("codex-2", LOOM_CODEX_2_HELD="1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            beat = self.beat("codex-2")
+            self.assertIs(beat["available"], False)
+            self.assertEqual(beat["reason"], self.HELD_WHY)
+            self.assertNotIn("retry_at", beat)
+            self.assertEqual((beat["state"], beat["state_reason"]),
+                             ("parked", "Held by the operator (LOOM_<SLOT>_HELD)"))
+        self.assertEqual(self.calls(), [])
+        # The brief waits where it is: neither run nor parked.
+        self.assertTrue((inbox / "T042-fix-the-thing.md").exists())
+        self.assertEqual(list((inbox / "done").iterdir()), [])
+        self.assertEqual(list((inbox / "failed").iterdir()), [])
+
+    def test_a_cleared_hold_runs_the_slot_as_before(self):
+        for n, value in enumerate(("", "0", "false", "No", "OFF")):
+            with self.subTest(value=value):
+                name = "T04%d-run" % n
+                inbox = self.slot_brief("codex-2", name)
+                self.log.write_text("")
+                self.run_lane("codex-2", LOOM_CODEX_2_HELD=value)
+                self.assert_ran("codex-2", inbox, name)
+
+    def test_a_mistyped_hold_value_holds_rather_than_releases(self):
+        self.slot_brief("codex-2")
+        for value in ("1", "true", "yes", "flase", " 0", "of", "0 "):
+            with self.subTest(value=value):
+                self.run_lane("codex-2", LOOM_CODEX_2_HELD=value)
+                self.assertEqual(self.beat("codex-2")["reason"], self.HELD_WHY)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_hold_binds_only_its_own_slot(self):
+        # One slot's hold holds no other slot of the lane (as claude-2's must
+        # not hold claude), and the lane-wide name is the first slot's own
+        # setting, never a fallback for the others.
+        inbox = self.slot_brief("codex")
+        self.run_lane("codex", LOOM_CODEX_2_HELD="1")
+        self.assert_ran("codex", inbox)
+        self.log.write_text("")
+        inbox = self.slot_brief("codex-2", "T044-other")
+        self.run_lane("codex-2", LOOM_CODEX_HELD="1")
+        self.assert_ran("codex-2", inbox, "T044-other")
+        self.log.write_text("")
+        self.slot_brief("codex", "T043-next")
+        self.run_lane("codex", LOOM_CODEX_HELD="1")
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.beat("codex")["reason"],
+                         "held: LOOM_CODEX_HELD is set; the slot takes no tickets until it is cleared")
+
     def test_the_agy_sign_in_ask_names_the_lane_user_and_the_command(self):
         # 2026-10-24: the ask said only "sign in the agy lane CLI again"; the
         # operator signed in as themselves, which never reaches the lane user's
@@ -7748,6 +7816,59 @@ exit %d
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(any(c.startswith("claude ") for c in self.calls()), result.stderr)
         self.assertTrue((inbox / "done" / "T042-fix-the-thing.md").exists(), result.stderr)
+
+    # loom#3660: a claude slot keeps to a share of its weekly allowance.
+    def run_capped_claude(self, slot, percent, resets_in, **env):
+        self.write_tool(self.bin / "claude", FAKE_AGENT)
+        inbox = self.loom / "briefs" / slot
+        inbox.mkdir(parents=True, exist_ok=True)
+        (inbox / "T042-fix-the-thing.md").write_text(BRIEF.replace("Lane: codex", "Lane: claude"))
+        usage_dir = self.loom / "state" / "usage"
+        usage_dir.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        if percent is not None:
+            (usage_dir / (slot + ".meter.json")).write_text(json.dumps({
+                "at": now, "source": "Claude CLI", "windows": [
+                    {"window": "weekly", "window_minutes": 10080, "unit": "percent",
+                     "used_pct": percent, "resets_at": now + resets_in, "at": now}]}))
+        result = self.run_lane(slot, **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        beat = json.loads((usage_dir / (slot + ".json")).read_text())
+        ran = any(c.startswith("claude ") for c in self.calls())
+        return beat, ran, now
+
+    def test_a_claude_slot_at_its_weekly_stop_holds_until_the_reset(self):
+        beat, ran, now = self.run_capped_claude("claude", 94.0, 3 * 3600)
+        self.assertFalse(ran)
+        self.assertFalse(beat["available"])
+        self.assertTrue(beat["reason"].startswith("limit: weekly usage 94% is at its 90% stop"),
+                        beat["reason"])
+        self.assertAlmostEqual(beat["retry_at"], now + 3 * 3600, delta=5)
+
+    def test_a_claude_slot_ahead_of_its_pace_holds_until_the_pace_catches_up(self):
+        beat, ran, now = self.run_capped_claude("claude", 50.0, 6 * 86400)
+        self.assertFalse(ran)
+        self.assertIn("ahead of its", beat["reason"])
+        self.assertGreater(beat["retry_at"], now + 900)
+        self.assertLess(beat["retry_at"], now + 6 * 86400)
+
+    def test_a_claude_slot_under_its_pace_runs_and_names_the_verdict(self):
+        beat, ran, _ = self.run_capped_claude("claude", 10.0, 86400)
+        self.assertTrue(ran)
+        self.assertNotIn("limit:", beat.get("reason", ""))
+
+    def test_a_claude_slot_with_no_meter_runs(self):
+        _, ran, _ = self.run_capped_claude("claude", None, 0)
+        self.assertTrue(ran)
+
+    def test_each_claude_slot_keeps_its_own_stop(self):
+        # A second account on claude-2 stops at 60%; the first slot keeps 90%.
+        env = {"LOOM_CLAUDE_2_USAGE_STOP": "60"}
+        beat, ran, _ = self.run_capped_claude("claude-2", 70.0, 86400, **env)
+        self.assertFalse(ran)
+        self.assertIn("at its 60% stop", beat["reason"])
+        _, ran, _ = self.run_capped_claude("claude", 70.0, 86400, **env)
+        self.assertTrue(ran)
 
     def test_a_recorded_pid_that_is_not_this_lanes_runner_is_left_alone(self):
         # The recorded pid may have been recycled by an unrelated process.
@@ -8270,6 +8391,30 @@ exit %d
         self.assertEqual(calls, ["%s|python install --no-config --no-bin --no-cache 3.13 3.12"
                                  % (shared / "python")])
 
+    def test_the_pythons_the_contract_names_are_installed(self):
+        # A check that runs a subdirectory's tests under `uv run --python
+        # 3.9` declares that Python nowhere the tree is read (zippie's
+        # bond-agent tests, 2026-11-29): with downloads off every base check
+        # exited 2 on "No interpreter found for Python 3.9".
+        result, shared, calls = self.check_uv_prepare(
+            "example/repo", contract_check=(
+                "uvx ruff check . && (cd sub && uv run --with pytest --python 3.9 python -m pytest)"
+                " && uvx --python=3.11 ty check && uv run --python $(id) x"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, ["%s|python install --no-config --no-bin --no-cache 3.9 3.11"
+                                 % (shared / "python")])
+        # At most the first 5 unique versions a contract names.
+        _, shared, calls = self.check_uv_prepare(
+            "example/many", contract_check=" && ".join(
+                "uv run --python 3.%d x" % n for n in (9, 9, 10, 11, 12, 13, 14, 15)))
+        self.assertEqual(calls, ["%s|python install --no-config --no-bin --no-cache 3.9 3.10 3.11 3.12 3.13"
+                                 % (shared / "python")])
+        # A named Python already installed is not asked for again.
+        _, _, calls = self.check_uv_prepare(
+            "example/other", contract_check="uv run --python 3.9 pytest",
+            installed=("cpython-3.9.25-linux-x86_64-gnu",))
+        self.assertEqual(calls, [])
+
     def test_a_baseline_python_already_installed_is_not_installed_again(self):
         _, shared, calls = self.check_uv_prepare(
             "example/repo", pythons="3.12 3.13 3.14.1",
@@ -8399,6 +8544,99 @@ exit %d
     def test_a_pass_does_not_look_up_a_private_repo_incident_by_title(self):
         calls = self.resolve_without_state_file(repo_public=False)
         self.assertNotIn("gh issue", calls)
+
+    PROBED_BODY = ("<!-- loom:factory-incident v1 -->\n\nRepo: private repo 0a1b2c3d\n"
+                   "Kind: base-check\nTicket: a private repo ticket\n\nwithheld\n")
+
+    def resolve_probe(self, incident="quadseven/loom#55", deliverable="base-check",
+                      repo_public=False, listed="", issue=None, kinds="base-check"):
+        """Run resolve_factory_incidents for a station probe brief that names
+        `incident`, with the factory repo answering `issue` (the probed
+        incident's JSON) for it. Returns the gh calls."""
+        text = RUNNER.read_text()
+        funcs = "".join(re.search(r"^%s\(\) \{[^\n]*\n.*?^\}\n" % name, text, re.S | re.M).group(0)
+                        for name in ("shared_incident_number", "probed_incident_number",
+                                     "resolve_factory_incidents"))
+        if issue is None:
+            issue = {"number": 55, "state": "open", "labels": [{"name": "loom:factory"}],
+                     "body": self.PROBED_BODY}
+        tmp = Path(self._tmp.name)
+        calls = tmp / "calls"
+        calls.touch()
+        brief = tmp / "probe-brief.md"
+        brief.write_text("# Brief: x\n\nRepo: example/repo\nDeliverable: %s\n%s\n"
+                         % (deliverable, "Incident: %s" % incident if incident else ""))
+        (tmp / "issue.json").write_text(json.dumps(issue))
+        script = (funcs +
+                  'field() { grep -m1 "^$1:" "$2" | cut -d" " -f2-; }\n'
+                  'incident_file() { printf "%s/%s-%s" "$INCIDENT_DIR" '
+                  '"$(printf "%s" "$REPO" | tr "/" "_")" "$1"; }\n'
+                  'incident_ticket() { printf "a ticket"; }\n'
+                  'sign_tail() { :; }\nfresh_app_token() { :; }\ntimeout() { shift; "$@"; }\n'
+                  'repo_is_public() { [ "$PUBLIC" = 1 ]; }\n'
+                  'incident_subject() { repo_is_public && printf "%s" "$REPO"; }\n'
+                  'python3() { case "$*" in *bus.shadow*) return 0 ;; esac; command python3 "$@"; }\n'
+                  'gh() { printf "gh %s\n" "$*" >> "$CALLS"; case "$1 $2" in\n'
+                  '  "issue list") printf "%s\n" "$LISTED" ;;\n'
+                  '  "api repos/quadseven/loom/issues/55") cat "$ISSUE" ;;\n'
+                  '  "api "*) return 1 ;;\nesac; return 0; }\n'
+                  'mkdir -p "$INCIDENT_DIR"\nresolve_factory_incidents ' + kinds + '\n')
+        result = subprocess.run(
+            ["bash", "-c", script],
+            env={"PATH": os.environ["PATH"], "INCIDENT_DIR": str(tmp / "incidents"),
+                 "REPO": "example/repo", "FACTORY_REPO": "quadseven/loom", "LOOM_ROOT": str(tmp),
+                 "INCIDENT_MARKER": "<!-- loom:factory-incident v1 -->",
+                 "PWD": str(tmp), "CALLS": str(calls), "LOG": str(self.log),
+                 "PUBLIC": "1" if repo_public else "0", "LISTED": listed,
+                 "DELIVERABLE": deliverable, "BRIEF": str(brief), "ISSUE": str(tmp / "issue.json")},
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return calls.read_text()
+
+    def test_a_probe_pass_closes_the_old_alias_incident_its_brief_names(self):
+        # Filed under a per-host alias before the derived one (loom#3573): no
+        # title search finds it, so only the brief's Incident: line can.
+        calls = self.resolve_probe()
+        self.assertIn("gh api repos/quadseven/loom/issues/55", calls)
+        self.assertIn("gh issue close --repo quadseven/loom 55 --comment Cleared:", calls)
+
+    def test_a_public_repo_probe_closes_the_named_incident_and_the_title_match(self):
+        body = self.PROBED_BODY.replace("private repo 0a1b2c3d", "example/repo")
+        calls = self.resolve_probe(repo_public=True, listed="77",
+                                   issue={"number": 55, "state": "open",
+                                          "labels": [{"name": "loom:factory"}], "body": body})
+        self.assertIn("gh issue close --repo quadseven/loom 77", calls)
+        self.assertIn("gh issue close --repo quadseven/loom 55", calls)
+
+    def test_a_probe_does_not_close_a_named_incident_of_another_public_repo(self):
+        body = self.PROBED_BODY.replace("private repo 0a1b2c3d", "example/other")
+        calls = self.resolve_probe(repo_public=True,
+                                   issue={"number": 55, "state": "open",
+                                          "labels": [{"name": "loom:factory"}], "body": body})
+        self.assertNotIn("gh issue close", calls)
+
+    def test_a_probe_closes_no_named_issue_that_is_not_an_open_base_check_incident(self):
+        base = {"number": 55, "state": "open", "labels": [{"name": "loom:factory"}],
+                "body": self.PROBED_BODY}
+        for issue in ({**base, "state": "closed"},
+                      {**base, "labels": []},
+                      {**base, "pull_request": {}},
+                      {**base, "body": self.PROBED_BODY.replace("Kind: base-check", "Kind: environment")},
+                      {**base, "body": self.PROBED_BODY.replace("<!-- loom:factory-incident v1 -->", "")},
+                      {**base, "body": "Repo: private repo 0a1b2c3d\nKind: base-check\n"
+                                       "<!-- loom:factory-incident v1 -->\nKind: base-check\n"}):
+            with self.subTest(issue=issue):
+                Path(self._tmp.name, "calls").unlink(missing_ok=True)
+                self.assertNotIn("gh issue close", self.resolve_probe(issue=issue))
+
+    def test_only_a_base_check_probe_naming_a_factory_incident_reads_it(self):
+        for kwargs in ({"deliverable": ""}, {"incident": "example/repo" "#55"},
+                       {"incident": ""}, {"kinds": "environment"}):
+            with self.subTest(**kwargs):
+                Path(self._tmp.name, "calls").unlink(missing_ok=True)
+                calls = self.resolve_probe(**kwargs)
+                self.assertNotIn("gh api", calls)
+                self.assertNotIn("gh issue close", calls)
 
     def run_ask_lookup(self, call):
         """Run settle_ask or open_issue with a factory repo holding an open
@@ -9017,6 +9255,48 @@ echo fixed > fix.txt
         self.assertIn("Repo: example/repo", body)
         self.assertIn("python: 3.12", body)
 
+    def racing_incident(self, **env):
+        """File a contract incident (#99) while the open-incident search still
+        finds none, as when another lane filed the same one a second ago.
+        Returns the gh issue close calls."""
+        self.contract_repo(contract=CONTRACT + "python: 3.12\n")
+        self.drop_brief()
+        result = self.run_contract_lane(**env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("gh issue create --repo quadseven/loom", self.log.read_text())
+        return [c for c in self.calls() if c.startswith("gh issue close")]
+
+    def test_two_lanes_that_file_one_incident_at_once_leave_one_open(self):
+        # 2026-11-29: three lanes hit one red base in the same second, each
+        # found no open incident, and three identical incidents opened. A
+        # pass closes one incident per title, so two stayed open. The later
+        # incident (the higher number) sees the earlier one when it lists the
+        # open incidents again, closes itself, and counts on the earlier one.
+        closed = self.racing_incident(FAKE_GH_LIST="98\\n99\\n")
+        self.assertEqual(len(closed), 1, self.calls())
+        self.assertTrue(closed[0].startswith("gh issue close --repo quadseven/loom 99 "), closed)
+        self.assertIn("#98", closed[0])
+        self.assertIn("factory incident quadseven/loom#98", self.lane_log())
+        self.assertNotIn("factory incident quadseven/loom#99", self.lane_log())
+        [note] = self.sticky_bodies()
+        self.assertIn("Still failing: 1 time", note)
+        state = self.loom / "state" / "incidents" / "example_repo-contract"
+        self.assertEqual(state.read_text().strip(), "98")
+        listed = [c for c in self.calls() if c.startswith("gh issue list")]
+        self.assertEqual(len(listed), 1, self.calls())
+        self.assertIn("--state open", listed[0])
+
+    def test_the_earlier_of_two_racing_incidents_stays_open(self):
+        self.assertEqual(self.racing_incident(FAKE_GH_LIST="99\\n100\\n"), [])
+        self.assertIn("factory incident quadseven/loom#99", self.lane_log())
+        self.assertEqual(self.sticky_bodies(), [])
+
+    def test_an_incident_that_cannot_list_the_open_incidents_stays_open(self):
+        # A failed listing proves nothing: a possible duplicate beats closing
+        # the only incident.
+        self.assertEqual(self.racing_incident(FAKE_GH_LIST_FAIL="1"), [])
+        self.assertIn("factory incident quadseven/loom#99", self.lane_log())
+
     def test_an_incident_with_no_factory_setting_files_on_the_checkouts_origin(self):
         # Most lane services set only LOOM_REPOS: with none of
         # LOOM_FACTORY_REPO, LOOM_SELF_REPO or LOOM_STATUS_REPO the
@@ -9267,6 +9547,7 @@ echo fixed > fix.txt
         self.assertIn("base check passed", log)
         done = (self.inbox / "done" / "example.repo-base-check-1.md").read_text()
         self.assertIn("\nBase-check-exit: 0\n", done)
+        self.assertRegex(done, r"\nBase-check-host-id: [0-9a-f]{16}\n")
 
     def test_a_red_base_check_brief_updates_its_incident_and_runs_no_agent(self):
         log, marker = self.run_base_check_brief("exit 2")
@@ -9277,6 +9558,7 @@ echo fixed > fix.txt
         self.assertTrue(marker.exists())
         failed = (self.inbox / "failed" / "example.repo-base-check-1.md").read_text()
         self.assertIn("\nBase-check-exit: 2\n", failed)
+        self.assertRegex(failed, r"\nBase-check-host-id: [0-9a-f]{16}\n")
 
     def test_a_base_check_brief_for_a_repo_with_no_contract_is_not_a_pass(self):
         # The default remote carries no .loom/validation.conf.
