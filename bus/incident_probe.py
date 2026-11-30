@@ -18,6 +18,7 @@ import calendar
 import hashlib
 import os
 import re
+import subprocess
 import sys
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -28,32 +29,50 @@ from . import tickets
 # How often one incident gets a base-check run, and how often the station
 # reads it and its comments again.
 PROBE_EVERY = 3600
-# How long a probe waits on a default-branch head the last probe failed on.
-# Not forever: the lane host can change under an unmoved head (a lane image
-# that gained the compiler the check needed), and one probe a day is cheap.
+# How long a failed probe on an unchanged head waits when no different
+# lane-host incarnation is recorded. A changed host ID permits retry after
+# the station's normal hourly read; otherwise one probe a day is cheap.
 SAME_HEAD_EVERY = 86400
 # The station's record of each held incident: when it was last read and
 # probed, when it opened, its last repeat, and when a probe last finished.
 LEDGER = "incident_probe.json"
 
 
-def host_started(proc: str = "/proc") -> Optional[float]:
-    """When this container's PID 1 started, as epoch seconds, or None.
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
 
-    The station and its lanes share a pod, so a new lane image restarts
-    PID 1: a failed probe older than this start ran on a lane host that may
-    have changed (loom#3757). Read from /proc/stat btime plus the start
-    ticks in /proc/1/stat; None where /proc cannot be read (a Mac host).
+
+def host_incarnation(proc: str = "/proc") -> Optional[str]:
+    """Return boot/container incarnation material, or None if it is unknown.
+
+    macOS exposes a UUID for the current boot session. Linux combines its boot
+    UUID with PID 1's start ticks, distinguishing containers started during
+    the same kernel boot. Callers hash this material before publishing it.
     """
+    if sys.platform == "darwin":
+        try:
+            result = subprocess.run(
+                ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"],
+                capture_output=True, check=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        boot_id = result.stdout.strip()
+        return "darwin\n" + boot_id.lower() if _UUID_RE.fullmatch(boot_id) else None
+    if not sys.platform.startswith("linux"):
+        return None
     try:
-        with open(os.path.join(proc, "stat"), encoding="ascii") as fh:
-            btime = next(int(line.split()[1]) for line in fh if line.startswith("btime "))
+        with open(os.path.join(proc, "sys", "kernel", "random", "boot_id"),
+                  encoding="ascii") as fh:
+            boot_id = fh.read().strip()
+        if not _UUID_RE.fullmatch(boot_id):
+            return None
         with open(os.path.join(proc, "1", "stat"), encoding="ascii") as fh:
             fields = fh.read().rsplit(")", 1)[1].split()
-        ticks = int(fields[19])  # field 22, starttime; fields after ")" begin at 3
-        return btime + ticks / os.sysconf("SC_CLK_TCK")
-    except (OSError, ValueError, StopIteration, IndexError):
+        start_ticks = int(fields[19])  # field 22; fields after ")" begin at 3
+        if start_ticks < 0:
+            return None
+    except (OSError, ValueError, IndexError):
         return None
+    return "linux\n%s\npid1-start-ticks:%d" % (boot_id.lower(), start_ticks)
 INCIDENT_MARKER = "<!-- loom:factory-incident v1 -->"
 # The runner's running count on an open incident (lanes/run_lane.sh).
 REPEAT_MARKER = "<!-- loom:incident-repeat v1 -->"
