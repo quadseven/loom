@@ -258,6 +258,12 @@ unset variables.
   to its no-commit outcome and holds no check slot. Verdicts live under
   the host's `state/base-verdicts/`;
   each write sweeps the ones older than a day.
+- Lanes that hit one red base at once can each find no open incident and
+  file one. After filing, the lane lists the open incidents with that title
+  and marker again: when a lower-numbered one exists, the new incident
+  closes as not planned, filed in the same moment, and its run counts on
+  the earlier incident's repeat comment. A failed listing leaves the new
+  incident open.
 - A passing base check closes the repo's open base-check and contract
   incidents from any lane host. The host keeps one file per incident under
   `state/incidents/`, but a host with no file looks the incident up on the

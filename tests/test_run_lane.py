@@ -9255,6 +9255,48 @@ echo fixed > fix.txt
         self.assertIn("Repo: example/repo", body)
         self.assertIn("python: 3.12", body)
 
+    def racing_incident(self, **env):
+        """File a contract incident (#99) while the open-incident search still
+        finds none, as when another lane filed the same one a second ago.
+        Returns the gh issue close calls."""
+        self.contract_repo(contract=CONTRACT + "python: 3.12\n")
+        self.drop_brief()
+        result = self.run_contract_lane(**env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("gh issue create --repo quadseven/loom", self.log.read_text())
+        return [c for c in self.calls() if c.startswith("gh issue close")]
+
+    def test_two_lanes_that_file_one_incident_at_once_leave_one_open(self):
+        # 2026-11-29: three lanes hit one red base in the same second, each
+        # found no open incident, and three identical incidents opened. A
+        # pass closes one incident per title, so two stayed open. The later
+        # incident (the higher number) sees the earlier one when it lists the
+        # open incidents again, closes itself, and counts on the earlier one.
+        closed = self.racing_incident(FAKE_GH_LIST="98\\n99\\n")
+        self.assertEqual(len(closed), 1, self.calls())
+        self.assertTrue(closed[0].startswith("gh issue close --repo quadseven/loom 99 "), closed)
+        self.assertIn("#98", closed[0])
+        self.assertIn("factory incident quadseven/loom#98", self.lane_log())
+        self.assertNotIn("factory incident quadseven/loom#99", self.lane_log())
+        [note] = self.sticky_bodies()
+        self.assertIn("Still failing: 1 time", note)
+        state = self.loom / "state" / "incidents" / "example_repo-contract"
+        self.assertEqual(state.read_text().strip(), "98")
+        listed = [c for c in self.calls() if c.startswith("gh issue list")]
+        self.assertEqual(len(listed), 1, self.calls())
+        self.assertIn("--state open", listed[0])
+
+    def test_the_earlier_of_two_racing_incidents_stays_open(self):
+        self.assertEqual(self.racing_incident(FAKE_GH_LIST="99\\n100\\n"), [])
+        self.assertIn("factory incident quadseven/loom#99", self.lane_log())
+        self.assertEqual(self.sticky_bodies(), [])
+
+    def test_an_incident_that_cannot_list_the_open_incidents_stays_open(self):
+        # A failed listing proves nothing: a possible duplicate beats closing
+        # the only incident.
+        self.assertEqual(self.racing_incident(FAKE_GH_LIST_FAIL="1"), [])
+        self.assertIn("factory incident quadseven/loom#99", self.lane_log())
+
     def test_an_incident_with_no_factory_setting_files_on_the_checkouts_origin(self):
         # Most lane services set only LOOM_REPOS: with none of
         # LOOM_FACTORY_REPO, LOOM_SELF_REPO or LOOM_STATUS_REPO the
