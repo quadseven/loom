@@ -285,7 +285,12 @@ unset variables.
   and `Incident:` naming the incident. The runner clones the default
   branch, runs setup and the base check only, and runs no agent: a pass
   closes the incident through the close path above and the station
-  re-queues the held tickets, and a fail updates the incident's repeat
+  re-queues the held tickets. A pass also closes the incident the brief's
+  `Incident:` line names, once the runner reads it as an open base-check
+  incident whose `Repo:` line is this repo or a private repo alias: one
+  filed under a per-host alias before the derived alias has a title no
+  host rebuilds, and before this its probe passed every hour while it
+  stayed open. A fail updates the incident's repeat
   count and parks the brief. The runner stamps the brief
   `Base-check-exit: <code>` only when the check ran, and the station counts
   a probe as run on that stamp alone; a repo with no validation contract
