@@ -3164,6 +3164,34 @@ incident_filing_failed() {  # step, error file
   incident_text_clean "$line" || line="error text withheld"
   printf 'factory incident filing failed (%s: %s)' "$1" "$line"
 }
+# Lanes that hit one red base at once each find no open incident and each
+# file one: on 2026-11-29 three lanes opened three identical incidents in
+# the same second, and a pass closes one incident per title, so the other
+# two stayed open holding tickets. After filing, the lowest-numbered open
+# incident with this title and marker is the incident: a later one closes
+# itself as filed in the same moment and counts its run on the earlier one,
+# as settle_ask does for asks (loom#3536). Prints the surviving number. A
+# failed listing proves nothing, so the new incident then stays.
+settle_incident() {  # title, number, detail, ticket
+  local title="$1" number="$2" first
+  first="$(TITLE="$title" MARKER="$INCIDENT_MARKER" gh issue list --repo "$FACTORY_REPO" \
+             --state open --limit 200 --json number,title,body \
+             --jq '.[] | select(.title == env.TITLE and (.body | contains(env.MARKER))) | .number' \
+             2>>"$LOG" | tr -cd '0-9\n' | sort -n | head -1)" || first=""
+  if [ -z "$first" ] || [ "$first" -ge "$number" ]; then
+    printf '%s' "$number"
+    return 0
+  fi
+  if PYTHONPATH="$LOOM_ROOT" python3 -B -m bus.shadow gh-guard --lane "$PWD" \
+       issue close --repo "$FACTORY_REPO" "$number" >>"$LOG" 2>&1; then
+    gh issue close --repo "$FACTORY_REPO" "$number" --reason "not planned" --comment "Filed in the same moment as #$first, which holds this incident.$(sign_tail)" >/dev/null 2>>"$LOG" ||
+      echo "could not close the duplicate incident $FACTORY_REPO#$number" >> "$LOG"
+  fi
+  printf '%s' "$3" | upsert_sticky_comment "$FACTORY_REPO" "$first" "$INCIDENT_REPEAT_MARKER" repeat \
+    --headline "Still failing" --items-label "Tickets seen" --item "$4" ||
+    echo "could not update the open incident $FACTORY_REPO#$first" >> "$LOG"
+  printf '%s' "$first"
+}
 file_factory_incident() {  # kind, detail
   local kind="$1" detail="$2" title body number existing subject ticket err
   err="$(mktemp "${TMPDIR:-/tmp}/loom-incident-err.XXXXXX")" || err=/dev/null
@@ -3199,6 +3227,7 @@ file_factory_incident() {  # kind, detail
     fi
     number="${number##*/}"
     case "$number" in ''|*[!0-9]*) number="" ;; esac
+    [ -z "$number" ] || number="$(settle_incident "$title" "$number" "$detail" "$ticket")"
   fi
   if [ -n "$number" ]; then
     mkdir -p "$INCIDENT_DIR" && printf '%s\n' "$number" > "$(incident_file "$kind")"
