@@ -3805,6 +3805,8 @@ class Station:
         pass logs what the claim spent (loom#3014)."""
         target = getattr(self.gh, "target", None)
         started = self._pass_counted()
+        kinds = getattr(self.gh, "kinds", {})
+        before = dict(kinds)
         capped = isinstance(target, int) and not isinstance(target, bool)
         budget = 0
         self._claim_deferred = 0
@@ -3816,10 +3818,16 @@ class Station:
         finally:
             if capped:
                 self.gh.target = target
+            spent = sorted(((kind, count - before.get(kind, 0))
+                            for kind, count in kinds.items() if count > before.get(kind, 0)),
+                           key=lambda kv: (-kv[1], kv[0]))
+            breakdown = ", ".join("%s %d" % item for item in spent) or "none"
+            largest = next((kind for kind, _ in spent
+                            if kind not in {"writes", "app login", "app token"}), "none")
             _say("claim pass: %d of %s requests (share %d); %d briefed ticket(s) left "
-                 "unclaimed for budget"
+                 "unclaimed for budget; counted by kind (%s); largest read: %s"
                  % (self._pass_counted() - started, target if capped else "no target",
-                    budget, self._claim_deferred))
+                    budget, self._claim_deferred, breakdown, largest))
 
     def _claim_new_pass(self) -> None:
         """Assign free lanes to ready tickets once per station pass.
@@ -4350,19 +4358,27 @@ class Station:
 
     def _verify_proof_state(self, repo: str, number: int) -> Optional[bool]:
         """Read proof absence strictly before routing a shipped ticket away."""
+        def check_target() -> None:
+            if self._target_reached():
+                raise TargetReached("proof comments read carried over at request target")
+
+        # A comment read can also fetch the issue body for its status events.
+        check = (self.gh.check_requests(check_target)
+                 if isinstance(self.gh, GitHub) else nullcontext())
         path = "/repos/%s/issues/%d/comments?per_page=100" % (repo, number)
         url = path
         comments = []
-        for page in range(SHIP_PAGES):
-            response = self.gh.rest("GET", url)
-            if not self._verify_comments_known(response.data):
-                return None
-            comments.extend(response.data)
-            url, known = self._verify_next_page(path, response, page)
-            if not known:
-                return None
-            if not url:
-                return audit.proven(status.resort(comments), self.s.authors)
+        with check:
+            for page in range(SHIP_PAGES):
+                response = self.gh.rest("GET", url)
+                if not self._verify_comments_known(response.data):
+                    return None
+                comments.extend(response.data)
+                url, known = self._verify_next_page(path, response, page)
+                if not known:
+                    return None
+                if not url:
+                    return audit.proven(status.resort(comments), self.s.authors)
         return None
 
     @staticmethod

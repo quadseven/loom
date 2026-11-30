@@ -2044,12 +2044,17 @@ name that is not a pass step logs `unknown paused step <name>, ignored` and
 pauses nothing. The rotating steps (`Station._loop_steps`) and the scheduled
 metrics step can be paused.
 
+The `claim pass:` line shows counted requests by kind and names the largest
+read kind during `claim_new`. It uses the same kinds as the pass's `requests:`
+line. Proof comment reads for verify candidates carry over at the claim target.
+
 The step loop keeps `STEP_LOOP_SHARE` (half) of the pass request target past
 whatever the steps before it spent (loom#3119): it runs until the larger of the
 target and the count at its start plus that share. The budget floor still stops
 it. Each time the rotation passes its last step the station logs
 `step rotation: a full turn of <n> steps took <s>s`, and
 `state/station/step-rotation.json` keeps the turn's start as `turn_started`.
+Under normal load, check that full turns take at most 7200 seconds.
 
 ## Log watch
 
