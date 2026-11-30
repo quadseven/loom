@@ -375,6 +375,14 @@ if [ "${FAKE_AGENT:-commit}" = probes ]; then
   git -c user.name=t -c user.email=t@example.invalid commit -qm "Fix the thing"
   exit 0
 fi
+if [ "${FAKE_AGENT:-commit}" = scratch-probes ]; then
+  printf '# test\\n' > .test_write
+  printf 'scratch\\nmore\\n' > test_debug.py
+  printf 'fixed\\n' > fix.txt
+  git add -A
+  git -c user.name=t -c user.email=t@example.invalid commit -qm "Fix the thing"
+  exit 0
+fi
 if [ "${FAKE_AGENT:-commit}" = stray ]; then
   mkdir -p .agents .loom
   printf '{"hooks": []}\n' > .agents/hooks.json
@@ -1208,9 +1216,9 @@ printf '{"items":[{"metadata":{"labels":{"tier":"web"}},"status":{"conditions":[
             "set -uo pipefail\n"
             "safe_git() { return 0; }\n"
             "python3() {\n"
-            "  case \"$3\" in\n"
-            "    bus.probe_drop) printf '.test_write\\n'\n"
-            "      for i in $(seq 1 40000); do printf 'zz-filler/%040d\\n' 0; done ;;\n"
+            "  case \"$3 $4\" in\n"
+            "    'bus.scope_check --drop') printf 'probe:.test_write\\n'\n"
+            "      for i in $(seq 1 40000); do printf 'probe:zz-filler/%040d\\n' 0; done ;;\n"
             "  esac\n"
             "}\n"
             "REPO_ROOT=. TREE=. BASE=HEAD BRIEF=brief.md FIX_UPSTREAM= TICKET=T042\n"
@@ -1220,6 +1228,34 @@ printf '{"items":[{"metadata":{"labels":{"tier":"web"}},"status":{"conditions":[
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("dropped sandbox probe file: .test_write", result.stdout)
         self.assertNotIn("dropped scratch file", result.stdout)
+
+    def test_one_python_process_lists_the_probes_and_scratch_and_one_builds_the_body_parts(self):
+        # Each python3 the runner starts costs a whole interpreter and import
+        # graph (#3662): the probe and scratch lists share one process, and so
+        # do the body's size and checklist.
+        real = shutil.which("python3", path="/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
+        spawns = Path(str(self.log) + ".python")
+        self.write_tool(self.bin / "python3", '#!/usr/bin/env bash\n'
+                        'printf "%%s\\n" "$*" >> %s\nexec %s "$@"\n'
+                        % (shlex.quote(str(spawns)), shlex.quote(real)))
+        self.drop_brief()
+        result = self.run_lane(FAKE_AGENT="scratch-probes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        started = spawns.read_text().splitlines()
+        for gone in ("-m bus.probe_drop", "-m bus.scope_check --scratch", "brief-size"):
+            self.assertEqual([c for c in started if gone in c], [], gone)
+        self.assertEqual(len([c for c in started if "-m bus.scope_check --drop" in c]), 1, started)
+        self.assertEqual(len([c for c in started if "-m bus.pr_repair body-parts" in c]), 1,
+                         started)
+        self.assertEqual(self.pushed_files(), ["fix.txt"])
+        log = self.run_log()
+        self.assertIn("dropped sandbox probe file: .test_write", log)
+        self.assertIn("dropped scratch file: test_debug.py", log)
+        self.assertNotIn("dropped scratch file: .test_write", log)
+        body = self.body.read_text()
+        self.assertIn("Dropped sandbox probe files: .test_write", body)
+        self.assertIn("test_debug.py", body)
+        self.assertIn("\nSize: S\n", body)
 
     def test_no_lane_script_pipes_into_a_quiet_grep(self):
         # grep -q stops reading at its first match; under pipefail the writer's

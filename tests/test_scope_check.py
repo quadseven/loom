@@ -257,6 +257,24 @@ class ScopeCheckTest(unittest.TestCase):
                                  capture_output=True, text=True)
         self.assertEqual(missing.returncode, 2)
 
+    def test_drop_mode_lists_probes_then_scratch_from_one_process(self):
+        # The runner asked bus.probe_drop and then --scratch in two Python
+        # starts; --drop answers both in one (#3662).
+        self.write(".test_write", "probe\n")
+        self.write("test_debug.py", "print('scratch')\n")
+        self.write("bus/fix.py", "fixed = True\n")
+        self.commit("work")
+        brief = Path(self._tmp.name) / "brief.md"
+        brief.write_text("Nothing named.\n")
+        run = [sys.executable, "-B", "-m", "bus.scope_check", "--drop", str(self.tree)]
+        ok = subprocess.run(run + [self.base, "HEAD", str(brief)], cwd=ROOT,
+                            capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(ok.stdout.splitlines(), ["probe:.test_write", "scratch:test_debug.py"])
+        bad = subprocess.run(run + ["0" * 40, "HEAD", str(brief)], cwd=ROOT,
+                             capture_output=True, text=True)
+        self.assertEqual((bad.returncode, bad.stdout), (2, ""))
+
 
 if __name__ == "__main__":
     unittest.main()
