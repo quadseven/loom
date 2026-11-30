@@ -1245,6 +1245,8 @@ printf '{"items":[{"metadata":{"labels":{"tier":"web"}},"status":{"conditions":[
         for gone in ("-m bus.probe_drop", "-m bus.scope_check --scratch", "brief-size"):
             self.assertEqual([c for c in started if gone in c], [], gone)
         self.assertEqual(len([c for c in started if "-m bus.scope_check --drop" in c]), 1, started)
+        # The drop moved HEAD, so the scope check runs on the new commit.
+        self.assertEqual(len([c for c in started if "-m bus.scope_check /" in c]), 1, started)
         self.assertEqual(len([c for c in started if "-m bus.pr_repair body-parts" in c]), 1,
                          started)
         self.assertEqual(self.pushed_files(), ["fix.txt"])
@@ -1256,6 +1258,40 @@ printf '{"items":[{"metadata":{"labels":{"tier":"web"}},"status":{"conditions":[
         self.assertIn("Dropped sandbox probe files: .test_write", body)
         self.assertIn("test_debug.py", body)
         self.assertIn("\nSize: S\n", body)
+
+    def python_spawns(self):
+        """Wrap python3 on the lane's PATH so each start is logged; returns
+        the log file."""
+        real = shutil.which("python3", path="/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
+        spawns = Path(str(self.log) + ".python")
+        self.write_tool(self.bin / "python3", '#!/usr/bin/env bash\n'
+                        'printf "%%s\\n" "$*" >> %s\nexec %s "$@"\n'
+                        % (shlex.quote(str(spawns)), shlex.quote(real)))
+        return spawns
+
+    def test_a_run_that_drops_nothing_checks_its_scope_in_the_drop_process(self):
+        # The drop process also answers the scope check for the commit it
+        # read (#3662): with nothing dropped, HEAD is still that commit, so
+        # no second bus.scope_check starts.
+        spawns = self.python_spawns()
+        self.drop_brief()
+        result = self.run_lane()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        started = [c for c in spawns.read_text().splitlines() if "-m bus.scope_check" in c]
+        self.assertEqual(len(started), 1, started)
+        self.assertIn("--drop", started[0])
+        self.assertEqual(self.pushed_files(), ["fix.txt"])
+
+    def test_a_stray_file_is_still_refused_when_nothing_is_dropped(self):
+        spawns = self.python_spawns()
+        self.drop_brief()
+        result = self.run_lane(FAKE_AGENT="github-stray")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        started = [c for c in spawns.read_text().splitlines() if "-m bus.scope_check" in c]
+        self.assertEqual(len(started), 1, started)
+        self.assertIn("commit refused: it adds files outside the brief's paths: "
+                      ".github/workflows/extra.yml; nothing pushed", self.run_log())
+        self.assertFalse(any(c.startswith("gh pr create") for c in self.calls()))
 
     def test_no_lane_script_pipes_into_a_quiet_grep(self):
         # grep -q stops reading at its first match; under pipefail the writer's

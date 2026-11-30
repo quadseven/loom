@@ -4254,6 +4254,145 @@ class Tickets(Base):
                     self.gh.events[70] = events
                     self.assertFalse(f._past_ladder_pr_reopened(REPO, 70))
 
+    # loom#3778: a past-ladder pull request is reconciled against its own
+    # state before it closes. An approval on its head, checks that pass or
+    # still run, or a head that moved in PAST_LADDER_PROGRESS_WINDOW keep it
+    # open, handed off with its ticket.
+    def review(self, number, state="APPROVED", login=factory.DEFAULT_REVIEW_BOT,
+               kind="Bot", oid=None, ago=600):
+        """A review in the pull request's GraphQL read, on its head unless `oid` says otherwise."""
+        nodes = self.gh.details[number].setdefault("reviews", {"nodes": []})["nodes"]
+        nodes.append({"author": {"__typename": kind, "login": login}, "state": state,
+                      "submittedAt": iso(ago),
+                      "commit": {"oid": oid or self.gh.pulls[number]["head"]["sha"]}})
+
+    def rollup(self, number, state):
+        self.gh.details[number]["commits"]["nodes"][-1]["commit"]["statusCheckRollup"] = {
+            "state": state}
+
+    def handed_off_past_ladder(self, number=7):
+        self.gh.ticket(number, "failed")
+        self.gh.issues[number]["labels"].append({"name": factory.HANDOFF_LABEL})
+        self.gh.comments[number] += ALL_RUNGS + [
+            {"body": factory.GAVE_UP + " (x; ran on none).", "user": ME}]
+
+    def kept_notes(self, number):
+        return [c["body"] for c in self.gh.comments.get(number, [])
+                if c["body"].startswith(factory.KEPT_PAST_LADDER)]
+
+    def test_a_handed_off_past_ladder_pull_request_approved_on_its_head_stays_open(self):
+        # The review bot approved the head; one check had not run yet, so the
+        # rollup read PENDING, and the station closed the finished work.
+        self.handed_off_past_ladder()
+        self.gh.pull(70, 7, resolved=False)
+        self.rollup(70, "PENDING")
+        self.review(70)
+        self.go()
+        self.assertEqual(self.closed, [])
+        self.assertEqual(self.gh.pulls[70]["state"], "open")
+        self.assertIn({"name": "loom:failed"}, self.gh.issues[7]["labels"])
+        self.assertIn({"name": factory.HANDOFF_LABEL}, self.gh.issues[7]["labels"])
+        (note,) = self.kept_notes(70)
+        self.assertIn("approved", note)
+        self.go()  # once: the next pass says nothing more
+        self.assertEqual(self.closed, [])
+        self.assertEqual(len(self.kept_notes(70)), 1)
+        self.assertFalse(any(m == "DELETE" and "/git/refs/" in p for m, p, _ in self.gh.writes))
+
+    def test_an_approval_on_the_head_keeps_a_red_past_ladder_pull_request_open(self):
+        self.handed_off_past_ladder()
+        self.gh.pull(70, 7, green=False, resolved=False)
+        self.review(70, ago=3 * 86400)
+        self.go()
+        self.assertEqual(self.closed, [])
+        self.assertEqual(len(self.kept_notes(70)), 1)
+
+    def test_a_past_ladder_pull_request_whose_checks_still_run_stays_open(self):
+        for state in ("PENDING", "EXPECTED"):
+            with self.subTest(state=state):
+                self.setUp()
+                self.gh.ticket(7, "failed")
+                self.gh.comments[7] += ALL_RUNGS
+                self.gh.pull(70, 7, resolved=False)
+                self.rollup(70, state)
+                self.go()
+                self.assertEqual(self.closed, [])
+                self.assertEqual(self.gh.pulls[70]["state"], "open")
+                (note,) = self.kept_notes(70)
+                self.assertIn("checks", note)
+
+    def test_a_pending_rollup_with_a_failed_run_still_closes(self):
+        self.gh.ticket(7, "failed")
+        self.gh.comments[7] += ALL_RUNGS
+        self.gh.pull(70, 7, resolved=False)
+        self.rollup(70, "PENDING")
+        self.gh.runs["sha70"] = [{"name": "unittest", "status": "completed", "conclusion": "failure"},
+                                 {"name": "lint", "status": "queued"}]
+        self.go()
+        self.assertEqual([c[0] for c in self.closed], [70])
+        self.assertEqual(self.kept_notes(70), [])
+
+    def test_an_approval_that_does_not_count_leaves_a_red_past_ladder_pull_request_to_close(self):
+        cases = {
+            "older commit": dict(oid="shaold"),
+            "stranger": dict(login=STRANGER["login"], kind="User"),
+            "a person with the bot's login": dict(kind="User"),
+            "change request after it": None,
+        }
+        for name, review in cases.items():
+            with self.subTest(name=name):
+                self.setUp()
+                self.handed_off_past_ladder()
+                self.gh.pull(70, 7, green=False, resolved=False)
+                if review is None:
+                    self.review(70, ago=3 * 86400)
+                    self.review(70, state="CHANGES_REQUESTED", ago=2 * 86400)
+                else:
+                    self.review(70, ago=3 * 86400, **review)
+                self.go()
+                self.assertEqual([c[0] for c in self.closed], [70])
+
+    def test_a_trusted_login_approving_the_head_keeps_the_pull_request_open(self):
+        self.handed_off_past_ladder()
+        self.gh.pull(70, 7, green=False, resolved=False)
+        self.review(70, login=ME["login"], kind="User", ago=3 * 86400)
+        self.go()
+        self.assertEqual(self.closed, [])
+
+    def test_a_head_that_moved_recently_keeps_a_red_past_ladder_pull_request_open(self):
+        self.handed_off_past_ladder()
+        self.gh.pull(70, 7, green=False, resolved=False)
+        head = self.gh.details[70]["commits"]["nodes"][-1]["commit"]
+        head["committedDate"] = iso(600)
+        self.go()
+        self.assertEqual(self.closed, [])
+        (note,) = self.kept_notes(70)
+        self.assertIn("6 hours", note)
+        # Past the window with nothing new, it closes as before.
+        head["committedDate"] = iso(factory.PAST_LADDER_PROGRESS_WINDOW + 60)
+        self.go()
+        self.assertEqual([c[0] for c in self.closed], [70])
+
+    def test_a_recent_trusted_review_on_the_head_counts_as_progress(self):
+        self.handed_off_past_ladder()
+        self.gh.pull(70, 7, green=False, resolved=False)
+        self.review(70, state="COMMENTED", login=ME["login"], kind="User", ago=600)
+        self.go()
+        self.assertEqual(self.closed, [])
+        self.assertEqual(len(self.kept_notes(70)), 1)
+
+    def test_a_stuck_ticket_past_the_ladder_approved_on_its_head_keeps_its_pull_request(self):
+        # The climb-or-stop path.
+        self.gh.ticket(5, "pr")
+        self.gh.comments[5] += ALL_RUNGS + [{"body": FIX_ASKED, "user": ME}]
+        self.gh.pull(50, 5, green=False, resolved=False)
+        self.review(50, ago=3 * 86400)
+        self.go()
+        self.assertEqual(self.closed, [])
+        self.assertEqual(self.gh.pulls[50]["state"], "open")
+        self.assertEqual(self.moved, [(5, "failed", None)])
+        self.assertEqual(len(self.kept_notes(50)), 1)
+
     def test_a_claim_keeps_a_failed_tickets_pull_requests_open(self):
         self.gh.ticket(7, "failed")
         self.gh.issues[7]["labels"].append({"name": "claim:example-maintainer"})

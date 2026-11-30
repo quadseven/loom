@@ -602,10 +602,16 @@ drop_agent_files() {
   local found probes scratch dropped f stamp
   DROPPED_FILES=""
   DROPPED_SCRATCH_FILES=""
-  # One process lists both kinds (#3662): probe:<path>, then scratch:<path>.
+  SCOPE_SEEN_HEAD=""
+  # One process lists both kinds (#3662): probe:<path>, then scratch:<path>,
+  # then head:<sha> and the scope check's stray:<path> lines for that commit,
+  # which check_scope reuses while HEAD is still that commit.
   found="$(PYTHONPATH="$REPO_ROOT" python3 -B -m bus.scope_check --drop "$TREE" "$BASE" HEAD "$BRIEF" ${FIX_UPSTREAM:+"$FIX_UPSTREAM"})" || return 1
   probes="$(printf '%s\n' "$found" | sed -n 's/^probe://p')"
   scratch="$(printf '%s\n' "$found" | sed -n 's/^scratch://p')"
+  SCOPE_SEEN_STRAY="$(printf '%s\n' "$found" | sed -n 's/^stray://p')"
+  SCOPE_SEEN_HEAD="$(printf '%s\n' "$found" | sed -n 's/^head://p')"
+  SCOPE_SEEN_ARGS="$BASE ${FIX_UPSTREAM:-} $BRIEF"
   dropped="$(printf '%s\n%s\n' "$probes" "$scratch" | sed '/^$/d' | sort -u)"
   [ -n "$dropped" ] || return 0
   stamp="$(date -u +%FT%TZ)"
@@ -639,7 +645,21 @@ EOF
 # (bus/scope_check.py). A fix round that merged the default branch passes
 # that branch, so files the merge brought in are never stray. Returns 1 when
 # the check could not run, so a broken check never reads as a clean one.
+# The first check after drop_agent_files reuses that process's answer when
+# HEAD is still the commit it read and the base, merged branch and brief
+# are the same (#3662), so a run that drops nothing starts one Python process
+# for both.
+SCOPE_SEEN_HEAD=""
+SCOPE_SEEN_STRAY=""
+SCOPE_SEEN_ARGS=""
 check_scope() {
+  local seen="$SCOPE_SEEN_HEAD" head
+  SCOPE_SEEN_HEAD=""
+  if [ -n "$seen" ] && [ "$BASE ${FIX_UPSTREAM:-} $1" = "$SCOPE_SEEN_ARGS" ] &&
+     head="$(safe_git rev-parse --verify HEAD)" && [ "$head" = "$seen" ]; then
+    STRAY_FILES="$SCOPE_SEEN_STRAY"
+    return 0
+  fi
   STRAY_FILES="$(timeout "$NET_TIMEOUT" env PYTHONPATH="$REPO_ROOT" python3 -B -m bus.scope_check "$TREE" "$BASE" HEAD "$1" ${FIX_UPSTREAM:+"$FIX_UPSTREAM"})"
 }
 
