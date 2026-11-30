@@ -2287,6 +2287,29 @@ printf '%s\\n' '{json.dumps(event)}'
         self.assertTrue(any(c.startswith("gh pr edit") and "--add-label tier:app-code" in c
                             for c in self.calls()), self.calls())
 
+    def test_the_intent_and_its_risk_line_come_from_one_python_process(self):
+        # Each python3 the runner starts costs a whole interpreter and import
+        # graph (#3662), so the class and the Risk line share one process.
+        real = shutil.which("python3", path="/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
+        spawns = Path(str(self.log) + ".python")
+        self.write_tool(self.bin / "python3", '#!/usr/bin/env bash\n'
+                        'printf "%%s\\n" "$*" >> %s\nexec %s "$@"\n'
+                        % (shlex.quote(str(spawns)), shlex.quote(real)))
+        self.drop_brief(text=BRIEF + "\nThe new file is migrations/0001_add.sql.\n")
+        result = self.run_lane(
+            FAKE_MIGRATION="1",
+            FAKE_SUMMARY="Add the column\n\n## Risk\nDoor: two-way\nBlast radius: repo")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        started = spawns.read_text().splitlines()
+        self.assertEqual([c for c in started if "-m bus.change_class" in c], [])
+        self.assertEqual(len([c for c in started if "-m bus.risk_line" in c]), 1, started)
+        text = self.body.read_text()
+        self.assertIn("Class: logic", text)
+        self.assertIn("Risk: app-code, one-way door, blast radius repo", text)
+        edits = [c for c in self.calls() if c.startswith("gh pr edit")]
+        for label in ("class:logic", "tier:app-code"):
+            self.assertTrue(any("--add-label " + label in c for c in edits), edits)
+
     def test_a_lane_that_says_nothing_about_risk_reads_door_unstated(self):
         self.drop_brief()
         result = self.run_lane()

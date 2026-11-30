@@ -14,6 +14,10 @@ KEPT_OUT = {
     "bus.pr_repair": ("bus.tickets", "bus.criteria_gate"),
     "bus.evidence": ("bus.log_capture",),
     "bus.risk_line": ("bus.tickets", "bus.criteria_gate", "bus.brief_check"),
+    # The runner's heartbeat reads the host incarnation from bus.incident_probe;
+    # only the repair header needs the ticket reader.
+    "bus.lane_state": ("bus.tickets", "bus.criteria_gate", "bus.brief_check"),
+    "bus.incident_probe": ("bus.tickets",),
 }
 
 
@@ -41,6 +45,7 @@ CALLS = (
     "from bus import pr_repair; print(pr_repair.build_checklist('A plain ticket.', '- [ ] x'))",
     "import pathlib; from bus import evidence; print(evidence.lines_since("
     "pathlib.Path('/nonexistent/capture'), 'ready', 0.0, 1.0, 1.0))",
+    "from bus import incident_probe; print(incident_probe.with_repairs_header('# T1: x', 7))",
 )
 
 
