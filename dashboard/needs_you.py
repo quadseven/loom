@@ -648,6 +648,10 @@ def goal_caps_section(stored: Any, now: float) -> str:
 BRAIN_HOLDS_MAX_AGE = 2 * 3600
 BRAIN_HOLDS_MAX = 200
 _REPO_RE = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
+# In the same report: each repo's open lane pull requests approved on their
+# head for over 2 hours (bus/ready_wait.py, loom#3534), the ones Loom should
+# have landed and the ones held for a person.
+READY_FIELDS = ("ready_land", "ready_person")
 
 
 def brain_holds(body: Any, now: float) -> Dict[str, Any]:
@@ -662,9 +666,13 @@ def brain_holds(body: Any, now: float) -> Dict[str, Any]:
         if not (isinstance(row, dict) and _REPO_RE.fullmatch(str(row.get("repo") or ""))):
             raise ValueError("each row needs repo as OWNER/NAME")
         counts = {field: row.get(field) for field in ("old", "person", "unknown")}
+        # The approved-and-waiting counts (loom#3534); a station from before
+        # them sends none, which reads as 0.
+        counts.update({field: row.get(field, 0) for field in READY_FIELDS})
         if not all(isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 1e6
                    for v in counts.values()):
-            raise ValueError("old, person and unknown must be whole numbers")
+            raise ValueError("old, person, unknown, ready_land and ready_person must be "
+                             "whole numbers")
         kept.append({"repo": row["repo"], **counts})
     return {"repos": kept, "received_at": now}
 
@@ -688,3 +696,32 @@ def brain_holds_section(stored: Any, now: float) -> str:
             'holds older than a day (%d)</h2><p class="muted">the factory resolves the ones Loom set, a '
             'few each half hour; a hold a person set, or one nobody can tell who set, waits for a '
             'person</p><ul>%s</ul></section>') % (sum(r["old"] for r in rows), items)
+
+
+def ready_waits_section(stored: Any, now: float) -> str:
+    """A Needs-you section with each repo's open lane pull requests approved
+    on their head for over 2 hours (bus/ready_wait.py, loom#3534): those
+    Loom should have landed itself, a fault that should stay at 0, and
+    those held for a person (a sensitive change, operator steps, or a
+    ticket waiting on a person), which Loom never merges on its own. Always
+    shown with a fresh report, so a 0 reads as checked; nothing when the
+    report is missing or older than BRAIN_HOLDS_MAX_AGE."""
+    if not isinstance(stored, dict) or not isinstance(stored.get("received_at"), (int, float)):
+        return ""
+    if now - stored["received_at"] > BRAIN_HOLDS_MAX_AGE:
+        return ""
+    repos = [r for r in stored.get("repos") or [] if isinstance(r, dict)]
+    land = sum(int(r.get("ready_land") or 0) for r in repos)
+    person = sum(int(r.get("ready_person") or 0) for r in repos)
+    esc = html.escape
+    items = "".join(
+        '<li class="card"><strong>%s</strong>: %d Loom should have landed, %d held for a '
+        'person.</li>' % (esc(str(r["repo"])), int(r.get("ready_land") or 0),
+                          int(r.get("ready_person") or 0))
+        for r in repos if r.get("ready_land") or r.get("ready_person"))
+    return ('<section class="needs-group needs-ready-waits" data-kind="ready-waits"><h2>Approved '
+            'pull requests waiting over 2 hours: %d Loom should have landed, %d held for a '
+            'person</h2><p class="muted">the first count should stay 0: Loom lands an approved, '
+            'green lane pull request itself. A held one (a sensitive change, operator steps, or '
+            'a ticket waiting on a person) is never merged by Loom; its ticket gets one ask '
+            'after 4 hours.</p><ul>%s</ul></section>') % (land, person, items)

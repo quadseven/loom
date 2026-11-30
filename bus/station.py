@@ -17837,6 +17837,13 @@ class Station:
                  "an unknown setter)" % (lifted, left,
                                          sum(c.get(brain_hold.PERSON, 0) for c in report.values()),
                                          sum(c.get(brain_hold.UNKNOWN, 0) for c in report.values())))
+        waiting = {key: sum(c.get(key, 0) for c in report.values())
+                   for key in (brain_hold.READY_LAND, brain_hold.READY_PERSON)}
+        if any(waiting.values()):
+            # bus/ready_wait.py (loom#3534): the first count should stay 0.
+            _say("approved lane pull requests waiting over 2 hours: %d Loom should have "
+                 "landed, %d held for a person" % (waiting[brain_hold.READY_LAND],
+                                                   waiting[brain_hold.READY_PERSON]))
         self._post_brain_holds(report)
 
     def _post_brain_holds(self, report: Dict[str, Dict[str, int]]) -> None:

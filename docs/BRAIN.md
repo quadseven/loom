@@ -2257,7 +2257,9 @@ decides merge-ready, so consequence decides the rule:
   request `needs-brain`, and `bus.brain status` lists it under "Sensitive
   pull requests". Only a brain merges it, with `bus.brain merge`, which for
   this class also requires that the review check passed and that no high or
-  critical finding is open on the head commit.
+  critical finding is open on the head commit. A clean one approved on its
+  head for 2 hours puts its ticket to `needs:human` with one ask a head
+  commit to merge it by hand (loom#3534); the factory still never merges it.
 - A pull request with no class label keeps the `logic` rule.
 
 ## Operator holds
