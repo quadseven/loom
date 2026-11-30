@@ -599,11 +599,13 @@ work_note() {
 # removal commit on top so the push stays fast-forward. Names each file
 # dropped on stdout and sets DROPPED_FILES and DROPPED_SCRATCH_FILES.
 drop_agent_files() {
-  local probes scratch dropped f stamp
+  local found probes scratch dropped f stamp
   DROPPED_FILES=""
   DROPPED_SCRATCH_FILES=""
-  probes="$(PYTHONPATH="$REPO_ROOT" python3 -B -m bus.probe_drop "$TREE" "$BASE" HEAD 2>/dev/null)" || return 1
-  scratch="$(PYTHONPATH="$REPO_ROOT" python3 -B -m bus.scope_check --scratch "$TREE" "$BASE" HEAD "$BRIEF" ${FIX_UPSTREAM:+"$FIX_UPSTREAM"})" || return 1
+  # One process lists both kinds (#3662): probe:<path>, then scratch:<path>.
+  found="$(PYTHONPATH="$REPO_ROOT" python3 -B -m bus.scope_check --drop "$TREE" "$BASE" HEAD "$BRIEF" ${FIX_UPSTREAM:+"$FIX_UPSTREAM"})" || return 1
+  probes="$(printf '%s\n' "$found" | sed -n 's/^probe://p')"
+  scratch="$(printf '%s\n' "$found" | sed -n 's/^scratch://p')"
   dropped="$(printf '%s\n%s\n' "$probes" "$scratch" | sed '/^$/d' | sort -u)"
   [ -n "$dropped" ] || return 0
   stamp="$(date -u +%FT%TZ)"
@@ -764,14 +766,9 @@ bugs_part() {
 }
 
 pr_body() {
-  local size issue refs="" criteria ops bugs why summary
+  local size issue refs="" criteria parts ops bugs why summary
   issue="$(field Issue "$1" || true)"
   [[ "$issue" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#[0-9]+$ ]] && refs="$(printf '\nRefs %s' "$issue")"
-  # The size as the review bot's letter (Medium -> M), so its plan check
-  # passes whatever word the brief used; an unknown size is kept as written.
-  # bus.hunt_plan reads a ## Size section or an inline "Size: S" line.
-  size="$(PYTHONPATH="$REPO_ROOT" python3 -B -m bus.hunt_plan brief-size "$1" 2>/dev/null ||
-    section Size "$1" | head -1 | awk '{print $1}' | tr -d ':')"
   local validated=""
   [ -n "$HAS_CONTRACT" ] && validated="$(printf '\nValidation: %s (%s).' "$(validation_summary)" "$CONTRACT_FILE")"
   [ -n "$INTENT_TEXT" ] || prepare_intent "$1"
@@ -781,12 +778,14 @@ pr_body() {
   criteria="$(criteria_section "$WORKDIR/$TICKET.summary.md" 2>/dev/null)"
   [ -n "$criteria" ] || criteria="$(criteria_section "$TREE/$SUMMARY_FILE" 2>/dev/null)"
   [ -n "$criteria" ] || criteria="$(criteria_section "$1")"
-  criteria="$(printf '%s\n' "$criteria" | PYTHONPATH="$REPO_ROOT" python3 -B -c '
-import sys
-from bus.pr_repair import build_checklist
-with open(sys.argv[1], encoding="utf-8") as brief:
-    print(build_checklist(brief.read(), sys.stdin.read().rstrip("\n")))
-' "$1" 2>> "$LOG")" || return 1
+  # One process (#3662) prints the size as the review bot's letter (Medium
+  # -> M), so its plan check passes whatever word the brief used (an unknown
+  # size is kept as written; bus.hunt_plan reads a ## Size section or an
+  # inline "Size: S" line), then the checklist with each deferred live
+  # criterion in the ticket's wording.
+  parts="$(printf '%s\n' "$criteria" | PYTHONPATH="$REPO_ROOT" python3 -B -m bus.pr_repair body-parts "$1" 2>> "$LOG")" || return 1
+  size="${parts%%$'\n'*}"
+  case "$parts" in *$'\n'*) criteria="${parts#*$'\n'}" ;; *) criteria="" ;; esac
   # The lane's own word on operator steps, else the ticket's; a body with
   # neither says so, and the factory's keyword backstop still reads both.
   ops="$(section "$OPERATOR_SECTION" "$WORKDIR/$TICKET.summary.md" 2>/dev/null)"
