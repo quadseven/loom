@@ -2200,8 +2200,10 @@ class SensitiveResumeTests(unittest.TestCase):
         sent = []
         gh = types.SimpleNamespace(graphql=lambda query: sent.append(query) or {})
         brain._pr_graphql(gh, REPO, 8)
+        # The commit each review is on: the factory keeps a past-ladder pull
+        # request approved on its head open (loom#3778).
         self.assertIn("reviews(last:100) { nodes { author { __typename login }"
-                      " authorCanPushToRepository state submittedAt } }", sent[0])
+                      " authorCanPushToRepository state submittedAt commit { oid } } }", sent[0])
         self.assertEqual(sent[0].count("{"), sent[0].count("}"))
 
     def test_goal_constraints_scan_until_first_heading(self):

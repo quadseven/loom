@@ -39,7 +39,10 @@ never dropped.
 
 With ``--drop``, it prints every file the runner drops before a push in one
 process (#3662): each sandbox probe (bus/probe_drop.py) as ``probe:<path>``,
-then each ``--scratch`` file as ``scratch:<path>``::
+then each ``--scratch`` file as ``scratch:<path>``. It then prints the commit
+it read as ``head:<sha>`` and the plain check's answer for that commit, one
+``stray:<path>`` line per stray file, so a runner that drops nothing reuses
+it instead of starting the plain check::
 
     python3 -m bus.scope_check --drop <tree> <base> <head> <brief> [<rev>...]
 
@@ -228,10 +231,14 @@ def referenced_by_tracked_file(tree: str, head: str, path: str) -> bool:
 
 
 def scratch_files(tree: str, base: str, head: str, brief_text: str,
-                  also: Sequence[str] = ()) -> List[str]:
-    """New out-of-path agent files safe to remove before the scope check."""
+                  also: Sequence[str] = (),
+                  stray: Optional[Sequence[str]] = None) -> List[str]:
+    """New out-of-path agent files safe to remove before the scope check.
+    stray, when given, is stray_files' answer for the same arguments."""
     scratch = []
-    for path in stray_files(tree, base, head, brief_text, also):
+    if stray is None:
+        stray = stray_files(tree, base, head, brief_text, also)
+    for path in stray:
         if path.startswith(".github/"):
             continue
         if path.startswith(".loom/") and path != ".loom/validation.conf":
@@ -265,11 +272,18 @@ def drop_lines(tree: str, base: str, head: str, brief_text: str,
     """The runner's drop list: ``probe:<path>`` for each sandbox probe, then
     ``scratch:<path>`` for each scratch file, so one Python start answers
     both questions (#3662). Probe paths stay as git names them, as
-    bus.probe_drop prints them; scratch paths are made printable."""
-    probes = ["probe:" + path for path in probe_drop.find_probes(tree, base, head)]
+    bus.probe_drop prints them; scratch paths are made printable.
+
+    Then ``head:<sha>``, the commit head named, and ``stray:<path>`` for
+    each stray file, made printable as the plain check prints it: when the
+    runner drops nothing, its scope check of that same commit reads these
+    instead of starting another process."""
+    sha = _git(tree, "rev-parse", "--verify", head + "^{commit}").strip()
+    stray = stray_files(tree, base, sha, brief_text, also)
+    probes = ["probe:" + path for path in probe_drop.find_probes(tree, base, sha)]
     scratch = ["scratch:" + printable(path)
-               for path in scratch_files(tree, base, head, brief_text, also)]
-    return probes + scratch
+               for path in scratch_files(tree, base, sha, brief_text, also, stray)]
+    return probes + scratch + ["head:" + sha] + ["stray:" + printable(path) for path in stray]
 
 
 def main(argv: List[str]) -> int:
