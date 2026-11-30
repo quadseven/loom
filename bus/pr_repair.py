@@ -9,6 +9,7 @@ is the only failing check, and a one-off sweep of open pull requests.
     python3 -m bus.pr_repair BRIEF LANE MODEL TICKET (--pr-json F | --apply PR --repo R)
     python3 -m bus.pr_repair plan BRIEF BODY LANE MODEL TICKET --out FILE
     python3 -m bus.pr_repair sweep (--dry-run | --apply) [--repo R ...]
+    python3 -m bus.pr_repair body-parts BRIEF < CHECKLIST
 """
 from __future__ import annotations
 
@@ -814,8 +815,24 @@ def _sweep_main(argv: Sequence[str]) -> int:
     return 0
 
 
+def _body_parts_main(argv: Sequence[str]) -> int:
+    """The runner's pr_body parts from one Python start (#3662): the brief's
+    size as the gate's letter (bus.hunt_plan.brief_size) on the first line,
+    then build_checklist over the lane checklist read from stdin."""
+    parser = argparse.ArgumentParser(prog="python3 -m bus.pr_repair body-parts")
+    parser.add_argument("brief", help="path to the brief file")
+    args = parser.parse_args(argv)
+    with open(args.brief, encoding="utf-8") as fh:
+        brief = fh.read()
+    checklist = build_checklist(brief, sys.stdin.read().rstrip("\n"))
+    sys.stdout.write("%s\n%s\n" % (hunt_plan.brief_size(brief), checklist))
+    return 0
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] == "body-parts":
+        return _body_parts_main(argv[1:])
     if argv and argv[0] == "plan":
         return _plan_main(argv[1:])
     if argv and argv[0] == "sweep":
