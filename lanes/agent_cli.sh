@@ -328,7 +328,7 @@ classify_failure() {
   elif [ "$status" -ne 0 ] && [[ "$tail" =~ $CLI_BACKGROUND_WAIT_RE ]] &&
        [[ "$tail" =~ $CLI_INTERRUPTED_RE ]]; then
     FAIL_CLASS=transient FAIL_REASON="the agent CLI was interrupted while it waited on a background task after its root agent went idle"
-  elif [[ "$whole" =~ $MODEL_GONE_RE ]]; then
+  elif [[ "$seen" =~ $MODEL_GONE_RE ]]; then
     FAIL_CLASS=limit RETRY_AT=$((now + LIMIT_WAIT))
   elif [ "${LANE:-}" = copilot ] && [[ "$tail" =~ $COPILOT_ALLOWANCE_RE ]]; then
     FAIL_CLASS=limit RETRY_AT="$(next_utc_month)"

@@ -4335,6 +4335,15 @@ exec /usr/bin/git "$@"
         self.assertEqual(kind, "limit")
         self.assertGreater(retry_at, int(time.time()))
 
+    def test_a_timeout_or_signal_ignores_model_gone_text_only_in_the_run_body(self):
+        tail = "agent stopped before its final answer"
+        body = "ProviderModelNotFoundError: Model not found"
+        for status in (124, 143):
+            with self.subTest(status=status):
+                kind, retry_at, credit = self.classified(
+                    "\n".join([body, tail]), tail, status=status)
+                self.assertEqual((kind, retry_at, credit), ("transient", 0, "none"))
+
     def test_a_stated_reset_time_wins_over_a_credit_pattern(self):
         limit = ("ERROR: You've hit your usage limit. Upgrade to Pro, visit the usage page to "
                  "purchase more credits or try again at 10:28 AM.")
