@@ -6410,7 +6410,7 @@ class Factory:
                     continue
                 if found.kind == brain_hold.LOOM:
                     due.append((age, repo, issue, found, triage))
-            self._guarded(lambda r, _: self._ready_waits(r, by_number, counts), repo, {})
+            self._guarded(self._ready_waits, repo, by_number, counts)
         for age, repo, issue, found, triage in sorted(due, key=lambda d: -d[0]):
             if not write or limit <= 0:
                 break

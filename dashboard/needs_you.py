@@ -723,5 +723,6 @@ def ready_waits_section(stored: Any, now: float) -> str:
             'pull requests waiting over 2 hours: %d Loom should have landed, %d held for a '
             'person</h2><p class="muted">the first count should stay 0: Loom lands an approved, '
             'green lane pull request itself. A held one (a sensitive change, operator steps, or '
-            'a ticket waiting on a person) is never merged by Loom; its ticket gets one ask '
-            'after 4 hours.</p><ul>%s</ul></section>') % (land, person, items)
+            'a ticket waiting on a person) is never merged by Loom; its ticket carries an ask to '
+            'a person (for a sensitive one, once it has been approved for 2 hours).</p><ul>%s</ul>'
+            '</section>') % (land, person, items)
