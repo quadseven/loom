@@ -190,3 +190,63 @@ class RepoCapRefusalTests(unittest.TestCase):
         self.assertEqual(reads, [REPO])
         self.assertEqual(answers, ["held"] * 6)
 
+
+class MultiRepoRefsStatusTests(unittest.TestCase):
+    ENV = {"LOOM_BRIEF_AUTHORS": "example-brain", "LOOM_AUTO_MERGE_TIERS": "docs-tests,app-code"}
+
+    def _run_status_cli(self, pulls, extra_routes=None):
+        import io
+        routes = {
+            ("GET", "/git/ref/heads/" + brain.lock.LOCK_BRANCH): reply(404),
+            ("GET", "/issues"): reply(200, []),
+            ("GET", "/pulls"): reply(200, pulls),
+        }
+        if extra_routes:
+            routes.update(extra_routes)
+        transport = StubTransport(routes, search_counts={"default": 0})
+        gh = GitHub("t", transport=transport)
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (unittest.mock.patch.dict(os.environ, self.ENV, clear=False),
+              unittest.mock.patch.object(brain, "auth_from_env", return_value="t"),
+              unittest.mock.patch.object(brain, "GitHub", return_value=gh),
+              unittest.mock.patch("sys.stdout", stdout),
+              unittest.mock.patch("sys.stderr", stderr)):
+            code = brain.main(["status", REPO, "--lanes-repo", REPO])
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_status_exits_0_for_non_loom_head_pr_with_multi_repo_refs(self):
+        pr = {
+            "number": 9,
+            "title": "Cross-repo work",
+            "body": "Refs %s#7\nRefs other-owner/other-repo#8" % REPO,  # leak-guard-allow
+            "head": {"ref": "feature/multi-repo", "sha": "h"},
+            "user": {"login": "example-brain"},
+            "labels": [{"name": "class:logic"}],
+        }
+        code, report, err = self._run_status_cli([pr])
+        self.assertEqual(code, 0, err)
+        self.assertIn("## %s" % REPO, report)
+        self.assertNotIn("READY", report)
+        adopt_section = report.split(brain.ADOPT_HEADING, 1)[1].split("\n###", 1)[0]
+        self.assertNotIn("#9", adopt_section)
+        self.assertFalse(brain._loom_head_ok(REPO, pr, {}, self.ENV))
+
+    def test_status_exits_0_for_loom_head_pr_with_multi_repo_refs(self):
+        pr = {
+            "number": 9,
+            "title": "Cross-repo loom work",
+            "body": "Refs %s#7\nRefs other-owner/other-repo#8" % REPO,  # leak-guard-allow
+            "head": {"ref": "loom/7-work", "sha": "h"},
+            "user": {"login": "example-brain"},
+            "labels": [{"name": "class:logic"}],
+        }
+        extra_routes = {
+            ("GET", "/pulls/9"): reply(200, {"number": 9, "mergeable": True,
+                                             "mergeable_state": "clean"}),
+            ("GET", "/pulls/9/files"): reply(200, [{"filename": "bus/a.py", "patch": "+x"}]),
+        }
+        code, report, err = self._run_status_cli([pr], extra_routes=extra_routes)
+        self.assertEqual(code, 0, err)
+        self.assertIn("## %s" % REPO, report)
+        self.assertTrue(brain._loom_head_ok(REPO, pr, {}, self.ENV))

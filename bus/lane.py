@@ -455,7 +455,8 @@ def _git_bytes(*args: str) -> bytes:
 
 
 def _push_commit(gh: GitHub, repo: str, local_sha: str, local_parent: str,
-                 api_parent: str) -> str:
+                 api_parent: str,
+                 author: Optional[Dict[str, str]] = None) -> str:
     """Recreate one local commit through the git-database API. Returns the new
     remote commit SHA. Blob and tree SHAs are content-addressed, so re-running
     recreates identical objects."""
@@ -487,21 +488,30 @@ def _push_commit(gh: GitHub, repo: str, local_sha: str, local_parent: str,
         "base_tree": base_tree, "tree": tree_updates}).data or {}).get("sha")
     if new_tree != _git("rev-parse", local_sha + "^{tree}"):
         raise GitHubError("tree SHA mismatch for commit %s" % local_sha[:12])
-    author = {
-        "name": _git("log", "-1", "--format=%an", local_sha),
-        "email": _git("log", "-1", "--format=%ae", local_sha),
-        "date": _git("log", "-1", "--format=%aI", local_sha),
-    }
+    date = _git("log", "-1", "--format=%aI", local_sha)
+    if author is None:
+        identity = {
+            "name": _git("log", "-1", "--format=%an", local_sha),
+            "email": _git("log", "-1", "--format=%ae", local_sha),
+            "date": date,
+        }
+    else:
+        name = str(author.get("name") or "").strip()
+        email = str(author.get("email") or "").strip()
+        if not name or not email:
+            raise ValueError("commit author override requires non-empty name and email")
+        identity = {"name": name, "email": email, "date": date}
     commit = (gh.rest("POST", "/repos/%s/git/commits" % repo, {
         "message": _git("log", "-1", "--format=%B", local_sha),
         "tree": new_tree, "parents": [api_parent],
-        "author": author, "committer": author}).data or {})
+        "author": identity, "committer": identity}).data or {})
     if not commit.get("sha"):
         raise GitHubError("GitHub did not return the created commit")
     return str(commit["sha"])
 
 
-def push_branch(gh: GitHub, repo: str, number: int, branch: Optional[str] = None) -> str:
+def push_branch(gh: GitHub, repo: str, number: int, branch: Optional[str] = None,
+                author: Optional[Dict[str, str]] = None) -> str:
     """Push the current branch through the git-database API and return the
     remote HEAD SHA. The lane has no git HTTPS credential, so `git push`
     cannot work; the API accepts the same token the GitHub client carries.
@@ -556,7 +566,7 @@ def push_branch(gh: GitHub, repo: str, number: int, branch: Optional[str] = None
     commits = _git("rev-list", "--reverse", base + "..HEAD").splitlines()
     api_parent, local_parent = base, base
     for sha in commits:
-        api_parent = _push_commit(gh, repo, sha, local_parent, api_parent)
+        api_parent = _push_commit(gh, repo, sha, local_parent, api_parent, author=author)
         local_parent = sha
     ref_path = "/repos/%s/git/refs/heads/%s" % (repo, quote(branch, safe=""))
     if exists:

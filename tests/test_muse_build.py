@@ -1,11 +1,14 @@
 """Muse's builder loop (docs/MUSE.md, Build): bus/muse_build.py picks one
 buildable ticket, claims it as claim:muse, and opens the pull request as
 the agent-meta-muse App."""
+import base64
 import io
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import unittest
 import urllib.parse
 from contextlib import redirect_stdout
@@ -13,10 +16,12 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from bus import muse_build, sweep  # noqa: E402
+from bus import brain, muse_build, sweep  # noqa: E402
 from bus.github import GitHubError, Response  # noqa: E402
 
 MUSE = "agent-meta-muse[bot]"
+MUSE_ID = 350460083
+MUSE_EMAIL = "%d+%s@users.noreply.github.com" % (MUSE_ID, MUSE)
 REPOS = ["example/alpha", "example/beta"]
 OPERATOR = "operator-example"
 STRANGER = "stranger-example"
@@ -486,6 +491,194 @@ class MuseDocTest(unittest.TestCase):
         doc, _ = self.section()
         step = " ".join(doc.split("\n1. Run `python3 -m bus lock", 1)[1].split("\n2. ", 1)[0].split())
         self.assertIn("Only the :40 tick runs these steps", step)
+
+    def test_build_step_4_names_the_pushed_commit_identity(self):
+        _, build = self.section()
+        step = build.split("4. Run `python3 -m bus.muse_build push", 1)[1].split("5. ", 1)[0]
+        self.assertIn(MUSE, step)
+        self.assertIn("users.noreply.github.com", step)
+
+
+class _GitDatabaseFake:
+    """Fake GitHub client speaking the git-database, user, and PR-commits
+    endpoints for bus.muse_build push and bus.brain._pr_contributors."""
+
+    def __init__(self, repo_dir, repo, number, title="Fix the thing", login=MUSE,
+                 user_id=MUSE_ID):
+        self.repo_dir = repo_dir
+        self.repo = repo
+        self.number = number
+        self.title = title
+        self.login = login
+        self.user_id = user_id
+        self.refs = {}
+        self.calls = []
+        self.created_commits = []
+
+    def app_login(self):
+        return self.login
+
+    def _git(self, *args, data=None, env=None):
+        full = dict(os.environ)
+        if env:
+            full.update(env)
+        result = subprocess.run(["git", *args], cwd=self.repo_dir, input=data,
+                                capture_output=True, text=True, env=full)
+        if result.returncode:
+            raise AssertionError("git %s failed: %s" % (args[0], result.stderr))
+        return result.stdout.strip()
+
+    def writes(self):
+        return [c for c in self.calls if c[0] != "GET"]
+
+    def rest(self, method, path, body=None, ok=(), **kwargs):
+        self.calls.append((method, path, body))
+        if method == "GET" and path == "/users/" + urllib.parse.quote(self.login or "", safe=""):
+            data = {"id": self.user_id, "login": self.login} if self.user_id is not None else {}
+            return Response(200, data)
+        prefix = "/repos/" + self.repo
+        if not path.startswith(prefix):
+            raise AssertionError("unexpected call: %s %s" % (method, path))
+        rest = path[len(prefix):]
+        if method == "GET" and rest == "/issues/%d" % self.number:
+            return Response(200, {"number": self.number, "title": self.title})
+        if method == "GET" and rest == "":
+            return Response(200, {"default_branch": "main"})
+        if method == "GET" and rest.startswith("/git/ref/heads/"):
+            name = "refs/heads/" + urllib.parse.unquote(rest[len("/git/ref/heads/"):])
+            if name not in self.refs:
+                raise GitHubError("not found", 404)
+            return Response(200, {"ref": name, "object": {"sha": self.refs[name],
+                                                          "type": "commit"}})
+        if method == "POST" and rest == "/git/blobs":
+            sha = self._git("hash-object", "-w", "--stdin",
+                            data=base64.b64decode(body["content"]).decode())
+            return Response(201, {"sha": sha})
+        if method == "POST" and rest == "/git/trees":
+            return Response(201, {"sha": self._make_tree(body)})
+        if method == "POST" and rest == "/git/commits":
+            sha = self._make_commit(body)
+            self.created_commits.append({"sha": sha, "body": body})
+            return Response(201, {"sha": sha})
+        if method == "POST" and rest == "/git/refs":
+            self.refs[body["ref"]] = body["sha"]
+            return Response(201, {"ref": body["ref"],
+                                  "object": {"sha": body["sha"], "type": "commit"}})
+        if method == "PATCH" and rest.startswith("/git/refs/heads/"):
+            name = "refs/heads/" + urllib.parse.unquote(rest[len("/git/refs/heads/"):])
+            self.refs[name] = body["sha"]
+            return Response(200, {"ref": name, "object": {"sha": body["sha"], "type": "commit"}})
+        raise AssertionError("unexpected call: %s %s" % (method, path))
+
+    def paginate(self, path):
+        self.calls.append(("GET", path, None))
+        if path == "/repos/%s/pulls/77/commits" % self.repo:
+            known = {MUSE_EMAIL: {"login": MUSE}}
+            return [{"sha": c["sha"],
+                     "author": known.get(c["body"]["author"]["email"]),
+                     "committer": known.get(c["body"]["committer"]["email"])}
+                    for c in self.created_commits]
+        return []
+
+    def _make_tree(self, body):
+        index = os.path.join(self.repo_dir, ".git", "test-index")
+        env = {"GIT_INDEX_FILE": index}
+        try:
+            self._git("read-tree", body["base_tree"], env=env)
+            for update in body["tree"]:
+                if update["sha"] is None:
+                    self._git("update-index", "--force-remove", "--",
+                              update["path"], env=env)
+                else:
+                    self._git("update-index", "--add", "--cacheinfo",
+                              "%s,%s,%s" % (update["mode"], update["sha"],
+                                            update["path"]), env=env)
+            return self._git("write-tree", env=env)
+        finally:
+            if os.path.exists(index):
+                os.unlink(index)
+
+    def _make_commit(self, body):
+        author, committer = body["author"], body["committer"]
+        env = {"GIT_AUTHOR_NAME": author["name"],
+               "GIT_AUTHOR_EMAIL": author["email"],
+               "GIT_AUTHOR_DATE": author["date"],
+               "GIT_COMMITTER_NAME": committer["name"],
+               "GIT_COMMITTER_EMAIL": committer["email"],
+               "GIT_COMMITTER_DATE": committer["date"]}
+        args = ["commit-tree", body["tree"]]
+        for parent in body["parents"]:
+            args += ["-p", parent]
+        return self._git(*args, data=body["message"], env=env)
+
+
+class PushTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo_dir = self.tmp.name
+        self.prev_cwd = os.getcwd()
+        self.addCleanup(os.chdir, self.prev_cwd)
+        os.chdir(self.repo_dir)
+        self._git("init", "-b", "main")
+        self._commit_as("base.txt", "base\n", "base", "owner", "owner@example.com")
+        base_sha = self._git("rev-parse", "HEAD")
+        self._git("update-ref", "refs/remotes/origin/main", base_sha)
+        self._git("checkout", "-b", "muse/1-fix-the-thing")
+        self._commit_as("fix.txt", "fixed\n", "fix the thing", "muse", "muse@localhost")
+
+    def _git(self, *args, env=None):
+        full = dict(os.environ)
+        if env:
+            full.update(env)
+        result = subprocess.run(["git", *args], cwd=self.repo_dir,
+                                capture_output=True, text=True, env=full)
+        if result.returncode:
+            raise AssertionError("git %s failed: %s" % (args[0], result.stderr))
+        return result.stdout.strip()
+
+    def _commit_as(self, name, content, message, author_name, author_email):
+        with open(os.path.join(self.repo_dir, name), "w", encoding="utf-8") as fh:
+            fh.write(content)
+        self._git("add", name)
+        when = "2026-11-28T17:58:00+00:00"
+        self._git("commit", "-m", message, env={
+            "GIT_AUTHOR_NAME": author_name,
+            "GIT_AUTHOR_EMAIL": author_email,
+            "GIT_AUTHOR_DATE": when,
+            "GIT_COMMITTER_NAME": author_name,
+            "GIT_COMMITTER_EMAIL": author_email,
+            "GIT_COMMITTER_DATE": when,
+        })
+
+    def test_push_writes_agent_meta_muse_bot_identity_and_passes_merge_gate_writer_check(self):
+        gh = _GitDatabaseFake(self.repo_dir, "example/alpha", 1)
+        out = io.StringIO()
+        ticket = "%s#%d" % ("example/alpha", 1)
+        with mock.patch.object(muse_build, "_client", return_value=gh), redirect_stdout(out):
+            code = muse_build.main(["push", ticket])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(gh.created_commits), 1)
+        created = gh.created_commits[0]["body"]
+        self.assertEqual(created["author"]["name"], MUSE)
+        self.assertEqual(created["author"]["email"], MUSE_EMAIL)
+        self.assertEqual(created["committer"]["name"], MUSE)
+        self.assertEqual(created["committer"]["email"], MUSE_EMAIL)
+        contributors = brain._pr_contributors(
+            gh, "example/alpha", 77, {"user": {"login": MUSE}})
+        self.assertIn(MUSE, contributors)
+
+    def test_push_refuses_when_bot_user_id_is_missing(self):
+        gh = _GitDatabaseFake(self.repo_dir, "example/alpha", 1, user_id=None)
+        with self.assertRaises(GitHubError):
+            muse_build.push(gh, "example/alpha", 1)
+        self.assertEqual(gh.writes(), [])
+
+    def test_push_refuses_wrong_identity(self):
+        gh = _GitDatabaseFake(self.repo_dir, "example/alpha", 1, login="loom-lanes[bot]")
+        with self.assertRaises(muse_build.WrongIdentity):
+            muse_build.push(gh, "example/alpha", 1)
+        self.assertEqual(gh.writes(), [])
 
 
 class SweepLeavesBuildClaimsTest(unittest.TestCase):
