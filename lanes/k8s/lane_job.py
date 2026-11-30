@@ -40,7 +40,7 @@ from typing import Dict, List
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 
-from bus import runners  # noqa: E402
+from bus import lane_state, runners  # noqa: E402
 
 DEFAULT_DENY_SSM = "/infra/leak-scan/deny-list"
 CODEX_SESSION_MAX_AGE = 6 * 60 * 60
@@ -157,6 +157,7 @@ def _hold(reason: str) -> None:
     home = os.path.join(job_dir(), "home")
     beat = {"lane": job["slot"], "at": int(time.time()), "available": False,
             "reason": reason, "limited_models": {}}
+    beat = lane_state.heartbeat_fields(job["slot"], beat, home)
     _write(os.path.join(home, "state", "usage", job["slot"] + ".json"), json.dumps(beat) + "\n", 0o644)
 
 

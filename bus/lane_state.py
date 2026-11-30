@@ -1,6 +1,7 @@
 """Classify a lane heartbeat and share the station's published lane rows."""
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import sys
@@ -8,7 +9,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
-from . import labels, spend, state_store
+from . import incident_probe, labels, spend, state_store
 
 HEARTBEAT_MAX_AGE = 600
 LIMIT = "limit:"
@@ -22,6 +23,21 @@ STATES = ("serving", "limited", "parked", "off", "busy")
 RUNNER_UNAVAILABLE = "Runner reported unavailable"
 STALE = "Heartbeat is stale"
 RUN_IN_PROGRESS = "Run in progress"
+HOST_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+
+
+def host_identity() -> str:
+    """Return an opaque ID for this host incarnation, or blank if unknown.
+
+    The source is a boot-session UUID on macOS or the kernel boot UUID plus
+    PID 1's start ticks on Linux. A hostname fallback cannot establish that a
+    probe ran on a different incarnation, so unavailable sources stay blank.
+    """
+    incarnation = incident_probe.host_incarnation()
+    if not incarnation:
+        return ""
+    material = "loom lane host identity v2\n" + incarnation
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
 
 
 def epoch(value: Any) -> Optional[float]:
@@ -113,7 +129,13 @@ def heartbeat_fields(slot: str, beat: Dict[str, Any], home: str) -> Dict[str, An
     state = evaluate(beat, now, credit=credit, parked=parked)
     if beat["available"] and not state.available:
         beat = {**beat, "available": False, "reason": state.reason}
-    return {**beat, "state": state.state, "state_reason": state.reason}
+    host_id = host_identity()
+    fields = {**beat, "state": state.state, "state_reason": state.reason}
+    if HOST_ID_RE.fullmatch(host_id):
+        fields["host_id"] = host_id
+    else:
+        fields.pop("host_id", None)
+    return fields
 
 
 ROW = re.compile(r"\|\s*([a-z0-9_.-]+)\s*\|\s*(serving|limited|parked|off|busy|yes|no)\s*"

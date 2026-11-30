@@ -292,6 +292,13 @@ unset variables.
   parks the brief with no stamp, since nothing was checked. Nothing is posted on any ticket. The station
   reads each held incident and its comments at most once an hour and keeps
   `state/station/incident_probe.json` (`bus/incident_probe.py`).
+- A completed probe records an opaque lane-host incarnation ID when its
+  source is available: macOS uses the boot-session UUID, and Linux combines
+  the kernel boot UUID with PID 1's start ticks. The raw source is not
+  published. After a failed probe, an unchanged head normally waits a day,
+  but the station retries after its hourly read sees a different host ID. A
+  legacy completed record without an ID gets one reseed probe; if the host ID
+  cannot be read, no changed-host retry is inferred.
 - The incident's fix is not held by it. When that hourly read finds a held
   ticket whose body (its status section aside) names the incident, as
   `owner/name#N`, `name#N`, its URL or a `Repairs incident: #N` header, or
