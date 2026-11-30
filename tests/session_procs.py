@@ -21,6 +21,9 @@ import time
 # and Linux's default pid_max is 32768 (4194304 when raised; /proc covers it).
 PID_SCAN = 100000
 
+# Seconds kill_session sleeps in all while killed processes leave the session.
+KILL_WAIT = 0.3
+
 
 def _in_session(pid, sid):
     try:
@@ -29,26 +32,56 @@ def _in_session(pid, sid):
         return False
 
 
+# Where the process table is read when ps cannot run (Linux).
+PROC = "/proc"
+
+
+def _proc_zombie(pid):
+    """Whether /proc says pid has exited and waits only to be reaped."""
+    try:
+        with open(os.path.join(PROC, str(pid), "stat")) as handle:
+            return handle.read().rpartition(")")[2].split()[:1] == ["Z"]
+    except OSError:
+        return False
+
+
 def session_pids(sid):
     """Pids of the live processes in session sid, from the process table, or
     without one (the lane check sandbox cannot run ps) from /proc or a scan of
-    every pid with getsid. None when no way could tell."""
+    every pid with getsid. None when no way could tell.
+
+    A zombie is left out: it has already exited and holds no directory or
+    file, it only waits for whichever process inherited it to reap it. Where
+    nothing reaps promptly (a container whose first process is not an init),
+    counting zombies kept every run waiting out the whole kill loop."""
     try:
-        out = subprocess.run(["ps", "-axo", "pid="], capture_output=True, text=True,
+        out = subprocess.run(["ps", "-axo", "pid=,stat="], capture_output=True, text=True,
                              timeout=30)
         if out.returncode == 0 and out.stdout.split():
-            return [int(w) for w in out.stdout.split() if w.isdigit() and _in_session(int(w), sid)]
+            pids = []
+            for line in out.stdout.splitlines():
+                words = line.split()
+                if not words or not words[0].isdigit():
+                    continue
+                if len(words) > 1 and words[1].startswith("Z"):
+                    continue
+                if _in_session(int(words[0]), sid):
+                    pids.append(int(words[0]))
+            return pids
     except (OSError, subprocess.SubprocessError):
         pass
     try:
-        pids = [int(n) for n in os.listdir("/proc") if n.isdigit()]
+        pids = [int(n) for n in os.listdir(PROC) if n.isdigit()]
+        proc = True
     except OSError:
         pids = range(1, PID_SCAN)
+        proc = False
     try:
         os.getsid(os.getpid())
     except OSError:
         return None
-    return [pid for pid in pids if _in_session(pid, sid)]
+    return [pid for pid in pids
+            if _in_session(pid, sid) and not (proc and _proc_zombie(pid))]
 
 
 def kill_session(sid):
@@ -61,9 +94,11 @@ def kill_session(sid):
     left = session_pids(sid)
     if left is None:
         return None
-    for _ in range(3):
-        if not left:
-            break
+    # A killed process is gone within milliseconds, so the loop looks again
+    # soon and backs off, sleeping KILL_WAIT in all before it gives up, as
+    # three tenth-of-a-second rounds did; the last pause is cut to fit.
+    waited, pause = 0.0, 0.01
+    while left and KILL_WAIT - waited > 1e-9:
         groups = set()
         for pid in left:
             try:
@@ -80,7 +115,10 @@ def kill_session(sid):
                 os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
-        time.sleep(0.1)
+        pause = min(pause, KILL_WAIT - waited)
+        time.sleep(pause)
+        waited += pause
+        pause = min(pause * 2, 0.1)
         left = session_pids(sid) or []
     return left
 
