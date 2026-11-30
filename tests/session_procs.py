@@ -96,9 +96,9 @@ def kill_session(sid):
         return None
     # A killed process is gone within milliseconds, so the loop looks again
     # soon and backs off, sleeping KILL_WAIT in all before it gives up, as
-    # three tenth-of-a-second rounds did.
+    # three tenth-of-a-second rounds did; the last pause is cut to fit.
     waited, pause = 0.0, 0.01
-    while left and waited < KILL_WAIT:
+    while left and KILL_WAIT - waited > 1e-9:
         groups = set()
         for pid in left:
             try:
@@ -115,6 +115,7 @@ def kill_session(sid):
                 os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
+        pause = min(pause, KILL_WAIT - waited)
         time.sleep(pause)
         waited += pause
         pause = min(pause * 2, 0.1)

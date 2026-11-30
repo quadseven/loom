@@ -150,7 +150,8 @@ class ZombieTest(unittest.TestCase):
                 mock.patch.object(session_procs.os, "getpgid", return_value=301), \
                 mock.patch.object(session_procs.time, "sleep", side_effect=sleeps.append):
             self.assertEqual(session_procs.kill_session(7), [301])
-        self.assertGreaterEqual(sum(sleeps), 0.3)
+        # KILL_WAIT in all, no more and no less, in pauses of at most 0.1 s.
+        self.assertAlmostEqual(sum(sleeps), session_procs.KILL_WAIT)
         self.assertLessEqual(max(sleeps), 0.1)
 
 
