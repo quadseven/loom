@@ -8545,6 +8545,99 @@ exit %d
         calls = self.resolve_without_state_file(repo_public=False)
         self.assertNotIn("gh issue", calls)
 
+    PROBED_BODY = ("<!-- loom:factory-incident v1 -->\n\nRepo: private repo 0a1b2c3d\n"
+                   "Kind: base-check\nTicket: a private repo ticket\n\nwithheld\n")
+
+    def resolve_probe(self, incident="quadseven/loom#55", deliverable="base-check",
+                      repo_public=False, listed="", issue=None, kinds="base-check"):
+        """Run resolve_factory_incidents for a station probe brief that names
+        `incident`, with the factory repo answering `issue` (the probed
+        incident's JSON) for it. Returns the gh calls."""
+        text = RUNNER.read_text()
+        funcs = "".join(re.search(r"^%s\(\) \{[^\n]*\n.*?^\}\n" % name, text, re.S | re.M).group(0)
+                        for name in ("shared_incident_number", "probed_incident_number",
+                                     "resolve_factory_incidents"))
+        if issue is None:
+            issue = {"number": 55, "state": "open", "labels": [{"name": "loom:factory"}],
+                     "body": self.PROBED_BODY}
+        tmp = Path(self._tmp.name)
+        calls = tmp / "calls"
+        calls.touch()
+        brief = tmp / "probe-brief.md"
+        brief.write_text("# Brief: x\n\nRepo: example/repo\nDeliverable: %s\n%s\n"
+                         % (deliverable, "Incident: %s" % incident if incident else ""))
+        (tmp / "issue.json").write_text(json.dumps(issue))
+        script = (funcs +
+                  'field() { grep -m1 "^$1:" "$2" | cut -d" " -f2-; }\n'
+                  'incident_file() { printf "%s/%s-%s" "$INCIDENT_DIR" '
+                  '"$(printf "%s" "$REPO" | tr "/" "_")" "$1"; }\n'
+                  'incident_ticket() { printf "a ticket"; }\n'
+                  'sign_tail() { :; }\nfresh_app_token() { :; }\ntimeout() { shift; "$@"; }\n'
+                  'repo_is_public() { [ "$PUBLIC" = 1 ]; }\n'
+                  'incident_subject() { repo_is_public && printf "%s" "$REPO"; }\n'
+                  'python3() { case "$*" in *bus.shadow*) return 0 ;; esac; command python3 "$@"; }\n'
+                  'gh() { printf "gh %s\n" "$*" >> "$CALLS"; case "$1 $2" in\n'
+                  '  "issue list") printf "%s\n" "$LISTED" ;;\n'
+                  '  "api repos/quadseven/loom/issues/55") cat "$ISSUE" ;;\n'
+                  '  "api "*) return 1 ;;\nesac; return 0; }\n'
+                  'mkdir -p "$INCIDENT_DIR"\nresolve_factory_incidents ' + kinds + '\n')
+        result = subprocess.run(
+            ["bash", "-c", script],
+            env={"PATH": os.environ["PATH"], "INCIDENT_DIR": str(tmp / "incidents"),
+                 "REPO": "example/repo", "FACTORY_REPO": "quadseven/loom", "LOOM_ROOT": str(tmp),
+                 "INCIDENT_MARKER": "<!-- loom:factory-incident v1 -->",
+                 "PWD": str(tmp), "CALLS": str(calls), "LOG": str(self.log),
+                 "PUBLIC": "1" if repo_public else "0", "LISTED": listed,
+                 "DELIVERABLE": deliverable, "BRIEF": str(brief), "ISSUE": str(tmp / "issue.json")},
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return calls.read_text()
+
+    def test_a_probe_pass_closes_the_old_alias_incident_its_brief_names(self):
+        # Filed under a per-host alias before the derived one (loom#3573): no
+        # title search finds it, so only the brief's Incident: line can.
+        calls = self.resolve_probe()
+        self.assertIn("gh api repos/quadseven/loom/issues/55", calls)
+        self.assertIn("gh issue close --repo quadseven/loom 55 --comment Cleared:", calls)
+
+    def test_a_public_repo_probe_closes_the_named_incident_and_the_title_match(self):
+        body = self.PROBED_BODY.replace("private repo 0a1b2c3d", "example/repo")
+        calls = self.resolve_probe(repo_public=True, listed="77",
+                                   issue={"number": 55, "state": "open",
+                                          "labels": [{"name": "loom:factory"}], "body": body})
+        self.assertIn("gh issue close --repo quadseven/loom 77", calls)
+        self.assertIn("gh issue close --repo quadseven/loom 55", calls)
+
+    def test_a_probe_does_not_close_a_named_incident_of_another_public_repo(self):
+        body = self.PROBED_BODY.replace("private repo 0a1b2c3d", "example/other")
+        calls = self.resolve_probe(repo_public=True,
+                                   issue={"number": 55, "state": "open",
+                                          "labels": [{"name": "loom:factory"}], "body": body})
+        self.assertNotIn("gh issue close", calls)
+
+    def test_a_probe_closes_no_named_issue_that_is_not_an_open_base_check_incident(self):
+        base = {"number": 55, "state": "open", "labels": [{"name": "loom:factory"}],
+                "body": self.PROBED_BODY}
+        for issue in ({**base, "state": "closed"},
+                      {**base, "labels": []},
+                      {**base, "pull_request": {}},
+                      {**base, "body": self.PROBED_BODY.replace("Kind: base-check", "Kind: environment")},
+                      {**base, "body": self.PROBED_BODY.replace("<!-- loom:factory-incident v1 -->", "")},
+                      {**base, "body": "Repo: private repo 0a1b2c3d\nKind: base-check\n"
+                                       "<!-- loom:factory-incident v1 -->\nKind: base-check\n"}):
+            with self.subTest(issue=issue):
+                Path(self._tmp.name, "calls").unlink(missing_ok=True)
+                self.assertNotIn("gh issue close", self.resolve_probe(issue=issue))
+
+    def test_only_a_base_check_probe_naming_a_factory_incident_reads_it(self):
+        for kwargs in ({"deliverable": ""}, {"incident": "example/repo" "#55"},
+                       {"incident": ""}, {"kinds": "environment"}):
+            with self.subTest(**kwargs):
+                Path(self._tmp.name, "calls").unlink(missing_ok=True)
+                calls = self.resolve_probe(**kwargs)
+                self.assertNotIn("gh api", calls)
+                self.assertNotIn("gh issue close", calls)
+
     def run_ask_lookup(self, call):
         """Run settle_ask or open_issue with a factory repo holding an open
         issue #5 that carries the ask's exact title. Only when OUTSIDER is 1

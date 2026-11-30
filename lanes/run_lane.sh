@@ -3004,6 +3004,48 @@ shared_incident_number() {  # kind
   fi
   printf '%s' "$listed" | head -1 | tr -cd '0-9'
 }
+# The incident a station probe brief names (Deliverable: base-check,
+# Incident: <factory repo>#N), when it is an open base-check incident whose
+# Repo: line is this repo or a private repo alias. An incident filed under a
+# per-host alias before the alias was derived from the repo id (loom#3573)
+# has a title no host rebuilds, so the title search never finds it: the
+# station's hourly probe of such a repo passed and the incident stayed open,
+# holding the repo's tickets. The station names the incident from the
+# tickets it holds, so the brief, not the title, ties it to this repo.
+probed_incident_number() {
+  local ref number issue
+  [ "${DELIVERABLE:-}" = base-check ] && [ -n "${BRIEF:-}" ] && [ -f "$BRIEF" ] || return 1
+  ref="$(field Incident "$BRIEF")" || return 1
+  case "$ref" in "$FACTORY_REPO#"*) number="${ref#"$FACTORY_REPO#"}" ;; *) return 1 ;; esac
+  [[ "$number" =~ ^[1-9][0-9]*$ ]] || return 1
+  issue="$(timeout "${NET_TIMEOUT:-30}" gh api "repos/$FACTORY_REPO/issues/$number" 2>>"${LOG:-/dev/null}")" || {
+    echo "could not read probed incident #$number on $FACTORY_REPO; it stays open until the next pass" >> "${LOG:-/dev/null}"
+    return 1
+  }
+  printf '%s' "$issue" | python3 -c '
+import json, re, sys
+try:
+    issue = json.load(sys.stdin)
+except (ValueError, TypeError):
+    sys.exit(1)
+if not isinstance(issue, dict):
+    sys.exit(1)
+body, labels = issue.get("body"), issue.get("labels")
+if not isinstance(body, str) or not isinstance(labels, list):
+    sys.exit(1)
+lines = body.splitlines()
+repos = [line for line in lines if line.startswith("Repo:")]
+valid = (issue.get("state") == "open" and "pull_request" not in issue
+         and any(isinstance(label, dict) and label.get("name") == "loom:factory" for label in labels)
+         and "<!-- loom:factory-incident v1 -->" in lines
+         and [line for line in lines if line.startswith("Kind:")] == ["Kind: base-check"]
+         and len(repos) == 1
+         and (repos[0] == "Repo: " + sys.argv[1]
+              or re.fullmatch(r"Repo: private repo [0-9a-f]{8}", repos[0]) is not None))
+sys.exit(0 if valid else 1)
+' "$REPO" || return 1
+  printf '%s' "$number"
+}
 # Close this repo's environment, contract and base-check incidents once the
 # check has passed on the unmodified base; the station then releases tickets.
 # A host-only red base (host_red_base) closes only the base-check one, with
@@ -3040,6 +3082,14 @@ resolve_factory_incidents() {
     fi
     rm -f "$file"
   done
+  case " $kinds " in
+    *" base-check "*)
+      number="$(probed_incident_number)" || return 0
+      PYTHONPATH="$LOOM_ROOT" python3 -B -m bus.shadow gh-guard --lane "$PWD" \
+        issue close --repo "$FACTORY_REPO" "$number" >>"$LOG" 2>&1 || return 0
+      gh issue close --repo "$FACTORY_REPO" "$number" --comment "Cleared: $text$(sign_tail)" >>"$LOG" 2>&1 || true
+      ;;
+  esac
 }
 # The factory repo is public, and an incident for a private repo once put
 # that repo's name, ticket and check command in it (loom#1040, loom#1273).
