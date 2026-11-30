@@ -185,7 +185,8 @@ class VerifyHandoffTest(unittest.TestCase):
     def test_station_verify_pool_dispatches_the_child_and_not_its_source(self):
         self.station._create_verify_handoff_ticket(REPO, self.source, self.shipped_at)
         handoff = self.handoffs()[0]
-        self.station._tickets_open = lambda repo: [self.source, handoff]
+        handoff["user"] = {"login": AUTHOR}
+        del self.station._tickets_open
         self.station._issue = lambda repo, number: (
             self.source if number == self.source["number"] else handoff)
         self.station._audit_holds = lambda: set()
@@ -194,7 +195,8 @@ class VerifyHandoffTest(unittest.TestCase):
         self.station._verify_proof_state = lambda repo, number: False
         self.station._verify_has_merge = lambda repo, issue: True
         self.station._unmeetable_live = lambda repo, issue, reads: False
-        self.station._paginate = lambda path: []
+        self.station._paginate = lambda path: (
+            [self.source, handoff] if "labels=loom:ticket" in path else [])
 
         pool, _ = self.station._verify_pool({}, queued_holds=False)
         self.assertEqual([issue["number"] for _, issue in pool], [handoff["number"]])

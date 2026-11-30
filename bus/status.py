@@ -154,7 +154,8 @@ def logins(gh: Any, trusted: Iterable[str] = ()) -> set:
 
 
 def find(gh: Any, repo: str, number: int,
-         trusted: Iterable[str] = ()) -> Optional[Tuple[int, List[Tuple[str, str]]]]:
+         trusted: Iterable[str] = (), *, comments: Optional[List[Any]] = None
+         ) -> Optional[Tuple[int, List[Tuple[str, str]]]]:
     """(id, events newest first) of the ticket's status comment, the first
     one by a trusted login or this client's own (its App bot login); None
     when it has none yet, and None when no login is allowed: a writer with
@@ -165,7 +166,8 @@ def find(gh: Any, repo: str, number: int,
     allowed = logins(gh, trusted)
     if not allowed:
         return None
-    items = gh.paginate("/repos/%s/issues/%d/comments" % (repo, number))
+    items = (gh.paginate("/repos/%s/issues/%d/comments" % (repo, number))
+             if comments is None else comments)
     events: dict = {}
     order: List[int] = []
     for comment in items if isinstance(items, list) else []:
@@ -190,13 +192,13 @@ def find(gh: Any, repo: str, number: int,
 
 
 def add(gh: Any, repo: str, number: int, text: str, now: float,
-        trusted: Iterable[str] = ()) -> None:
+        trusted: Iterable[str] = (), *, comments: Optional[List[Any]] = None) -> None:
     """Put one routine event at the top of the ticket's status: edit its
     status comment in place when it has one, else add it to the status section
     of the issue body (a client that reads that back, loom#1341), else post the
     comment the first time."""
     at = _utc(now)
-    found = find(gh, repo, number, trusted)
+    found = find(gh, repo, number, trusted, comments=comments)
     if found is None:
         if _add_to_body(gh, repo, number, at, text, logins(gh, trusted)):
             return

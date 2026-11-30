@@ -123,7 +123,8 @@ from . import lock
 from .brain import HUMAN_MARKER, LANES_REPUBLISH, human as brain_human
 from . import home_repo
 from . import brain
-from .github import (GitHub, GitHubError, GitHubOutage, RateLimited, ShadowHeld, TargetReached,
+from .github import (CommentReadLimit, GitHub, GitHubError, GitHubOutage, RateLimited,
+                     ShadowHeld, TargetReached,
                      _OPENER, _next_link, read_ssm, rest_login, secret_read_reason,
                      unreadable)
 from .journal import REPLY_RE
@@ -730,6 +731,8 @@ PASS_REQUEST_TARGET = 500
 # a pass, the rotation ran a step or two, and a full turn took four hours
 # (loom#3014). It is half, so the loop keeps at least half (loom#3119).
 CLAIM_REQUEST_SHARE = 1 / 2
+# Counted comment pages one briefed ticket can read on its turn.
+CLAIM_COMMENT_READS = 4
 # Requests the invariant filer may spend past the pass target once the
 # check's reads are done (loom#2505). The reads cost 70 to 480 counted
 # requests (warm or cold cache) and end in check-run and pull request
@@ -2654,6 +2657,7 @@ class Station:
         # Repos whose claim:<login> label this pass has made sure of.
         self._claim_labels: set = set()
         self._issue_stamps: Dict[Tuple[str, int], str] = {}
+        self._claiming_ticket: Optional[Tuple[str, int]] = None
         saved_reads = _read_json(os.path.join(self.state, "ticket_reads.json"), {}, strict=False)
         self._ticket_reads: Dict[str, Any] = saved_reads if isinstance(saved_reads, dict) else {}
         if hasattr(self.gh, "target") and self.gh.target is None:
@@ -2700,10 +2704,26 @@ class Station:
             kept["seen"] = self.now
             return kept["data"]
         carried_before = dict(getattr(self.gh, "carried_over", {}))
-        items = self.gh.paginate(path)
+        resume = kind == "comments" and self._claiming_ticket == (repo, number)
+        items = self._claim_comment_pages(path, stamp) if resume else self.gh.paginate(path)
         carried_after = getattr(self.gh, "carried_over", {})
         if carried_before == carried_after:
             self._ticket_reads[key] = {"stamp": stamp, "data": items, "seen": self.now}
+        return items
+
+    def _claim_comment_pages(self, path: str, stamp: str) -> List[Any]:
+        """Reuse pages only from an interrupted read of the same issue revision."""
+        key = path + "#claim-comments"
+        saved = self.gh.recall(key, stamp)
+        scope = saved[0] if saved else "claim-comments:%d" % time.time_ns()
+        try:
+            with self.gh.resume_reads(scope):
+                items = self.gh.paginate(path)
+        except TargetReached:
+            self.gh.remember(key, stamp, [scope])
+            raise
+        if saved:
+            self.gh.remember(key, stamp, [])
         return items
 
     def _issue(self, repo: str, number: int) -> Dict[str, Any]:
@@ -3163,7 +3183,7 @@ class Station:
         # place: a new comment emailed the operator on every claim (loom#866).
         status.add(self.gh, repo, number, "Claimed for lane %s (body sha256 %s)"
                    % (lane, _sha12(issue.get("body"))),
-                   self._claim_time(comments, fix_comment_id), self.s.authors)
+                   self._claim_time(comments, fix_comment_id), self.s.authors, comments=comments)
         os.replace(claiming, claiming[:-len(".claiming")] + ".md")
         self._note_claimed_probe(lane)
         if fix:
@@ -3807,6 +3827,7 @@ class Station:
         started = self._pass_counted()
         capped = isinstance(target, int) and not isinstance(target, bool)
         budget = 0
+        self._claims_made = 0
         self._claim_deferred = 0
         if capped:
             budget = int(target * CLAIM_REQUEST_SHARE)
@@ -3816,10 +3837,10 @@ class Station:
         finally:
             if capped:
                 self.gh.target = target
-            _say("claim pass: %d of %s requests (share %d); %d briefed ticket(s) left "
-                 "unclaimed for budget"
+            _say("claim pass: %d of %s requests (share %d); %d ticket(s) claimed; "
+                 "%d briefed ticket(s) left unclaimed for budget"
                  % (self._pass_counted() - started, target if capped else "no target",
-                    budget, self._claim_deferred))
+                    budget, self._claims_made, self._claim_deferred))
 
     def _claim_new_pass(self) -> None:
         """Assign free lanes to ready tickets once per station pass.
@@ -3828,38 +3849,43 @@ class Station:
         one GitHub read set without carrying a stale decision into the next.
         """
         free = [lane for lane in LANES if lane not in REMOTE_LANES
-                if self._heartbeat_ok(lane) and self._inbox_empty(lane)]
+                if self._inbox_empty(lane) and not self._keepalive_fresh(lane)
+                and self._heartbeat_ok(lane) and not self._runner_alive(lane)]
         self._fix_overlap_cache = {}
         # This pass's unproven-work gate refusals (loom#564).
         self._gate_holds = {}
         self._cap_held = set()
         self._repair_flying = {}
-        # A runaway held because one dead lane kept failing it goes back to a
-        # free lane on its own (loom#565), before claims.
-        self._release_dead_lane_runaways(free)
-        # A starved shipped ticket takes one free lane ahead of build work.
-        free = self._reserve_verify(free)
-        # A repo a base-check incident holds gets its check run (loom#3084).
-        free = self._probe_incidents(free)
-        free = self._not_demoted(free)
-        free = self._prioritize_verifies(free)
-        if not free:
-            self._claim_candidates([])
-            self._record_slot_sample(False)
-            return
+        free = self._claim_verify_priority(free)
         builders = [lane for lane in free if self._code_ready(lane)]
         cands = self._claim_candidates(builders)
-        before = {lane: len(cands[lane]) for lane in builders}
-        by_lane = self._apply_unproven_gate(cands)
-        # The lanes that had briefed tickets and the gate left with nothing:
-        # they sit idle while the gate holds the work (loom#564).
-        idle = [lane for lane in builders if before[lane] and not by_lane[lane]]
+        admitted = self._claim_each_lane(builders, cands)
+        idle = [lane for lane in free if self._inbox_empty(lane)]
+        gated_idle = sum(bool(cands.get(lane)) and lane not in admitted for lane in idle)
         for hold in self._gate_holds.values():
-            hold["idle"] = len(idle)
-        self._claim_each_lane(builders, by_lane)
-        self._record_slot_sample(any(by_lane[lane] and self._inbox_empty(lane)
-                                     for lane in builders))
-        self._hand_verifies([lane for lane in free if not by_lane.get(lane)])
+            hold["idle"] = gated_idle
+        self._record_slot_sample(any(lane in admitted for lane in idle))
+        # These reads can wait until the idle lanes have had a claim turn.
+        self._release_dead_lane_runaways(idle)
+        idle = self._probe_incidents(idle)
+        self._hand_verifies([lane for lane in idle if lane not in admitted])
+
+    def _claim_verify_priority(self, free: List[str]) -> List[str]:
+        """Honor overdue verification with up to a quarter of the claim budget."""
+        started = self._pass_counted()
+        target = getattr(self.gh, "target", None)
+        ceiling = started + (target - started) // 4 if isinstance(target, int) else None
+
+        def check() -> None:
+            if ceiling is not None and self._pass_counted() >= ceiling:
+                raise TargetReached("verification priority used its claim budget")
+
+        try:
+            with self.gh.check_requests(check):
+                return self._prioritize_verifies(self._not_demoted(self._reserve_verify(free)))
+        except TargetReached as err:
+            _say("verification priority carried over: %s" % err)
+            return self._not_demoted([lane for lane in free if self._inbox_empty(lane)])
 
     # -- dead-lane runaway release (loom#565) ------------------------------
     def _open_lane_no_success(self) -> Dict[str, Tuple[int, str]]:
@@ -4066,29 +4092,18 @@ class Station:
                 "factory-repair tickets are in flight already (at most %d pass the limit)"
                 % (goal, held, limit, len(others), brain.REPAIR_IN_FLIGHT))
 
-    def _apply_unproven_gate(self, by_lane: Dict[str, List[Tuple[str, Dict[str, Any]]]]
-                             ) -> Dict[str, List[Tuple[str, Dict[str, Any]]]]:
-        """Drop the build tickets the unproven-work limit blocks, counting each
-        (repo, goal) once per pass. A lane left with nothing is handed to
-        _hand_verifies, so free slots run verify runs instead. The refusals
-        are recorded per goal: a goal refused for an hour gets its own
-        invariant (loom#564)."""
-        limit = brain.unverified_limit()
-        counts: Dict[Tuple[str, int], int] = {}
-        gated = {lane: [] for lane in by_lane}
-        for lane, found in by_lane.items():
-            for repo, issue in found:
-                reason = self._unproven_gate(repo, issue, limit, counts)
-                if reason is None:
-                    gated[lane].append((repo, issue))
-                else:
-                    self._record_gate_hold(repo, issue, limit, counts)
-                    self._set_wait(repo, issue, "gate")
-                    _say("not claiming %s#%s for lane %s: %s"
-                         % (repo, issue.get("number"), lane, reason))
-                    self._event("not_claiming", reason,
-                                "%s#%s" % (repo, issue.get("number")), lane)
-        return gated
+    def _claim_gate_holds(self, repo: str, lane: str, issue: Dict[str, Any], limit: int,
+                          counts: Dict[Tuple[str, int], int]) -> bool:
+        """Check the unproven-work gate on the ticket's turn (loom#564)."""
+        reason = self._unproven_gate(repo, issue, limit, counts)
+        if reason is None:
+            return False
+        self._record_gate_hold(repo, issue, limit, counts)
+        self._set_wait(repo, issue, "gate")
+        ref = "%s#%s" % (repo, issue.get("number"))
+        _say("not claiming %s for lane %s: %s" % (ref, lane, reason))
+        self._event("not_claiming", reason, ref, lane)
+        return True
 
     def _gate_held(self) -> List[str]:
         """The tickets the unproven-work gate refused this pass, "owner/repo#n":
@@ -4134,47 +4149,75 @@ class Station:
         return bool(note)
 
     def _claim_each_lane(self, builders: List[str],
-                         by_lane: Dict[str, List[Tuple[str, Dict[str, Any]]]]) -> None:
+                         by_lane: Dict[str, List[Tuple[str, Dict[str, Any]]]]) -> Set[str]:
         """Claim for every free lane, each within an equal slice of the
         request budget left, so one lane with many held tickets cannot spend
         the claim share while the lanes after it sit idle (loom#3210). A lane
         that stops early leaves its unspent requests to the lanes after it."""
         ceiling = getattr(self.gh, "target", None)
         capped = isinstance(ceiling, int) and not isinstance(ceiling, bool)
-        for index, lane in enumerate(builders):
+        limit = brain.unverified_limit()
+        counts: Dict[Tuple[str, int], int] = {}
+        admitted = set()
+        waiting = [lane for lane in builders if by_lane[lane]]
+        for index, lane in enumerate(waiting):
+            if not self._inbox_empty(lane):
+                continue
             if capped:
                 left = max(0, ceiling - self._pass_counted())
-                share = -(-left // (len(builders) - index))
+                share = -(-left // (len(waiting) - index))
                 self.gh.target = min(ceiling, self._pass_counted() + max(1, share))
             try:
-                self._claim_for_lane(lane, by_lane[lane], builders)
+                if self._claim_for_lane(lane, by_lane[lane], builders, limit, counts):
+                    admitted.add(lane)
             finally:
                 if capped:
                     self.gh.target = ceiling
+        return admitted
 
     def _claim_for_lane(self, lane: str, found: List[Tuple[str, Dict[str, Any]]],
-                        free: List[str]) -> None:
-        """Claim the first ticket in work order for one free lane that can be
-        claimed."""
+                        free: List[str], limit: int, counts: Dict[Tuple[str, int], int]) -> bool:
+        """Claim the first eligible ticket in work order. Return whether the
+        lane had build work allowed by the gate or deferred for budget."""
         # A revert of a red default branch (bus/revert.py) goes first, then
         # a regression fix (bus.brain brief --regresses), then the rest in
         # tickets.work_order: urgent, then priority, then the oldest.
         cands = sorted(found, key=lambda c: (
             factory.REVERT_LABEL not in _label_names(c[1]),
             REGRESSION not in _label_names(c[1])) + tickets.work_order(*c))
-        for repo, issue in cands:
+        admitted = False
+        for index, (repo, issue) in enumerate(cands):
+            if self._target_reached():
+                self._claim_deferred += len(cands) - index
+                return True
             try:
-                if self._try_ticket(repo, lane, issue, free):
-                    return
+                self._claiming_ticket = (repo, int(issue["number"]))
+                with self.gh.limit_comment_reads(CLAIM_COMMENT_READS):
+                    if self._has_open_rewrite(repo, issue) or self._claim_gate_holds(
+                            repo, lane, issue, limit, counts):
+                        continue
+                    admitted = True
+                    if self._try_ticket(repo, lane, issue, free):
+                        self._claims_made += 1
+                        return True
+                    if self._target_reached():
+                        raise TargetReached("claim carried over at request target")
             except RateLimited:
                 raise
+            except CommentReadLimit as err:
+                _say("%s#%s waits for the next pass: %s" % (repo, issue["number"], err))
+                self._claim_deferred += 1
+                admitted = True
             except TargetReached as err:
                 # Claims made earlier this pass stay made; the rest wait.
                 _say("%s#%s waits for the next pass: %s" % (repo, issue["number"], err))
-                self._claim_deferred += len(cands) - cands.index((repo, issue))
-                return
+                self._claim_deferred += len(cands) - index
+                return True
             except (GitHubError, OSError) as err:
                 _say("could not claim %s#%s: %s" % (repo, issue["number"], err))
+            finally:
+                self._claiming_ticket = None
+        return admitted
 
     def _claim_candidates(self, free: List[str]) -> Dict[str, List[Tuple[str, Dict[str, Any]]]]:
         by_lane: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {l: [] for l in free}
@@ -4195,8 +4238,6 @@ class Station:
 
     def _add_claim_candidate(self, by_lane: Dict[str, List[Tuple[str, Dict[str, Any]]]],
                              free: List[str], repo: str, issue: Dict[str, Any]) -> None:
-        if self._has_open_rewrite(repo, issue):
-            return
         lane = _lane_of(issue)
         if lane in by_lane:
             by_lane[lane].append((repo, issue))
@@ -4212,7 +4253,8 @@ class Station:
             by_lane[free[0]].append((repo, issue))
             return
         try:
-            self._try_ticket(repo, lane, issue, free)
+            if not self._has_open_rewrite(repo, issue):
+                self._try_ticket(repo, lane, issue, free)
         except RateLimited:
             raise
         except TargetReached as err:
@@ -4221,10 +4263,12 @@ class Station:
             _say("could not queue %s#%s: %s" % (repo, issue["number"], err))
 
     # -- verify runs ------------------------------------------------------
-    def _tickets_open(self, repo: str) -> List[Dict[str, Any]]:
+    def _tickets_open(self, repo: str, relevant: Optional[Callable[[Dict[str, Any]], bool]] = None
+                      ) -> List[Dict[str, Any]]:
         """The repo's open tickets filed by a briefing login and still in use."""
         found = self._paginate("/repos/%s/issues?labels=loom:ticket&state=open" % repo)
         return [i for i in found if isinstance(i, dict) and "pull_request" not in i
+                and (relevant is None or relevant(i))
                 and tickets.brief_author_trusted(i, self.s.authors, self.s.briefers)
                 and not self._owned_elsewhere(repo, i) and not self._has_open_rewrite(repo, i)]
 
@@ -4280,6 +4324,12 @@ class Station:
                 issue["shipped_at"] = self._shipped_stamp(repo, source)
             yield repo, issue
 
+    def _verify_tickets_open(self, repo: str, queued_holds: bool) -> List[Dict[str, Any]]:
+        # Skip other tickets before opening any rewrite comment history.
+        states = {"loom:shipped", "loom:queued"} if queued_holds else {"loom:shipped"}
+        return self._tickets_open(repo, lambda issue: (
+            not states.isdisjoint(_label_names(issue)) or tickets.verify_handoff_source(issue) is not None))
+
     def _verify_pool(self, attempts: Dict[str, Any], queued_holds: bool = True
                      ) -> Tuple[List[Tuple[str, Dict[str, Any]]], set]:
         """(the tickets due a verify run, oldest ship first; the lanes queued
@@ -4290,7 +4340,7 @@ class Station:
         shipped: List[Tuple[str, Dict[str, Any]]] = []
         counts: Dict[Tuple[str, int], int] = {}
         for repo in self._verify_repos():
-            issues = self._tickets_open(repo)
+            issues = self._verify_tickets_open(repo, queued_holds)
             if queued_holds:
                 held |= self._queued_lanes(repo, issues, counts)
             shipped.extend(self._verify_pool_issues(repo, issues))
@@ -15359,7 +15409,8 @@ class Station:
         return 1
 
     def _has_open_rewrite(self, repo: str, issue: Dict[str, Any]) -> bool:
-        return brain.has_open_rewrite(self.gh, repo, issue, self.s.authors)
+        return brain.has_open_rewrite(self.gh, repo, issue, self.s.authors,
+                                      paginate=self._paginate)
 
     @staticmethod
     def _done_reason(issue: Dict[str, Any], earliest: Optional[datetime] = None) -> str:

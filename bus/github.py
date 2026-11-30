@@ -80,6 +80,10 @@ class TargetReached(Exception):
     """A paginated read was deferred after this pass reached its request target."""
 
 
+class CommentReadLimit(TargetReached):
+    """One ticket used its share of counted comment reads."""
+
+
 class ShadowHeld(GitHubError, ValueError):
     """A merge, close, merge label or branch deletion shadow mode recorded
     instead of sending (bus/shadow.py). Both a GitHubError and a ValueError,
@@ -1462,6 +1466,16 @@ class GitHub:
             self._release_prepaid()
 
     @contextmanager
+    def limit_comment_reads(self, limit: int) -> Iterator[None]:
+        """Bound counted comment pages in a synchronous ticket check."""
+        previous = getattr(self._request_scope, "comment_target", None)
+        self._request_scope.comment_target = self.kinds.get("comments", 0) + limit
+        try:
+            yield
+        finally:
+            self._request_scope.comment_target = previous
+
+    @contextmanager
     def resume_reads(self, scope: str) -> Iterator[None]:
         """Reuse successful GET pages from an interrupted collection."""
         previous = getattr(self._request_scope, "replay", "")
@@ -1506,6 +1520,10 @@ class GitHub:
         uses that count. A reservation no request used (the read failed
         before it was sent) stays counted: an over-count, never an under-count."""
         with self._count_lock:
+            comment_target = getattr(self._request_scope, "comment_target", None)
+            if kind == "comments" and comment_target is not None \
+                    and self.kinds.get(kind, 0) >= comment_target:
+                raise CommentReadLimit("ticket reached its comment read limit")
             target = self.target
             capped = isinstance(target, int) and not isinstance(target, bool)
             over = capped and kind in DEFERRABLE_KINDS and self.counted >= target
