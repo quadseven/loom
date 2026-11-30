@@ -270,10 +270,38 @@ class ScopeCheckTest(unittest.TestCase):
         ok = subprocess.run(run + [self.base, "HEAD", str(brief)], cwd=ROOT,
                             capture_output=True, text=True)
         self.assertEqual(ok.returncode, 0, ok.stderr)
-        self.assertEqual(ok.stdout.splitlines(), ["probe:.test_write", "scratch:test_debug.py"])
+        lines = ok.stdout.splitlines()
+        self.assertEqual([line for line in lines if line.startswith(("probe:", "scratch:"))],
+                         ["probe:.test_write", "scratch:test_debug.py"])
         bad = subprocess.run(run + ["0" * 40, "HEAD", str(brief)], cwd=ROOT,
                              capture_output=True, text=True)
         self.assertEqual((bad.returncode, bad.stdout), (2, ""))
+
+    def test_drop_mode_also_answers_the_plain_check_for_the_commit_it_read(self):
+        # The runner's scope check after a drop that removed nothing reads
+        # these lines instead of starting the plain check (#3662).
+        self.write(".test_write", "probe\n")
+        self.write("notes.md", "stray\n")
+        self.write("odd\tname.txt", "stray\n")
+        self.write("bus/fix.py", "fixed = True\n")
+        self.commit("work")
+        brief = Path(self._tmp.name) / "brief.md"
+        brief.write_text("Nothing named.\n")
+        args = [str(self.tree), self.base, "HEAD", str(brief)]
+        drop = subprocess.run([sys.executable, "-B", "-m", "bus.scope_check", "--drop", *args],
+                              cwd=ROOT, capture_output=True, text=True)
+        plain = subprocess.run([sys.executable, "-B", "-m", "bus.scope_check", *args],
+                               cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual((drop.returncode, plain.returncode), (0, 0), drop.stderr + plain.stderr)
+        lines = drop.stdout.splitlines()
+        head = git(self.tree, "rev-parse", "HEAD").strip()
+        self.assertEqual([line for line in lines if line.startswith("head:")], ["head:" + head])
+        self.assertEqual([line[len("stray:"):] for line in lines if line.startswith("stray:")],
+                         plain.stdout.splitlines())
+        self.assertIn("odd?name.txt", plain.stdout.splitlines())
+        # The head and stray lines come after every probe and scratch line.
+        kinds = [line.split(":", 1)[0] for line in lines]
+        self.assertEqual(kinds, sorted(kinds, key=["probe", "scratch", "head", "stray"].index))
 
 
 if __name__ == "__main__":

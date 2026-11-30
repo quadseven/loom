@@ -183,6 +183,10 @@ Neither needs a model:
   loom:failed past the last rung of the model ladder (hand-off pool or not),
   is closed with one comment naming the ticket and where the work went
   (loom#2027). A ticket in a fix round, or failed with a rung left, keeps it.
+  A past-ladder pull request approved on its head, whose checks pass or still
+  run, or whose head moved in the last PAST_LADDER_PROGRESS_WINDOW is not
+  closed: it is handed off with its ticket, with one note saying why
+  (loom#3778).
 
 Each climb is recorded on the ticket as a RUNG_MARKER comment, so the ladder
 survives restarts and any brain can read where a ticket stands.
@@ -1300,6 +1304,19 @@ def _is_brief(body: str) -> bool:
 
 # The head of the note _give_up leaves when a ticket is past the last rung.
 GAVE_UP = "The factory tried every rung of the model ladder"
+# A lane pull request past the model ladder stays open while its head moved
+# this recently: a commit, or a review by the review bot or a trusted login
+# (loom#3778). The station closed six finished pull requests, each approved
+# by the review bot on its head minutes earlier, because a check had not run
+# yet; six hours covers a slow check run and a hand-off session picking it up.
+PAST_LADDER_PROGRESS_WINDOW = 6 * 3600
+# The head of the one note on a past-ladder pull request the station keeps
+# open and hands off with its ticket instead of closing it (loom#3778).
+KEPT_PAST_LADDER = "Kept open by the station past the model ladder:"
+# Why it stays open, the end of that note's first sentence.
+KEPT_APPROVED = "the review bot or a trusted reviewer approved its head commit"
+KEPT_CHECKS = "its checks pass or are still running, with none failed"
+KEPT_PROGRESS = "its head moved in the last %d hours" % (PAST_LADDER_PROGRESS_WINDOW // 3600)
 # The class bus/station.py's CLASS_RE reads off a reported reason.
 ENDING_CLASS_RE = re.compile(r"^\[(size|limit|transient|work|factory|auth)\] ")
 
@@ -2785,20 +2802,66 @@ class Factory:
                      {"labels": kept})
         issue["labels"] = [{"name": x} for x in kept]
 
-    def _past_ladder_pr_green(self, repo: str, pr: Dict[str, Any]) -> bool:
-        """True when a past-ladder pull request's head has green checks and no
-        conflict, so it stays open for the brain's ruling."""
+    def _past_ladder_keep(self, repo: str, pr: Dict[str, Any]) -> str:
+        """Why a lane pull request past the model ladder stays open, or "" when
+        it closes (loom#3778): the review bot or a trusted login approved its
+        head commit (KEPT_APPROVED); its checks pass, or still run with no
+        failed run, and it has no conflict (KEPT_CHECKS); or its head moved in
+        the last PAST_LADDER_PROGRESS_WINDOW (KEPT_PROGRESS). A check still
+        running never counts against it. One GraphQL read, plus the head's
+        check runs when no approval decides and the rollup passes or runs."""
         number = int(pr["number"])
         details = brain._pr_graphql(self.gh, repo, number)
-        sha = str((pr.get("head") or {}).get("sha") or details.get("headRefOid") or "")
+        sha = str(details.get("headRefOid") or (pr.get("head") or {}).get("sha") or "")
         if not sha:
-            return False
+            return ""
+        reviews = [r for r in (details.get("reviews") or {}).get("nodes") or []
+                   if isinstance(r, dict) and self._trusted_reviewer(r)
+                   and str((r.get("commit") or {}).get("oid") or "") == sha]
+        if self._approved(reviews):
+            return KEPT_APPROVED
+        if self._checks_pass_or_run(repo, pr, details, sha):
+            return KEPT_CHECKS
+        since = self.now - PAST_LADDER_PROGRESS_WINDOW
+        if (_ts(merge_verdict.head_commit(details).get("committedDate")) >= since
+                or any(_ts(r.get("submittedAt")) >= since for r in reviews)):
+            return KEPT_PROGRESS
+        return ""
+
+    def _trusted_reviewer(self, review: Dict[str, Any]) -> bool:
+        """A review by the review bot's app, or by a trusted login (an App in
+        the trusted list by its login with or without "[bot]")."""
+        if merge_verdict.by_bot(review, self.review_bot):
+            return True
+        author = review.get("author") or {}
+        login = str(author.get("login") or "").lower()
+        names = {login, login + "[bot]"} if author.get("__typename") == "Bot" else {login}
+        return bool(login) and bool(names & self.trusted)
+
+    @staticmethod
+    def _approved(reviews: Sequence[Dict[str, Any]]) -> bool:
+        """Some reviewer's newest verdict on the head is an approval, and no
+        reviewer's is a change request."""
+        newest: Dict[str, Dict[str, Any]] = {}
+        for r in reviews:
+            if r.get("state") not in brain.REVIEW_DECIDES:
+                continue
+            login = str((r.get("author") or {}).get("login") or "").lower()
+            if str(r.get("submittedAt") or "") >= str((newest.get(login) or {}).get("submittedAt") or ""):
+                newest[login] = r
+        states = {str(r.get("state")) for r in newest.values()}
+        return "APPROVED" in states and "CHANGES_REQUESTED" not in states
+
+    def _checks_pass_or_run(self, repo: str, pr: Dict[str, Any],
+                            details: Dict[str, Any], sha: str) -> bool:
+        """The head's rollup is SUCCESS, PENDING or EXPECTED, no check run on
+        it failed, and it has no conflict."""
         if pr.get("mergeable") is False or details.get("mergeable") == "CONFLICTING":
             return False
-        if not brain._checks_green(details):
+        if brain._rollup_state(details) not in ("SUCCESS", "PENDING", "EXPECTED"):
             return False
         runs = self._runs.get(sha)
-        if runs is None and sha:
+        if runs is None:
             runs = self._runs[sha] = self._check_runs(repo, sha)
         return not any(r.get("conclusion") in brain.FAILED_CONCLUSIONS for r in (runs or ()))
 
@@ -2832,11 +2895,14 @@ class Factory:
                               comment: str = "") -> bool:
         """Close an open lane pull request whose ticket is past the last rung of
         the model ladder, naming why, so the lane does not stall on it
-        indefinitely. Leaves it open when its head has green checks and no
-        conflict, or a different actor reopened it. Return whether it closed."""
+        indefinitely. Leaves it open, handed off with its ticket, when
+        _past_ladder_keep gives a reason (loom#3778), or when a different
+        actor reopened it. Never deletes its branch. Return whether it closed."""
         number = int(pr["number"])
-        if self._past_ladder_pr_green(repo, pr):
-            _say("%s#%d kept open past the model ladder: its head has green checks" % (repo, number))
+        kept = self._past_ladder_keep(repo, pr)
+        if kept:
+            self._note_kept_past_ladder(repo, number, kept)
+            _say("%s#%d kept open past the model ladder: %s" % (repo, number, kept))
             return False
         if self._past_ladder_pr_reopened(repo, number):
             _say("%s#%d kept open past the model ladder: another actor reopened it" % (repo, number))
@@ -2848,6 +2914,22 @@ class Factory:
         self.actions += 1
         _say("closed %s#%d: its ticket is past the model ladder" % (repo, number))
         return True
+
+    def _note_kept_past_ladder(self, repo: str, number: int, why: str) -> None:
+        """Say once on a past-ladder pull request the station keeps open why
+        it stays open and who takes it from here (loom#3778)."""
+        if any(str(c.get("body") or "").startswith(KEPT_PAST_LADDER)
+               for c in self._comments(repo, number)):
+            return
+        notify.post(self.gh, repo, number, (
+            "%s %s. Its ticket is past the last rung of the model ladder and stays "
+            "loom:failed, and this pull request is handed off with it instead of closed, "
+            "so the hand-off session or the brain can finish and merge it. The station "
+            "closes it only once none of that holds: no approval on its head, no checks "
+            "passing or running, and no new commit or review for %d hours." % (
+                KEPT_PAST_LADDER, why, PAST_LADDER_PROGRESS_WINDOW // 3600)),
+            notify.HELD)
+        self.actions += 1
 
     def _send_back(self, repo: str, pr: Dict[str, Any], issue: Dict[str, Any],
                    comments: List[Dict[str, Any]], why: str,
