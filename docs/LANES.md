@@ -1309,6 +1309,8 @@ only what is its own, and adding an operator is configuration:
   routing and pull request pass, `bus.brain move`, the station's claim, pull
   request adoption and the verify picker all skip one assigned to anyone
   else. The station logs each skip once (`state/station/owned.json`).
+  When dispatching a build, a claim label without `loom:running` holds the
+  ticket for the claiming session, including one of this Loom's own logins.
 - Outside work beats a claim of ours. A `claim:overflow` label, an `overflow:`
   price with no `overflow paid:` label yet, or a person outside
   `LOOM_BRIEF_AUTHORS` among the assignees makes a ticket someone else's even

@@ -2991,16 +2991,23 @@ class Station:
             seen[key] = why
             _write_json(path, seen)
 
-    def _owned_elsewhere(self, repo: str, issue: Dict[str, Any]) -> bool:
+    def _owned_elsewhere(self, repo: str, issue: Dict[str, Any], *,
+                         for_dispatch: bool = False) -> bool:
         """True when the issue or pull request is assigned to a login outside
         LOOM_BRIEF_AUTHORS: another operator's Loom owns it. A trusted
-        briefer's own loom:ticket is a hand-off, not theirs."""
-        owner = tickets.owned_elsewhere(issue, self.s.authors, self.s.briefers)
+        briefer's own loom:ticket is a hand-off. At dispatch, operator session
+        claims also hold the ticket."""
+        owner = tickets.owned_elsewhere(issue, self.s.authors, self.s.briefers,
+                                         for_dispatch=for_dispatch)
         if owner is None:
             return False
-        self._note_owned("%s#%s" % (repo, issue.get("number")),
-                         ("assigned to %s, not a LOOM_BRIEF_AUTHORS login" % owner)
-                         if ":" not in owner else "held by %s for outside work" % owner)
+        if ":" in owner:
+            why = "held by %s for outside work" % owner
+        elif owner in tickets.assignees(issue):
+            why = "assigned to %s, not a LOOM_BRIEF_AUTHORS login" % owner
+        else:
+            why = "claimed by %s" % owner
+        self._note_owned("%s#%s" % (repo, issue.get("number")), why)
         return True
 
     def _human_held(self, repo: str, issue: Dict[str, Any]) -> bool:
@@ -3578,6 +3585,9 @@ class Station:
             os.remove(path)
             _say("dropped half-done claim of %s#%d: no longer briefed for lane %s"
                  % (repo, number, lane))
+            return
+        if self._owned_elsewhere(repo, issue, for_dispatch=True):
+            os.remove(path)
             return
         # The body may have changed since the brief was written: trust and
         # render the issue as it is now.
@@ -6101,7 +6111,7 @@ class Station:
                     free: List[str]) -> bool:
         if RUNAWAY in _label_names(issue):
             return False
-        if self._owned_elsewhere(repo, issue):
+        if self._owned_elsewhere(repo, issue, for_dispatch=True):
             return False
         if self._skip_known(repo, issue):
             return False
@@ -6140,7 +6150,7 @@ class Station:
         if not self._still_ours(fresh, labelled_lane or lane):
             _say("%s#%s changed before the claim; leaving it" % (repo, issue["number"]))
             return False
-        if (self._owned_elsewhere(repo, fresh) or self._human_held(repo, fresh)
+        if (self._owned_elsewhere(repo, fresh, for_dispatch=True) or self._human_held(repo, fresh)
                 or self._has_open_rewrite(repo, fresh)):
             return False
         if (fresh.get("body") or "") != (issue.get("body") or "") \
@@ -8771,7 +8781,7 @@ class Station:
         if self._session_claimed_since_hold(repo, number, issue, at):
             self._routine(repo, number,
                           "held: an operator session claimed this ticket after the hold "
-                          "began, so it is not re-queued for a lane")
+                          "began and still holds it")
             self._forget_held(key)
             _say("factory release: %s#%d kept: an operator session holds it"
                  % (repo, number))
@@ -8822,8 +8832,8 @@ class Station:
         """Whether a claim:<login> label of this Loom's own operator logins was
         added after the hold began (loom#2975). A lane never claims a held
         ticket, so such a claim is an operator session working it by hand."""
-        mine = {a.lower() for a in self.s.authors}
-        if at is None or not (set(tickets.claimed_by(issue)) & mine):
+        own_claims = {a.lower() for a in self.s.authors}.intersection(tickets.claimed_by(issue))
+        if at is None or not own_claims:
             return False
         events = self._paginate("/repos/%s/issues/%d/events" % (repo, number))
         for event in events:
@@ -8832,7 +8842,7 @@ class Station:
             name = str((event.get("label") or {}).get("name") or "").lower()
             login = name[len(tickets.CLAIM_LABEL_PREFIX):].strip()
             when = self._epoch(str(event.get("created_at") or ""))
-            if (name.startswith(tickets.CLAIM_LABEL_PREFIX) and login in mine
+            if (name.startswith(tickets.CLAIM_LABEL_PREFIX) and login in own_claims
                     and when is not None and when > at):
                 return True
         return False
@@ -10242,6 +10252,9 @@ class Station:
         names = _label_names(fresh)
         if (fresh.get("state") != "open" or RUNNING not in names or _lane_of(fresh) != _lane_of(issue)
                 or self._owned_elsewhere(repo, fresh)):
+            return
+        # Leave the claim for incident release to distinguish from a lane's.
+        if WAIT + "incident" in names and stale_claims.own_claims(fresh, self.s.authors):
             return
         kept = self._drop_claim(n for n in names if n != RUNNING and not n.startswith("lane:"))
         if not ticket_move.STATE_LABELS.intersection(kept):
