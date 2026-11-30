@@ -24,7 +24,6 @@ import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from . import status
-from . import tickets
 
 # How often one incident gets a base-check run, and how often the station
 # reads it and its comments again.
@@ -193,6 +192,9 @@ def with_repairs_header(body: Any, number: int) -> Optional[str]:
     """The body with a "Repairs incident: #N" brief header, which lets the
     lane run past the red base (lanes/run_lane.sh repair_baseline_allowed);
     None when it already has that header or names another incident."""
+    # The ticket reader loads here, not at import: the runner's heartbeat
+    # (bus.lane_state) imports this module for the host incarnation alone.
+    from . import tickets
     text = str(body or "")
     try:
         headers = tickets.parse(text)[0]
