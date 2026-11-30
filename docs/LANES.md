@@ -3265,8 +3265,11 @@ bytes and 20 lines). Failed retries, interrupted or unavailable checks, and
 retries that change tracked files do not produce a flake event. A sidecar
 write failure is logged and does not fail the lane. Existing encrypted runner
 reports carry this sidecar back beside validation records; local lanes already
-write it in the shared home. These events do not yet count flakes or file
-tickets: the shared counter and safe publication are separate follow-up work.
+write it in the shared home. The station counts distinct events from completed
+runs across lanes. Three flakes in 24 hours file one `loom:factory` ticket in
+the affected repo with the check command and a redacted copy of the newest
+excerpt. An open ticket suppresses further filing. A failed post is logged
+and retried on a later pass without blocking the lane's outcome report.
 
 Each base check row in the validation record names what failed in its
 `detail`: the tests the check reported, a tool the shell could not find
