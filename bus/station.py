@@ -11994,6 +11994,8 @@ class Station:
         comments = self._paginate("/repos/%s/issues/%d/comments?per_page=100"
                                   % (repo, int(issue["number"])))
         block = ask_block.newest(comments, self.s.authors, tickets._login)
+        if block and ask_block.stale(block, self.now):
+            block = None  # its facts are too old to send (loom#3785)
         upkeep = ask_block.is_upkeep(issue, _label_names(issue))
         if block and (block.needs_person or not upkeep):
             return VETTED, block
