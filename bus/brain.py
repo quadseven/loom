@@ -1296,10 +1296,9 @@ def _pull_request_line(gh: GitHub, repo: str, pr: Dict[str, Any],
     line = _status_pr_line(gh, repo, pr, node, bot, check)
     try:
         ticket = _ticket_association(repo, pr)
-    except ValueError as err:
+    except OtherRepoTicket as err:
         ticket = None
-        if isinstance(err, OtherRepoTicket) and str(err) == "ticket references span multiple repositories":
-            line = _add_blocker(line, "ticket references span multiple repositories")
+        line = _add_blocker(line, str(err))
     line = _docs_criterion_override(gh, repo, ticket, line)
     stacked = _stacked_base_blocker(gh, repo, pr, str(data.get("trunk") or ""), ticket)
     if stacked:
