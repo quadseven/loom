@@ -9086,16 +9086,28 @@ class Station:
             repo = keys[0].rpartition("#")[0]
             if repo in probed:
                 continue
-            # A probe on the head the last one failed on fails again unless
-            # the lane host changed, so it waits a day there, not an hour.
             head = self._default_head(repo)
-            if head and head == entry.get("base") and self._num(at) \
-                    and 0 <= self.now - at < incident_probe.SAME_HEAD_EVERY \
-                    and not self._lane_host_restarted_since(at):
-                continue
-            lane = self._probe_lane(free, repo)
+            same_head_wait = (head and head == entry.get("base") and self._num(at)
+                              and 0 <= self.now - at < incident_probe.SAME_HEAD_EVERY)
+            stored_host = entry.get("host_id")
+            previous_host = (stored_host if same_head_wait and isinstance(stored_host, str)
+                             and lane_state.HOST_ID_RE.fullmatch(stored_host) else None)
+            lane = self._probe_lane(free, repo, changed_from=previous_host)
             if lane is None:
                 continue
+            current_host = self._lane_host_id(lane)
+            if same_head_wait:
+                changed_host = (previous_host and current_host
+                                and current_host != previous_host)
+                legacy_reseed = (
+                    not previous_host and current_host
+                    and self._num(entry.get("ran")) and self._num(at)
+                    and entry["ran"] >= at
+                    and "host_reseed_attempted_at" not in entry)
+                if not changed_host and not legacy_reseed:
+                    continue
+                if legacy_reseed:
+                    entry["host_reseed_attempted_at"] = self.now
             name, text = incident_probe.brief(keys[0].rpartition("#")[0], lane, ref, int(self.now))
             claiming = self._write_brief(lane, name, text)
             os.replace(claiming, claiming[:-len(".claiming")] + ".md")
@@ -9108,12 +9120,11 @@ class Station:
         _write_json(path, ledger)
         return free
 
-    @staticmethod
-    def _lane_host_restarted_since(at: float) -> bool:
-        """True when the container started after `at`: a new lane image may
-        have fixed what the probe at `at` failed on (loom#3757)."""
-        started = incident_probe.host_started()
-        return started is not None and started > at
+    def _lane_host_id(self, lane: str) -> Optional[str]:
+        """The opaque host incarnation from a lane's latest heartbeat."""
+        beat = self._local_beat(lane)
+        value = beat.get("host_id") if isinstance(beat, dict) else None
+        return value if isinstance(value, str) and lane_state.HOST_ID_RE.fullmatch(value) else None
 
     def _default_commit(self, repo: str) -> Dict[str, Any]:
         """The head commit of the repo's default branch, {} when it cannot be read."""
@@ -9303,7 +9314,8 @@ class Station:
             return
         _say("incident probe: %s re-queued as the fix of incident %s" % (key, ref))
 
-    def _probe_lane(self, free: List[str], repo: str) -> Optional[str]:
+    def _probe_lane(self, free: List[str], repo: str,
+                    changed_from: Optional[str] = None) -> Optional[str]:
         """A free local lane for a base-check brief: not a cluster runner
         slot, whose red check files no incident, and public-only lanes for
         public repos only. A base check needs no strong model, so the
@@ -9315,6 +9327,11 @@ class Station:
         slots = set(runners.runner_slots())
         eligible = [lane for lane in free if lane not in slots and self._inbox_empty(lane)
                     and (not needs_public_repo(lane, "") or self._public(repo))]
+        if changed_from:
+            changed = [lane for lane in eligible
+                       if (host_id := self._lane_host_id(lane)) and host_id != changed_from]
+            if changed:
+                eligible = changed
         credit = factory.CLAUDE + factory.ANTHROPIC
         return next((lane for lane in eligible if lane not in credit),
                     eligible[0] if eligible else None)
@@ -9331,6 +9348,10 @@ class Station:
         ran = self._field(text, "Base-check-exit").isdigit()
         if ran and isinstance(ledger, dict) and isinstance(ledger.get(ref), dict):
             ledger[ref]["ran"] = self.now
+            host_id = self._field(text, "Base-check-host-id")
+            if lane_state.HOST_ID_RE.fullmatch(host_id):
+                ledger[ref]["host_id"] = host_id
+                ledger[ref].pop("host_reseed_attempted_at", None)
             _write_json(path, ledger)
         outcome = "passed" if kind == "done" else "failed: %s" % self._failure_reason(lane, name)
         _say("base check of %s on lane %s for factory incident %s %s"
