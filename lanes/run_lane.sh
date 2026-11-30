@@ -703,14 +703,14 @@ stray_list() {
 # directory: a lane sandbox denies that one, and a failed mktemp handed cp
 # an empty target, which macOS cp takes as the working directory.
 prepare_intent() {
-  local brief="$1" dir files_tmp sens_tmp sum_tmp what_tmp full_tmp raw_tmp intent_tmp out risked
+  local brief="$1" dir files_tmp sens_tmp sum_tmp what_tmp full_tmp raw_tmp out rest
   INTENT_CLASS="logic"
   INTENT_TIER=""
   INTENT_TEXT=""
   dir="$(mktemp -d "$LOOM_HOME/run/$SLOT-intent.XXXXXX")" ||
     { echo "intent: could not make a scratch directory; class stays $INTENT_CLASS" >&2; return 0; }
   files_tmp="$dir/files" sens_tmp="$dir/sensitive" sum_tmp="$dir/summary" what_tmp="$dir/what"
-  full_tmp="$dir/full" raw_tmp="$dir/raw" intent_tmp="$dir/intent"
+  full_tmp="$dir/full" raw_tmp="$dir/raw"
   safe_git diff --name-only "$BASE" HEAD 2>/dev/null | sed '/^[[:space:]]*$/d' > "$files_tmp"
   safe_git cat-file blob "$BASE:$SENSITIVE_FILE" 2>/dev/null > "$sens_tmp"
   # Only the change lines before the summary's first heading: its
@@ -724,20 +724,27 @@ prepare_intent() {
   fi
   section What "$brief" > "$what_tmp" 2>/dev/null
   safe_git -c core.quotePath=false diff --raw -M "$BASE" HEAD 2>/dev/null > "$raw_tmp"
-  out="$(PYTHONPATH="$REPO_ROOT" python3 -B -m bus.change_class --files "$files_tmp" --sensitive "$sens_tmp" --summary "$sum_tmp" --what "$what_tmp" 2>/dev/null)"
-  [ -n "$out" ] || { rm -rf "$dir"; return 0; }
-  INTENT_CLASS="$(printf '%s' "$out" | tail -1 | sed 's/^class://')"
+  # One process classifies the change and reads its Risk (#3662): it prints
+  # class:<name>, the tier label (blank when the Risk read failed) and the
+  # Intent section. A failed Risk read costs the line and the label, never the
+  # pull request.
+  out="$(PYTHONPATH="$REPO_ROOT" python3 -B -m bus.risk_line --repo "$REPO" --files "$files_tmp" \
+    --sensitive "$sens_tmp" --changes "$sum_tmp" --what "$what_tmp" --raw "$raw_tmp" \
+    --summary "$full_tmp" --brief "$brief" 2>> "$LOG")" || out=""
+  rm -rf "$dir"
+  case "$out" in class:*$'\n'*$'\n'*) ;; *) return 0 ;; esac
+  INTENT_CLASS="${out%%$'\n'*}"
+  INTENT_CLASS="${INTENT_CLASS#class:}"
   case "$INTENT_CLASS" in sensitive|logic|tests|docs) ;;
     *) INTENT_CLASS="logic" ;;
   esac
-  INTENT_TEXT="$(printf '%s' "$out" | sed '$d')"
-  # A failed Risk read costs the line and the label, never the pull request.
-  printf '%s\n' "$INTENT_TEXT" > "$intent_tmp"
-  risked="$(PYTHONPATH="$REPO_ROOT" python3 -B -m bus.risk_line --repo "$REPO" --class "$INTENT_CLASS" --intent "$intent_tmp" --raw "$raw_tmp" --summary "$full_tmp" --brief "$brief" 2>/dev/null)" || risked=""
-  rm -rf "$dir"
-  [ -n "$risked" ] || { echo "intent: no Risk line; the pull request opens without it" >&2; return 0; }
-  INTENT_TIER="$(printf '%s' "$risked" | tail -1)"
-  INTENT_TEXT="$(printf '%s' "$risked" | sed '$d')"
+  rest="${out#*$'\n'}"
+  INTENT_TIER="${rest%%$'\n'*}"
+  INTENT_TEXT="${rest#*$'\n'}"
+  case "$INTENT_TIER" in tier:?*) ;;
+    *) INTENT_TIER=""
+       echo "intent: no Risk line; the pull request opens without it" >&2 ;;
+  esac
 }
 
 # The verified bugs section of the lane's summary, as "## Bugs discovered"
