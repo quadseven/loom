@@ -17,6 +17,7 @@ Why: <one line of reason>
 - Only a login in `LOOM_BRIEF_AUTHORS` (the brains' own Apps) can vet. A comment by anyone else is ignored.
 - The newest block wins. A brain revises its vetting by posting a new block, for instance when the facts moved.
 - Write the block after a live check of the facts, and use plain words: the operator reads it on a phone.
+- A block expires after 3 days (`ask_block.STALE_SECONDS`). The facts it read move: an OS update lands, a key gets rotated, another session does the step. An expired block no longer vets its ask, so the digest stops sending it and counts it with the brains. The brain's asks step brings the ask back for review after 2 days (`needs_you.RECHECK_SECONDS`), before the block expires, even when the brain wrote last. On that review, re-run the live check the block was written on. If the step the ask names is already done, answer the ask with a `Finished:` line that says what was read and when; the ask closes. If a person is still needed, post a fresh block. Never post a new block without a new live read (loom#3785).
 
 ## Upkeep asks
 
