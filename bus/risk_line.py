@@ -141,17 +141,44 @@ def _read(path: str) -> str:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m bus.risk_line")
     parser.add_argument("--repo", required=True)
-    parser.add_argument("--class", dest="kind", required=True, help="the change class")
-    parser.add_argument("--intent", required=True, help="file holding the Intent section")
+    parser.add_argument("--class", dest="kind", help="the change class")
+    parser.add_argument("--intent", help="file holding the Intent section")
     parser.add_argument("--raw", required=True, help="file holding git diff --raw -M")
     parser.add_argument("--summary", default="", help="file holding the lane's whole summary")
     parser.add_argument("--brief", default="", help="file holding the ticket brief")
+    # The class inputs bus.change_class reads. With --files this command also
+    # classifies the change, so the runner starts one process for both (#3662).
+    parser.add_argument("--files", help="file with one changed path per line")
+    parser.add_argument("--sensitive", default="", help="file holding sensitive globs")
+    parser.add_argument("--changes", default="",
+                        help="file holding the summary's change lines, before its first heading")
+    parser.add_argument("--what", default="", help="file holding the ticket's What section")
     args = parser.parse_args(argv)
+    if args.files is None and (args.kind is None or args.intent is None):
+        parser.error("--class and --intent are required without --files")
     summary = _read(args.summary) if args.summary else ""
     brief = _read(args.brief) if args.brief else ""
+    if args.files is not None:
+        return _classify_and_risk(args, summary, brief)
     risk = compute(args.repo, entries(_read(args.raw)), summary, brief, args.kind == "sensitive")
     sys.stdout.write(with_risk(_read(args.intent).rstrip("\n"), line(risk)) + "\n")
     sys.stdout.write(label(risk) + "\n")
+    return 0
+
+
+def _classify_and_risk(args: argparse.Namespace, summary: str, brief: str) -> int:
+    """Print `class:<name>`, the tier label, then the Intent section with its
+    Risk line. A Risk read that fails costs the line and the label, never the
+    class: the label line is then blank and the reason goes to stderr."""
+    kind, intent = change_class.intent_from_files(args.files, args.sensitive, args.changes,
+                                                  args.what)
+    try:
+        risk = compute(args.repo, entries(_read(args.raw)), summary, brief, kind == "sensitive")
+    except Exception as exc:  # any failure: the pull request still opens, without a Risk line
+        print("risk_line: no Risk line: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+        sys.stdout.write("class:%s\n\n%s\n" % (kind, intent))
+        return 0
+    sys.stdout.write("class:%s\n%s\n%s\n" % (kind, label(risk), with_risk(intent, line(risk))))
     return 0
 
 
