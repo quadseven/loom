@@ -48,10 +48,6 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(ask_block.line("r#1", block), "r#1: Buy it? Recommend: Yes.")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class StaleTest(unittest.TestCase):
     """A block older than STALE_SECONDS no longer vets its ask (loom#3785)."""
 
@@ -72,3 +68,7 @@ class StaleTest(unittest.TestCase):
 
     def test_unreadable_time_is_stale(self):
         self.assertTrue(ask_block.stale(self.block(""), self.epoch("2030-01-01T00:00:00Z")))
+
+
+if __name__ == "__main__":
+    unittest.main()

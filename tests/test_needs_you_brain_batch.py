@@ -68,10 +68,6 @@ class BrainBatchTest(unittest.TestCase):
             needs_you.main(["--brain-batch", "-1"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class RecheckTest(unittest.TestCase):
     """An ask a brain last wrote on comes back once RECHECK_SECONDS pass, so
     an ask whose facts moved is re-read instead of resent (loom#3785)."""
@@ -95,3 +91,7 @@ class RecheckTest(unittest.TestCase):
     def test_recheck_is_shorter_than_a_block_going_stale(self):
         from bus import ask_block
         self.assertLess(needs_you.RECHECK_SECONDS, ask_block.STALE_SECONDS)
+
+
+if __name__ == "__main__":
+    unittest.main()
