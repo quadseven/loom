@@ -22,7 +22,7 @@ import fnmatch
 import re
 import sys
 from pathlib import PurePosixPath
-from typing import Dict, List, Sequence
+from typing import Dict, List, Sequence, Tuple
 
 CLASSES = ("sensitive", "logic", "tests", "docs")
 SENSITIVE_FILE = ".loom/sensitive-paths"
@@ -213,15 +213,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--what", default="",
                         help="file holding the ticket's What section as fallback")
     args = parser.parse_args(argv)
-
-    files = [x.strip() for x in _read(args.files).splitlines() if x.strip()]
-    patterns = parse_patterns(_read(args.sensitive)) if args.sensitive else []
-    behaviors = behavior_lines(_read(args.summary), _read(args.what))
-    name = classify(files, patterns)
-    counts = count_by_class(files, patterns)
-    sys.stdout.write(render_intent(name, behaviors, counts) + "\n")
+    name, intent = intent_from_files(args.files, args.sensitive, args.summary, args.what)
+    sys.stdout.write(intent + "\n")
     sys.stdout.write("class:%s\n" % name)
     return 0
+
+
+def intent_from_files(files_path: str, sensitive_path: str, summary_path: str,
+                      what_path: str) -> Tuple[str, str]:
+    """The class and the ## Intent section from the runner's scratch files:
+    changed paths, sensitive globs, the summary's change lines and the
+    ticket's What section. A path left blank or unreadable reads as empty."""
+    files = [x.strip() for x in _read(files_path).splitlines() if x.strip()]
+    patterns = parse_patterns(_read(sensitive_path)) if sensitive_path else []
+    behaviors = behavior_lines(_read(summary_path), _read(what_path))
+    name = classify(files, patterns)
+    return name, render_intent(name, behaviors, count_by_class(files, patterns))
 
 
 if __name__ == "__main__":
