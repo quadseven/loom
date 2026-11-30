@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from datetime import timedelta
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -201,6 +202,25 @@ class VerifyHandoffTest(unittest.TestCase):
              "LOOM_EVIDENCE_TOKEN": "read-only-test-token"}))
         self.assertIn("resume verify %s#100" % REPO, available)
         self.assertNotIn("skip verify %s#100" % REPO, available)
+
+    def test_resume_cli_passes_evidence_configuration(self):
+        args = brain.parser().parse_args(
+            ["resume", REPO, "--holder", "lane-machine", "--lock-repo", REPO])
+        captured = {}
+
+        def capture_resume(*_args, **kwargs):
+            captured.update(kwargs)
+
+        evidence = {"LOOM_EVIDENCE_URL": "http://evidence.example.com:7341",
+                    "LOOM_EVIDENCE_TOKEN": "read-only-test-token"}
+        with mock.patch.dict(os.environ, evidence), \
+                mock.patch.object(brain, "_print_clock"), \
+                mock.patch.object(brain, "_repos", return_value=[REPO]), \
+                mock.patch.object(brain, "_repo", side_effect=lambda value: value), \
+                mock.patch.object(brain, "resume", side_effect=capture_resume):
+            self.assertEqual(brain._cmd_resume(self.gh, args), 0)
+
+        self.assertEqual({key: captured["env"][key] for key in evidence}, evidence)
 
     def test_station_verify_pool_dispatches_the_child_and_not_its_source(self):
         self.station._create_verify_handoff_ticket(REPO, self.source, self.shipped_at)

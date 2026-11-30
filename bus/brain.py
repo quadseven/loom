@@ -10159,7 +10159,8 @@ def _cmd_resume(gh: GitHub, args: argparse.Namespace) -> int:
     _print_clock(gh, _repo(args.lock_repo))
     missed: List[str] = []
     resume(gh, _repos(args.repos), args.holder, _repo(args.lock_repo),
-           emit=_flushed, budget=args.repo_budget, deadline=args.deadline, missed=missed)
+           env=dict(os.environ), emit=_flushed, budget=args.repo_budget,
+           deadline=args.deadline, missed=missed)
     if not missed:
         return 0
     print("resume partial: not read this run: %s" % " ".join(missed), file=sys.stderr)
