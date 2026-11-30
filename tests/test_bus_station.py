@@ -8920,13 +8920,20 @@ class IncidentProbeTest(Base):
         self.assertIn("wait:incident", self.fake.names(13))
         self.assertIsNone(tickets.parse(self.fake.issues[13]["body"])[0].get("Repairs incident"))
 
-    def finish_probe(self, outcome, stamp):
+    def finish_probe(self, outcome, stamp, prior_host_id=None):
         """A probe brief the runner finished in `outcome` (done or failed),
         with its Base-check-exit stamp or none; the ledger's ran after."""
         self.open_incident(created="2020-01-01T00:00:00Z")
         self.hold(12)
         self.assertEqual(self.probe(), [])
         (name,) = self.briefs()
+        if prior_host_id is not None:
+            path = os.path.join(self.home, "state", "station", incident_probe.LEDGER)
+            with open(path, encoding="utf-8") as fh:
+                ledger = json.load(fh)
+            ledger["%s#99" % REPO]["host_id"] = prior_host_id
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(ledger, fh)
         with open(self.inbox("codex", name), "a", encoding="utf-8") as fh:
             fh.write(stamp)
         os.makedirs(self.inbox("codex", outcome), exist_ok=True)
@@ -8942,7 +8949,29 @@ class IncidentProbeTest(Base):
         self.assertIsNotNone(self.finish_probe("done", "Base-check-exit: 0\n"))
 
     def test_a_red_probe_whose_check_ran_records_the_run(self):
-        self.assertIsNotNone(self.finish_probe("failed", "Base-check-exit: 1\n"))
+        self.assertIsNotNone(self.finish_probe(
+            "failed", "Base-check-exit: 1\nBase-check-host-id: 0123456789abcdef\n"))
+        path = os.path.join(self.home, "state", "station", incident_probe.LEDGER)
+        with open(path, encoding="utf-8") as fh:
+            ledger = json.load(fh)
+        self.assertEqual(ledger["%s#99" % REPO]["host_id"], "0123456789abcdef")
+
+    def test_a_probe_without_a_host_stamp_preserves_the_previous_host(self):
+        self.assertIsNotNone(self.finish_probe(
+            "failed", "Base-check-exit: 1\n", prior_host_id="0123456789abcdef"))
+        path = os.path.join(self.home, "state", "station", incident_probe.LEDGER)
+        with open(path, encoding="utf-8") as fh:
+            ledger = json.load(fh)
+        self.assertEqual(ledger["%s#99" % REPO]["host_id"], "0123456789abcdef")
+
+    def test_a_probe_with_a_malformed_host_stamp_preserves_the_previous_host(self):
+        self.assertIsNotNone(self.finish_probe(
+            "failed", "Base-check-exit: 1\nBase-check-host-id: unknown\n",
+            prior_host_id="0123456789abcdef"))
+        path = os.path.join(self.home, "state", "station", incident_probe.LEDGER)
+        with open(path, encoding="utf-8") as fh:
+            ledger = json.load(fh)
+        self.assertEqual(ledger["%s#99" % REPO]["host_id"], "0123456789abcdef")
 
     def test_a_probe_that_failed_before_its_check_ran_records_no_run(self):
         # Setup failed (or the repo has no contract): no base check ran, so
