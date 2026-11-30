@@ -447,6 +447,23 @@ REWRITE_POLL = 0.2
 REWRITE_JOB_GRACE = 300
 REWRITE_JOBS_KEY = "_jobs"
 REWRITE_JOBS_DIR = "rewrite-jobs"
+# The rewrite step also runs from the due-step path (_rewrite_due), outside
+# the step rotation: on 2026-11-30 a full turn took 3.6 to 12 hours, so the
+# step started jobs once a turn and wrote their answers a turn later, under
+# 2 rewrites an hour against REWRITE_STATION_PER_HOUR (loom#3791). Every pass
+# writes the answers of at most REWRITE_COLLECT_PER_PASS ended jobs (no model
+# call), and the step starts jobs when REWRITE_DUE_EVERY has passed since its
+# last run, kept in rewrite.json under REWRITE_RAN_KEY. The caps above bind
+# both paths: they live in the same file.
+REWRITE_DUE_EVERY = 3600
+REWRITE_RAN_KEY = "_ran"
+REWRITE_COLLECT_PER_PASS = REWRITE_PER_PASS
+# An issue whose agent command failed waits REWRITE_FAIL_BACKOFF, doubled
+# for each failure in a row, at most REWRITE_RETRY, before another try; the
+# goal's record keeps {"count", "until"} per issue under "failed". It was
+# tried again on every run, so a few failing issues took most of each run's
+# slots (loom#3791).
+REWRITE_FAIL_BACKOFF = 2 * 3600
 # Through the bot, a report is one short line (the goal's short name and the
 # report's first line) with a thread on it holding the full report.
 SHORT_NAME_RE = re.compile(r"^[ \t]*Short name:[ \t]*(\S.*?)[ \t]*$", re.M | re.I)
@@ -7471,6 +7488,10 @@ class Station:
         except (GitHubError, OSError, ValueError) as err:
             _say("check_invariants (overdue) failed: %s" % err)
 
+        # The rewrite step: finished jobs every pass, new jobs hourly (loom#3791).
+        if not self._deferred():
+            self._rewrite_due(paused)
+
         if not self.s.metrics_goal:
             return
         if "post_metrics" in paused:
@@ -13178,6 +13199,7 @@ class Station:
         for number in [n for n, at in tried.items() if not isinstance(at, (int, float))
                        or not 0 <= self.now - at < REWRITE_RETRY]:
             del tried[number]
+        failed = self._rewrite_backoffs(rec)
         room = min(REWRITE_PER_HOUR - len(runs), budget)
         if room <= 0:
             return 0
@@ -13197,7 +13219,7 @@ class Station:
             if done >= room or self._deferred():
                 break
             number = int(issue["number"])
-            if str(number) in tried:
+            if str(number) in tried or self.now < failed.get(str(number), {}).get("until", 0):
                 continue
             runs.append(self.now)
             tried[str(number)] = self.now
@@ -13206,6 +13228,7 @@ class Station:
                 self._start_rewrite(key, repo, goal, issue, cmd, jobs)
             except rewrite.CommandFailure as err:
                 tried.pop(str(number), None)
+                self._rewrite_back_off(rec, number)
                 self._rewrite_failed(repo, number, err)
             except RateLimited:
                 raise
@@ -13232,6 +13255,31 @@ class Station:
         self._event("rewrite_held", "goal at its in-flight cap", key)
         return min(room, cap + brain.GOAL_CAP_RESERVE - reserved), True
 
+    def _rewrite_backoffs(self, rec: Dict[str, Any]) -> Dict[str, Dict[str, float]]:
+        """The goal record's command-failure backoffs, by issue number,
+        without malformed entries or ones a full REWRITE_RETRY past their
+        end: a failure that long ago no longer counts toward the next wait."""
+        failed = rec.get("failed")
+        failed = failed if isinstance(failed, dict) else {}
+        kept = {n: f for n, f in failed.items()
+                if isinstance(f, dict) and self._num(f.get("until")) and self._num(f.get("count"))
+                and self.now - f["until"] < REWRITE_RETRY}
+        if kept:
+            rec["failed"] = kept
+        else:
+            rec.pop("failed", None)
+        return kept
+
+    def _rewrite_back_off(self, rec: Dict[str, Any], number: int) -> None:
+        """Record a command failure for the issue: its next try waits
+        REWRITE_FAIL_BACKOFF doubled per failure in a row, at most
+        REWRITE_RETRY."""
+        failed = self._rewrite_backoffs(rec)
+        count = int(failed.get(str(number), {}).get("count", 0)) + 1
+        wait = min(REWRITE_RETRY, REWRITE_FAIL_BACKOFF * 2 ** min(count - 1, 16))
+        failed[str(number)] = {"count": count, "until": self.now + wait}
+        rec["failed"] = failed
+
     def _rewrite_failed(self, repo: str, number: int, err: Exception) -> None:
         _say("rewrite %s#%d wrote nothing: %s" % (repo, number, err))
         self._event("rewrite_failed", str(err), "%s#%d" % (repo, number))
@@ -13254,17 +13302,24 @@ class Station:
         jobs["%s#%d" % (repo, number)] = {"goal_key": key, "repo": repo, "goal": goal,
                                           "number": number, "started": self.now}
 
-    def _collect_rewrites(self, state: Dict[str, Any], wait: float = 0) -> None:
+    def _collect_rewrites(self, state: Dict[str, Any], wait: float = 0,
+                          limit: Optional[int] = None) -> None:
         """Write the answer of every rewrite job that has ended, waiting up
         to `wait` seconds for the ones this pass started. A job with no
-        result past REWRITE_TIMEOUT and a grace is dropped as failed."""
+        result past REWRITE_TIMEOUT and a grace is dropped as failed. With
+        `limit`, at most that many ended jobs are settled, and none once the
+        pass is deferred (collect_rewrite_jobs, run every pass)."""
         jobs = state.get(REWRITE_JOBS_KEY)
         if not isinstance(jobs, dict):
             jobs = state[REWRITE_JOBS_KEY] = {}
         deadline = time.monotonic() + wait
+        settled = 0
+        running: List[str] = []
         while True:
             for job_key in list(jobs):
-                self._collect_rewrite(state, jobs, job_key)
+                if limit is not None and (settled >= limit or self._deferred()):
+                    return
+                settled += self._collect_rewrite(state, jobs, job_key)
             running = [k for k in jobs if k in self._rewrite_procs]
             if not running or time.monotonic() >= deadline:
                 break
@@ -13275,11 +13330,13 @@ class Station:
                      % job_key)
 
     def _collect_rewrite(self, state: Dict[str, Any], jobs: Dict[str, Any],
-                         job_key: str) -> None:
+                         job_key: str) -> bool:
+        """Settle one job if it has ended: write its answer, or record why
+        it wrote nothing. True when the job was settled (and removed)."""
         job = jobs[job_key]
         if not isinstance(job, dict) or not isinstance(job.get("number"), int):
             del jobs[job_key]
-            return
+            return False
         repo, number = str(job.get("repo")), job["number"]
         proc = self._rewrite_procs.get(job_key)
         if proc is not None and proc.poll() is not None:
@@ -13290,8 +13347,10 @@ class Station:
         if result is None:
             if (job_key in self._rewrite_procs or not isinstance(started, (int, float))
                     or self.now - started < REWRITE_TIMEOUT + REWRITE_JOB_GRACE):
-                return
+                return False
             result = {"error": "no result after %ds" % (self.now - started)}
+        rec = state.get(str(job.get("goal_key")))
+        command_failed = False
         try:
             output = rewrite.answer_of(result, REWRITE_TIMEOUT)
             issue = self._issue(repo, number)
@@ -13302,10 +13361,12 @@ class Station:
         except RateLimited:
             raise  # the job and its answer wait for the next pass
         except rewrite.CommandFailure as err:
-            rec = state.get(str(job.get("goal_key")))
             if isinstance(rec, dict) and isinstance(rec.get("tried"), dict):
                 rec["tried"].pop(str(number), None)
+            if isinstance(rec, dict):
+                self._rewrite_back_off(rec, number)
             self._rewrite_failed(repo, number, err)
+            command_failed = True
             action = ""
         except brain.GoalCapacityHeld as err:
             ref = "%s#%d" % (repo, number)
@@ -13318,10 +13379,14 @@ class Station:
         del jobs[job_key]
         self._rewrite_procs.pop(job_key, None)
         shutil.rmtree(folder, ignore_errors=True)
-        if not action:
-            return
-        _say("rewrite %s#%d: %s" % (repo, number, action))
-        self._event("rewrite_succeeded", action, "%s#%d" % (repo, number))
+        # The command answered (or the job ended some other way): the next
+        # command failure starts the backoff from its first step again.
+        if not command_failed and isinstance(rec, dict) and isinstance(rec.get("failed"), dict):
+            rec["failed"].pop(str(number), None)
+        if action:
+            _say("rewrite %s#%d: %s" % (repo, number, action))
+            self._event("rewrite_succeeded", action, "%s#%d" % (repo, number))
+        return True
 
     def _at_cap(self, key: str, rec: Dict[str, Any], count: int, blocked: int, cap: int) -> str:
         """Keep in the goal's rewrite record since when it has been at its
@@ -13378,6 +13443,52 @@ class Station:
             return
         _write_json(path, {"goals": shown, "at": self.now})
 
+    def collect_rewrite_jobs(self) -> None:
+        """Write the answers of rewrite jobs that have ended, on every pass
+        (_rewrite_due): at most REWRITE_COLLECT_PER_PASS of them, none once
+        the pass is deferred, and no model call. With no job recorded it
+        reads one local file and nothing else. Before loom#3791 only the
+        rewrite step's next run wrote them, a rotation turn (3.6 to 12
+        hours) after the job ended."""
+        if not (self.s.rewrite_cmd or self.s.rewrite_private_cmd):
+            return
+        path = os.path.join(self.state, "rewrite.json")
+        state = _read_json(path, {}, strict=False)
+        if not isinstance(state, dict) or not state.get(REWRITE_JOBS_KEY):
+            return
+        try:
+            self._collect_rewrites(state, limit=REWRITE_COLLECT_PER_PASS)
+        finally:
+            _write_json(path, state)
+
+    def _rewrite_due_now(self) -> bool:
+        """True when rewrite_triaged last ran REWRITE_DUE_EVERY or more ago,
+        or has no recorded run."""
+        state = _read_json(os.path.join(self.state, "rewrite.json"), {}, strict=False)
+        ran = state.get(REWRITE_RAN_KEY) if isinstance(state, dict) else None
+        return not (self._num(ran) and 0 <= self.now - ran < REWRITE_DUE_EVERY)
+
+    def _rewrite_due(self, paused: Set[str]) -> None:
+        """The rewrite step's due-step hook (_run_due_steps): every pass,
+        collect the jobs that ended; once REWRITE_DUE_EVERY has passed since
+        the step last ran, run it, so starts come about hourly however long
+        a rotation turn takes (loom#3791). The step keeps its place in the
+        rotation, and its caps bind both paths. LOOM_PAUSED_STEPS holding
+        rewrite_triaged holds both."""
+        if "rewrite_triaged" in paused or not (self.s.rewrite_cmd or self.s.rewrite_private_cmd):
+            return
+        try:
+            if not self._timed(self.collect_rewrite_jobs):
+                return
+            if self._deferred() or not self._rewrite_due_now():
+                return
+            _say("step rewrite_triaged ran (due hourly)")
+            self._timed(self.rewrite_triaged)
+        except RateLimited:
+            raise
+        except (GitHubError, OSError, ValueError) as err:
+            _say("rewrite_triaged (due) failed: %s" % err)
+
     def rewrite_triaged(self) -> None:
         """Rewrite loom:triage issues in backlog goal homes with the agent
         command from LOOM_REWRITE_CMD (public repos) or
@@ -13391,6 +13502,9 @@ class Station:
         state = _read_json(path, {}, strict=False)
         if not isinstance(state, dict):
             state = {}
+        # Stamped first, so a run that fails still waits REWRITE_DUE_EVERY
+        # before the due path runs it again (_rewrite_due).
+        state[REWRITE_RAN_KEY] = self.now
         # The agent runs as a background job: the answers of the jobs that
         # ended since the last pass are written first, and this pass's jobs
         # get REWRITE_WAIT seconds before they are left to a later pass.
@@ -13403,7 +13517,8 @@ class Station:
         recent = [t for t in state.get(REWRITE_STATION_KEY) or []
                   if isinstance(t, (int, float)) and 0 <= self.now - t < 3600]
         for stale in [k for k in state
-                      if k not in (REWRITE_STATION_KEY, "_live_tried", REWRITE_JOBS_KEY)
+                      if k not in (REWRITE_STATION_KEY, "_live_tried", REWRITE_JOBS_KEY,
+                                   REWRITE_RAN_KEY)
                       and k not in {g[0] for g in goals}]:
             del state[stale]
         state[REWRITE_STATION_KEY] = recent
