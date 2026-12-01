@@ -5137,8 +5137,17 @@ markers_left() {
 agent_uv_cache() {
   local key
   AGENT_UV_DIR="" AGENT_UV_PYTHON=""
-  [ "$LANE" = codex ] && [ -n "$HAS_CONTRACT" ] || return 0
+  case "$LANE" in codex|claude) ;; *) return 0 ;; esac
+  [ -n "$HAS_CONTRACT" ] || return 0
   key="$(check_uv_key)" || return 0
+  # A Claude agent has the network and runs unsandboxed: it gets the repo's
+  # cache directory (created if no check made it yet), so what its uv writes
+  # lands under the bound. Never the managed Pythons, which it could write.
+  if [ "$LANE" = claude ]; then
+    mkdir -p "$CHECK_UV_DIR/repos/$key/cache" 2> /dev/null || return 0
+    AGENT_UV_DIR="$CHECK_UV_DIR/repos/$key"
+    return 0
+  fi
   [ -n "$(ls -A "$CHECK_UV_DIR/repos/$key/cache" 2> /dev/null)" ] || return 0
   AGENT_UV_DIR="$CHECK_UV_DIR/repos/$key" AGENT_UV_PYTHON="$CHECK_UV_DIR/python"
 }
