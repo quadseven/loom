@@ -709,6 +709,11 @@ rest to Muse (docs/MUSE.md). The lane machine runs with `all` (decision
 0002): every brain that takes a tick takes every stage under the one lock
 (docs/BRAIN.md, Shared brain duty), and the defer and done markers keep them
 from repeating each other's work.
+
+The Step 0 direct-thread read also needs the `buzz` CLI. Install it in the
+brain job's launchd `PATH`, or set `LOOM_BUZZ_BIN` to its absolute executable
+path before running `lanes/mac/install.sh`; the installer saves that setting
+in the brain job environment.
 Its prompt tells the brain to brief only under an open epic
 (`bus.brain brief --epic E`), to propose a new epic within the cap of 6 open
 epics per goal (`bus.brain epic`), to chart a wayfinder map for an epic whose

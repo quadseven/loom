@@ -33,6 +33,8 @@
 # (the default) or live, which leaves everything but cluster work to Muse, and
 # LOOM_BRAIN_YIELD_AT: the minutes past each hour when another brain's tick
 # starts (default 10 and 40, Muse's slots in docs/MUSE.md; empty for none).
+# LOOM_BUZZ_BIN is an optional absolute path to the direct-thread CLI; otherwise
+# the wrapper resolves buzz from PATH.
 # The tick's lock expires by the next of those, and its agent is cut off 2
 # minutes before it, so no hold of this tick spans another brain's start
 # (loom#2469).
@@ -420,7 +422,7 @@ DIRECT_THREAD_CHANNEL="${LOOM_DIRECT_THREAD_CHANNEL:-116b0815-4938-4486-a5b6-e21
 DIRECT_THREAD_EVENT="${LOOM_DIRECT_THREAD_EVENT:-4835ea7e5bd9abda0b1c28934e8e91d98ad4a417ef541737478e6f1275c5a70d}"
 DIRECT_THREAD_NOTE=""
 check_direct_thread() {
-  local out="" rc=0 cmd
+  local out="" rc=0 cmd buzz_bin="${LOOM_BUZZ_BIN:-}"
   if [[ ! "$DIRECT_THREAD_CHANNEL" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]; then
     out="LOOM_DIRECT_THREAD_CHANNEL must be a UUID"
   elif [[ ! "$DIRECT_THREAD_EVENT" =~ ^[[:xdigit:]]{64}$ ]]; then
@@ -431,17 +433,28 @@ check_direct_thread() {
     DIRECT_THREAD_NOTE="Direct-thread reader unavailable before the tick: $out. Report this configuration error in the tick journal before continuing the rest of the tick."
     return 0
   fi
-  if ! command -v buzz > /dev/null 2>&1; then
-    out="buzz: command not found (not on PATH)"
-    rc=127
-  elif command -v timeout > /dev/null 2>&1; then
-    out="$(timeout "${LOOM_NET_TIMEOUT:-30}" buzz messages thread \
-      --channel "$DIRECT_THREAD_CHANNEL" \
-      --event "$DIRECT_THREAD_EVENT" 2>&1)" || rc=$?
+  if [ -n "$buzz_bin" ]; then
+    if [[ "$buzz_bin" != /* ]] || [ ! -f "$buzz_bin" ] || [ ! -x "$buzz_bin" ]; then
+      out="LOOM_BUZZ_BIN must name an executable absolute path"
+      rc=127
+    fi
   else
-    out="$(buzz messages thread \
-      --channel "$DIRECT_THREAD_CHANNEL" \
-      --event "$DIRECT_THREAD_EVENT" 2>&1)" || rc=$?
+    buzz_bin="$(command -v buzz 2>/dev/null || true)"
+    if [ -z "$buzz_bin" ]; then
+      out="buzz: command not found (not on PATH)"
+      rc=127
+    fi
+  fi
+  if [ "$rc" -eq 0 ]; then
+    if command -v timeout > /dev/null 2>&1; then
+      out="$(timeout "${LOOM_NET_TIMEOUT:-30}" "$buzz_bin" messages thread \
+        --channel "$DIRECT_THREAD_CHANNEL" \
+        --event "$DIRECT_THREAD_EVENT" 2>&1)" || rc=$?
+    else
+      out="$("$buzz_bin" messages thread \
+        --channel "$DIRECT_THREAD_CHANNEL" \
+        --event "$DIRECT_THREAD_EVENT" 2>&1)" || rc=$?
+    fi
   fi
   if [ "$rc" -ne 0 ]; then
     out="$(printf '%s' "$out" | tr '\r\n' '  ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' | head -c 300)"
