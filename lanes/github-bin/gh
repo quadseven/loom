@@ -26,12 +26,7 @@ unset GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
 guard="$(dirname "${BASH_SOURCE[0]}")/claim_guard.py"
 # Every call goes through the guard, which finds the command wherever flags
 # stand, checks it, then execs the real gh itself (piping a stdin body on); a
-# refusal exits 1 and gh never runs. Without the guard file, a call that names
-# a pull request or issue is refused and the rest run as before.
-if [ ! -f "$guard" ]; then
-  for arg in "$@"; do
-    case "$arg" in pr|issue) die "the claim guard ($guard) is missing; refusing gh $*" ;; esac
-  done
-  exec "$LOOM_REAL_GH" "$@"
-fi
+# refusal exits 1 and gh never runs. Without the guard file every call is
+# refused: a gh api write names no pr or issue word, so nothing can be let past.
+[ -f "$guard" ] || die "the claim guard ($guard) is missing; refusing gh $*"
 CLAIM_GUARD_GH="$LOOM_REAL_GH" exec python3 -I -B "$guard" exec-gh "$LOOM_REAL_GH" "$@"

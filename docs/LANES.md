@@ -916,8 +916,8 @@ It refuses a write onto an open pull request that carries another agent's
 `claim:<name>` label, unless the pull request has been idle 24 hours. It also
 refuses a write it cannot read the claims for, and a repository write, write
 outside a repository or GraphQL mutation it does not know; the real `gh` then
-does not run. Without the guard file, the wrapper refuses any call that names
-`pr` or `issue` and runs the rest. A lane runs the same guard
+does not run. Without the guard file, the wrapper refuses every call. A lane
+runs the same guard
 on its branch before its push and parks the brief, unpushed, when it refuses.
 Loom's identity is `FLEET_CLAIM_IDENTITY=loom:<operator login>`, which owns
 `claim:<operator login>`: `github_auth_init` sets it from the first person

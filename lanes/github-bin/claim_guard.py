@@ -22,11 +22,15 @@ refuses everything else with a message naming them (see "gh: the command shapes"
   `gh issue edit|close|reopen` name one number with -R/--repo, or one URL, and only
   the flags their tables list, each once in either spelling, as separate words: no
   bundles, no `--flag=value`, no `--`. The pull request's claim is checked;
-- `gh api` takes the flags API_FLAGS lists and one endpoint. A write's endpoint is a
+- `gh api` takes the flags API_FLAGS lists and one endpoint. A call is a read only
+  as a GET with no --input, only plain headers, and an endpoint that is not GraphQL;
+  every other call is a write. A write's endpoint is a
   literal path (no {placeholder}, query, percent-encoding or dot segment) on a route
   the guard knows: writes on `pulls/N` or `issues/N`, branch refs, `git/refs`,
-  `merges`, `contents` and `stacks` are checked; comment, label, release and similar
-  routes pass; anything else, and any write outside a repository but a short
+  `merges`, `contents` and `stacks` are checked; comment, release and similar routes
+  and a new label (POST `labels`) pass; renaming or deleting a repository label
+  refuses, since it drops every claim the label marks; anything else, and any write
+  outside a repository but a short
   allowlist, refuses. A -F value gh would fill ({owner}, {repo}, {branch}) refuses;
 - GraphQL documents are parsed: every mutation, by its real name through aliases and
   fragments. createCommitOnBranch is checked against its own `input` argument (never
@@ -640,12 +644,12 @@ def classify(argv: list):
 REPO_PATH = re.compile(r"repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/(.*))?")
 SEGMENT = re.compile(r"[A-Za-z0-9_.@:+=,~-]+")
 # Writes inside a repository that touch no pull request or branch: comments and
-# reactions, new issues and pull requests, repository labels, git objects (which
+# reactions, new issues and pull requests, git objects (which
 # move no ref), tags, releases, statuses, checks, Actions and dispatches.
 SAFE_REPO_WRITES = [re.compile(p) for p in (
     r"issues", r"pulls", r"issues/\d+/comments", r"issues/comments/\d+(?:/reactions(?:/\d+)?)?",
     r"pulls/\d+/comments", r"pulls/\d+/comments/\d+/replies", r"pulls/comments/\d+(?:/reactions(?:/\d+)?)?",
-    r"issues/\d+/reactions(?:/\d+)?", r"labels(?:/.+)?", r"git/(?:blobs|trees|commits|tags)",
+    r"issues/\d+/reactions(?:/\d+)?", r"git/(?:blobs|trees|commits|tags)",
     r"git/refs/tags/.+", r"releases(?:/.*)?", r"statuses/[0-9a-f]+", r"check-runs(?:/.*)?",
     r"check-suites(?:/.*)?", r"actions/.+", r"dispatches", r"deployments(?:/.*)?",
 )]
@@ -740,6 +744,8 @@ def _repo_target(repo: str, rest: str, method: str, body):
         data = body()
         branch = data.get("branch") if isinstance(data, dict) else None
         return [(repo, {"branch": str(branch)})] if branch else []
+    if rest == "labels" and method == "POST":
+        return []  # a new label; renaming or deleting one (labels/NAME) would drop every claim it marks
     if any(p.fullmatch(rest) for p in SAFE_REPO_WRITES):
         return []
     raise Unplaced("%s repos/%s/%s is not a write the guard knows" % (method, repo, rest))
@@ -1042,14 +1048,22 @@ def _graphql_request(flags: dict, input_bytes):
 GRAPHQL_BODY_KEYS = {"query", "variables", "operationName"}
 
 
+def _is_read(method: str, endpoint: str, flags: dict) -> bool:
+    """A GET is a read only with no body, only plain headers, and an endpoint that is
+    not GraphQL (a mutation runs over any method). Any other call takes the write path."""
+    return (method == "GET" and "input" not in flags
+            and "graphql" not in endpoint.lower()
+            and all(HEADER.fullmatch(h) for h in flags.get("header", [])))
+
+
 def api_targets(positional: list, flags: dict, input_bytes=None):
     """(method, path, [(repo, where)]) for a parsed gh api call. A write the guard
     cannot place raises Unplaced."""
     if len(positional) != 1:
         raise Unplaced("gh api takes exactly one endpoint")
     method = _api_method(flags)
-    if method == "GET":
-        return method, positional[0], []  # a read; any fields are its query string
+    if _is_read(method, positional[0], flags):
+        return method, positional[0], []  # any fields are its query string
     for header in flags.get("header", []):
         if not HEADER.fullmatch(header):
             raise Unplaced("the header %r is not one the guard admits on a write" % header)
@@ -1136,7 +1150,9 @@ def _exec_with_stdin(real: str, argv: list, body: bytes) -> None:
             while data:
                 data = data[os.write(w, data):]
         except OSError:
-            pass
+            # Only gh closing its end fails a write; it then sees a short body and
+            # fails itself, since nothing it reads past this point is JSON it can send.
+            os._exit(1)
         os._exit(0)
     os.close(w)
     os.dup2(r, 0)
@@ -1155,13 +1171,21 @@ def exec_gh(real: str, argv: list, identity: str) -> int:
     rc = _verdict(results)
     if rc:
         return rc
+    if not os.access(real, os.X_OK):
+        print("claim guard: the real gh %s is missing or not executable; gh %s not run" % (
+            real, " ".join(argv[:2])), file=sys.stderr)
+        return 1
     sys.stdout.flush()
     sys.stderr.flush()
-    if body is not None:
-        i = 1 + _value_index(argv[1:], API_FLAGS, "input")  # the --input value, as parsed
-        _exec_with_stdin(real, argv[:i] + ["-"] + argv[i + 1:], body)
-    # The wrapper's own gh, by absolute path, with the caller's argv: exec, not a shell.
-    os.execv(real, [real, *argv])  # noqa: S606
+    try:
+        if body is not None:
+            i = 1 + _value_index(argv[1:], API_FLAGS, "input")  # the --input value, as parsed
+            _exec_with_stdin(real, argv[:i] + ["-"] + argv[i + 1:], body)
+        # The wrapper's own gh, by absolute path, with the caller's argv: exec, not a shell.
+        os.execv(real, [real, *argv])  # noqa: S606
+    except OSError as e:
+        print("claim guard: gh %s could not run: %s" % (" ".join(argv[:2]), e), file=sys.stderr)
+        return 1
     return 0  # not reached
 
 
