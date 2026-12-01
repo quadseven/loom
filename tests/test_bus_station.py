@@ -7798,6 +7798,14 @@ class RetryTest(Base):
         self.assertEqual(self.fake.comments[12], [])
         self.assertNotIn("loom:running", self.fake.names(12))
 
+    def test_a_ticket_held_for_the_brain_is_not_claimed(self):
+        # The same rule as a runaway (labels.NO_LANE_RUNS): no lane runs it.
+        self.fake.add(12)
+        self.fake.issues[12]["labels"].append({"name": "needs-brain"})
+        self.run_pass()
+        self.assertEqual(self.listing(), [])
+        self.assertNotIn("loom:running", self.fake.names(12))
+
     def test_a_reason_without_a_class_is_a_work_failure(self):
         self.heartbeat("codex-2")
         self.failed(reason="agent exited 1")
