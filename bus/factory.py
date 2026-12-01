@@ -5422,8 +5422,8 @@ class Factory:
                          comments: Sequence[Dict[str, Any]]) -> bool:
         """Whether this unclaimed fix round's linked pull request is ready."""
         fix = next((comment for comment in reversed(comments)
-                    if brain._is_brain_fix(comment, self.trusted)), None)
-        reference = fixrounds.pull_of(str(fix.get("body") or "")) if fix else None
+                    if brain._is_brain_fix(comment, self.trusted)), {})
+        reference = fixrounds.pull_of(str(fix.get("body") or ""))
         if reference is None or reference[0].lower() != repo.lower():
             return False
         number, ticket = reference[1], int(issue["number"])
@@ -5433,6 +5433,10 @@ class Factory:
                 or ((pr.get("head") or {}).get("repo") or {}).get("full_name") != repo
                 or self._association(repo, pr) != (repo, ticket)):
             return False
+        return self._fix_round_head_ready(repo, number)
+
+    def _fix_round_head_ready(self, repo: str, number: int) -> bool:
+        """Check readiness after confirming both APIs report the same open head."""
         full = self.gh.rest("GET", "/repos/%s/pulls/%d" % (repo, number)).data or {}
         sha = str((full.get("head") or {}).get("sha") or "")
         if (full.get("state") != "open" or full.get("merged_at")
