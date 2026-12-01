@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from bus import __main__ as cli  # noqa: E402
 from bus import answer, audit, brain, factory, fixrounds, invariants, proof, spend, station, status, tickets  # noqa: E402
-from bus import incident_probe, lock, rebuttal, urgency  # noqa: E402
+from bus import ask_block, incident_probe, lock, rebuttal, urgency  # noqa: E402
 from bus import quiet as quiet_rule  # noqa: E402
 from bus import github as github_module  # noqa: E402
 from bus import watch as watch_module  # noqa: E402
@@ -34,6 +34,7 @@ from bus import labels as labels_module  # noqa: E402
 from bus.github import AppToken, GitHub, GitHubError, RateLimited, TargetReached  # noqa: E402
 from shadow_env import setUpModule, tearDownModule  # noqa: E402,F401
 from bus import handoff, workersai  # noqa: E402
+from unstamped import bare
 
 REPO = "example-owner/example-repo"
 # A goal report this old is past its next reading time and grace whatever the
@@ -239,7 +240,7 @@ class FakeGitHub:
                                     or "labels=loom:goal" in parts.query)
         if not internal_validation_read:
             self.calls.append((method, path))
-        data = json.loads(body) if body else None
+        data = bare(json.loads(body)) if body else None
         if method == "POST" and parts.path == "/graphql":
             return self._graphql(data)
         if method == "GET" and parts.path == "/search/issues":
@@ -2514,6 +2515,23 @@ class ShipRollTest(Base):
         self.assertNotIn(self.DEPLOY, note)
         self.assertIn("loom:merged", self.fake.names(13))
         self.assertEqual(self.fake.comments[13], [])
+
+    def test_the_shipped_note_names_the_authoring_lane_and_model_of_the_pull_request(self):
+        # loom#3525: a deterministic note says which lane and model wrote the
+        # pull request it reports, and that no model wrote the note.
+        rolled = "e" * 40
+        sha = self.merged(12, 99)
+        self.merged(13, 100)
+        self.fake.pulls[0]["body"] += "\n\nSigned: lane-spark, model claude-x-1"
+        self.carried = {(sha, rolled), ("%040x" % 100, rolled)}
+        self.record = "EXAMPLE_REPO_SHA=%s  # roll 70\n" % rolled
+        self.fake.private = False
+        self.ship()
+        signed = self.fake.comments[12][-1]["body"]
+        self.assertIn("authored by lane-spark, model claude-x-1", signed)
+        self.assertIn("no model wrote it", signed)
+        unsigned = self.fake.comments[13][-1]["body"]
+        self.assertIn("authored by unknown, model unknown", unsigned)
 
     def test_a_record_that_names_no_commit_ships_nothing(self):
         self.merged(12, 99)
@@ -11179,6 +11197,12 @@ class AsksTest(Base):
         self.sent = []
         self.fail_post = False
         self.read = []
+        # The fixtures' ask blocks are dated months before NOON; the expiry has
+        # its own test (test_an_expired_block_waits_with_the_brains).
+        if not getattr(self, "keep_block_expiry", False):
+            patch = mock.patch.object(ask_block, "STALE_SECONDS", 10 ** 9)
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def go(self, now=NOON, urgency_client=None):
         def post(url, payload):
@@ -11660,6 +11684,16 @@ class HumanDigestTest(AsksTest):
             "Asks waiting for you: 2\n%s#7: Buy example.com for 12 dollars? Recommend: Yes, buy it.\n"
             "%s#8: Sign the form Recommend: Yes." % (REPO, REPO)])
         self.assertEqual(self.sent[0][1]["flags"], station.SUPPRESS_EMBEDS)
+
+    def test_an_expired_block_waits_with_the_brains(self):
+        # A block older than STALE_SECONDS vouches for facts that may have
+        # moved, so the digest neither lists the ask nor tags (loom#3785).
+        self.settings.mention = "123456"
+        self.fake.add_human(7, title="Run the OS update", vetted=False)
+        self.fake.vet(7, "Run the OS update?", created="2030-05-01T00:00:00Z")
+        with mock.patch.object(ask_block, "STALE_SECONDS", 3 * 86400):
+            self.go(NOON)
+        self.assertEqual(self.contents(), ["1 ask is with the brains."])
 
     def test_an_unvetted_ask_is_not_listed_and_does_not_tag(self):
         self.settings.mention = "123456"
@@ -14411,7 +14445,7 @@ class CloseDoneTest(Base):
             if path == "/repos/" + second:
                 return reply(404, {"message": "Not Found"})
             if method == "POST" and path == "/repos/%s/issues" % REPO:
-                payload = json.loads(body)
+                payload = bare(json.loads(body))
                 asks.append(payload)
                 return reply(201, {"number": 99})
             return self.fake(method, url, headers, body)
@@ -16887,6 +16921,27 @@ class RemoteClaimCountTest(unittest.TestCase):
             body = runner._lanes_body(runner._lane_rows())
         self.assertIn("Remote claims: muse 1/4", body)
 
+    def test_lanes_body_carries_the_lane_table_with_24_hour_counts(self):
+        """loom#3526: one done and one environment failure for the first lane
+        in the last day read back as 1 done, 0 failed, 1 env failed, env broken."""
+        from bus import lane_table, scorecard
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            runner = self.runner()
+            lane = station.LANES[0]
+            card = scorecard.Scorecard(runner.state, runner.now)
+            card.record_brief(lane, "t1", done=True, at=runner.now - 7200, outcome="done")
+            card.record_brief(lane, "t2", done=False, at=runner.now - 60, outcome="env_error")
+            card.record_brief(lane, "t3", done=False, at=runner.now - 90000, outcome="model_error")
+            card.save()
+            body = runner._lanes_body(runner._lane_rows())
+        got = {r["lane"]: r for r in lane_table.parse_rows(body)}
+        self.assertEqual(set(got), set(station.LANES))
+        first = got[lane]
+        self.assertEqual((first["done"], first["failed"], first["env_failed"], first["env_broken"]),
+                         (1, 0, 1, True))
+
 
 class PaceTest(Base):
     """loom#3630: each pass the station paces every windowed subscription and
@@ -17555,7 +17610,7 @@ class ReviewPostFake(FakeGitHub):
         found = re.match(r"/repos/%s/pulls/(\d+)/comments$" % REPO, parts.path)
         if method == "POST" and found:
             self.reviews_posted.append(
-                (int(found.group(1)), json.loads(body) if body else None))
+                (int(found.group(1)), bare(json.loads(body)) if body else None))
             return reply(201, {"id": 9})
         return super().__call__(method, url, headers, body)
 

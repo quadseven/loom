@@ -4003,6 +4003,28 @@ def _regression_attempt(children: List[Dict[str, Any]],
     return None
 
 
+def _names_ticket(why: str, repo: str, number: int) -> bool:
+    """True when the text names ticket number of this repo: bare #N, name#N or
+    owner/name#N. A ref to another repo's #N does not count."""
+    for prefix, found in re.findall(r"([\w.-]+/[\w.-]+|[\w.-]+)?#(\d+)(?!\w)", why):
+        if int(found) == number and prefix in ("", repo, repo.split("/")[-1]):
+            return True
+    return False
+
+
+def _followup_in_flight(children: List[Dict[str, Any]], repo: str,
+                        regressed: int) -> Optional[Dict[str, Any]]:
+    """The goal's open in-flight ticket whose Why names the regressed ticket,
+    though it carries no loom:regression label and no Regresses line."""
+    for child in children:
+        if int(child.get("number") or 0) == regressed or not _in_flight(child):
+            continue
+        why = "\n".join(_body_sections(str(child.get("body") or "")).get("why", []))
+        if _names_ticket(why, repo, regressed):
+            return child
+    return None
+
+
 def _regressed_ticket(gh: GitHub, repo: str, number: int) -> Dict[str, Any]:
     """The ticket that regressed: shipped or verified, or closed as completed."""
     found = gh.rest("GET", "/repos/%s/issues/%d" % (repo, number), ok=(404,))
@@ -4199,6 +4221,10 @@ def _brief_regression(gh: GitHub, repo: str, goal: int, title: str, body: str,
     held = _regression_attempt(children, regressed)
     if held is not None:
         return str(held.get("html_url", ""))
+    follow = _followup_in_flight(children, repo, regressed)
+    if follow is not None:
+        raise ValueError("regression of #%d is already in flight as #%s; add the "
+                         "evidence there" % (regressed, follow.get("number")))
     issue = _regressed_ticket(gh, repo, regressed)
     why = _regression_slot(children, repo, goal_cap())
     ours = any(int(c.get("number") or 0) == regressed for c in children)
@@ -5793,12 +5819,14 @@ def _post_proof(gh: GitHub, repo: str, number: int, issue: Dict[str, Any],
 def _pr_graphql(gh: GitHub, repo: str, number: int) -> Dict[str, Any]:
     # The newest 20 commits, with their parent counts: a review finding is
     # fixed only by a later commit that is not a base merge
-    # (merge_tier.fix_committed, loom#2285).
+    # (merge_tier.fix_committed, loom#2285). Each review names its commit, so
+    # the factory keeps a past-ladder pull request approved on its head open
+    # (loom#3778).
     owner, name = repo.split("/", 1)
     query = ('query { repository(owner:%s,name:%s) { pullRequest(number:%d) {'
              ' isDraft mergeable headRefName headRefOid headRepository { nameWithOwner } '
              ' reviews(last:100) { nodes { author { __typename login }'
-             ' authorCanPushToRepository state submittedAt } } '
+             ' authorCanPushToRepository state submittedAt commit { oid } } } '
              ' commits(last:20) { nodes { commit { committedDate parents { totalCount }'
              ' statusCheckRollup { state } } } } '
              ' reviewThreads(first:100) { totalCount nodes { id isResolved resolvedBy { login } path comments(first:1) { nodes {'
@@ -10196,6 +10224,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args = parser().parse_args(argv)
         gh = GitHub(auth_from_env(), unsubscribe=True)
         gh.status_in_body = True  # read the events in the issue body (loom#1341)
+        gh.provenance["lane"] = "brain"
         # Status comments by the trusted writers read as events (bus/status.py).
         gh.status_authors |= {a.lower() for a in trusted_authors()}
         # The station's fix-rounds comments read as their rounds (loom#1640).

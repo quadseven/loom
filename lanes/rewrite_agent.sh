@@ -88,20 +88,30 @@ if [[ ",${MODEL_LIST}," == *",codex/"* ]] && [ -f "$HOME/.codex/auth.json" ]; th
   chmod 600 "$AGENT_HOME/.codex/auth.json"
 fi
 
+# A CLI that gives no result event usually said why in plain text on its
+# merged stderr: that text follows "no text: " (at most 4000 characters
+# here; the loop below redacts the key and token, then keeps 200).
 LANE_EXTRACT='
 import json, sys
 provider = sys.argv[2]
 answer = None
+plain = []
 for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
     try: event = json.loads(line)
-    except ValueError: continue
+    except ValueError:
+        text = " ".join("".join(c if c.isprintable() else " " for c in line).split())
+        if text: plain.append(text)
+        continue
+    if not isinstance(event, dict): continue
     if provider == "codex" and event.get("type") == "item.completed":
         item = event.get("item") or {}
         if item.get("type") == "agent_message": answer = item.get("text")
     elif provider == "claude" and event.get("type") == "result":
         if event.get("is_error"): sys.exit("the agent reported an error")
         answer = event.get("result")
-if not isinstance(answer, str) or not answer.strip(): sys.exit("the agent gave no text")
+if not isinstance(answer, str) or not answer.strip():
+    said = " | ".join(plain)[:4000]
+    sys.exit("the agent gave no text" + (": " + said if said else ""))
 sys.stdout.write(answer.strip() + "\n")
 '
 
@@ -233,7 +243,12 @@ for i in "${!MODELS[@]}"; do
   elif [[ "$lower" == *"rate limit"* || "$lower" == *"rate-limit"* || "$lower" == *"overload"* || "$lower" == *"too many requests"* ]]; then
     why="rate limited or overloaded"
   elif [[ "$lower" == *"no text"* ]]; then
-    why="$PROVIDER exited $status with no text"
+    # What the CLI said, already redacted above, cut after redaction so no
+    # part of a key or token can survive the cut.
+    said=""
+    [[ "$reason" != *"gave no text: "* ]] || said="${reason#*gave no text: }"
+    said="${said:0:200}"
+    why="$PROVIDER exited $status with no text${said:+: $said}"
   else
     why="$PROVIDER exited $status: ${reason:-no usable answer}"
   fi

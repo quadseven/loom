@@ -375,6 +375,14 @@ if [ "${FAKE_AGENT:-commit}" = probes ]; then
   git -c user.name=t -c user.email=t@example.invalid commit -qm "Fix the thing"
   exit 0
 fi
+if [ "${FAKE_AGENT:-commit}" = scratch-probes ]; then
+  printf '# test\\n' > .test_write
+  printf 'scratch\\nmore\\n' > test_debug.py
+  printf 'fixed\\n' > fix.txt
+  git add -A
+  git -c user.name=t -c user.email=t@example.invalid commit -qm "Fix the thing"
+  exit 0
+fi
 if [ "${FAKE_AGENT:-commit}" = stray ]; then
   mkdir -p .agents .loom
   printf '{"hooks": []}\n' > .agents/hooks.json
@@ -1208,9 +1216,9 @@ printf '{"items":[{"metadata":{"labels":{"tier":"web"}},"status":{"conditions":[
             "set -uo pipefail\n"
             "safe_git() { return 0; }\n"
             "python3() {\n"
-            "  case \"$3\" in\n"
-            "    bus.probe_drop) printf '.test_write\\n'\n"
-            "      for i in $(seq 1 40000); do printf 'zz-filler/%040d\\n' 0; done ;;\n"
+            "  case \"$3 $4\" in\n"
+            "    'bus.scope_check --drop') printf 'probe:.test_write\\n'\n"
+            "      for i in $(seq 1 40000); do printf 'probe:zz-filler/%040d\\n' 0; done ;;\n"
             "  esac\n"
             "}\n"
             "REPO_ROOT=. TREE=. BASE=HEAD BRIEF=brief.md FIX_UPSTREAM= TICKET=T042\n"
@@ -1220,6 +1228,70 @@ printf '{"items":[{"metadata":{"labels":{"tier":"web"}},"status":{"conditions":[
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("dropped sandbox probe file: .test_write", result.stdout)
         self.assertNotIn("dropped scratch file", result.stdout)
+
+    def test_one_python_process_lists_the_probes_and_scratch_and_one_builds_the_body_parts(self):
+        # Each python3 the runner starts costs a whole interpreter and import
+        # graph (#3662): the probe and scratch lists share one process, and so
+        # do the body's size and checklist.
+        real = shutil.which("python3", path="/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
+        spawns = Path(str(self.log) + ".python")
+        self.write_tool(self.bin / "python3", '#!/usr/bin/env bash\n'
+                        'printf "%%s\\n" "$*" >> %s\nexec %s "$@"\n'
+                        % (shlex.quote(str(spawns)), shlex.quote(real)))
+        self.drop_brief()
+        result = self.run_lane(FAKE_AGENT="scratch-probes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        started = spawns.read_text().splitlines()
+        for gone in ("-m bus.probe_drop", "-m bus.scope_check --scratch", "brief-size"):
+            self.assertEqual([c for c in started if gone in c], [], gone)
+        self.assertEqual(len([c for c in started if "-m bus.scope_check --drop" in c]), 1, started)
+        # The drop moved HEAD, so the scope check runs on the new commit.
+        self.assertEqual(len([c for c in started if "-m bus.scope_check /" in c]), 1, started)
+        self.assertEqual(len([c for c in started if "-m bus.pr_repair body-parts" in c]), 1,
+                         started)
+        self.assertEqual(self.pushed_files(), ["fix.txt"])
+        log = self.run_log()
+        self.assertIn("dropped sandbox probe file: .test_write", log)
+        self.assertIn("dropped scratch file: test_debug.py", log)
+        self.assertNotIn("dropped scratch file: .test_write", log)
+        body = self.body.read_text()
+        self.assertIn("Dropped sandbox probe files: .test_write", body)
+        self.assertIn("test_debug.py", body)
+        self.assertIn("\nSize: S\n", body)
+
+    def python_spawns(self):
+        """Wrap python3 on the lane's PATH so each start is logged; returns
+        the log file."""
+        real = shutil.which("python3", path="/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
+        spawns = Path(str(self.log) + ".python")
+        self.write_tool(self.bin / "python3", '#!/usr/bin/env bash\n'
+                        'printf "%%s\\n" "$*" >> %s\nexec %s "$@"\n'
+                        % (shlex.quote(str(spawns)), shlex.quote(real)))
+        return spawns
+
+    def test_a_run_that_drops_nothing_checks_its_scope_in_the_drop_process(self):
+        # The drop process also answers the scope check for the commit it
+        # read (#3662): with nothing dropped, HEAD is still that commit, so
+        # no second bus.scope_check starts.
+        spawns = self.python_spawns()
+        self.drop_brief()
+        result = self.run_lane()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        started = [c for c in spawns.read_text().splitlines() if "-m bus.scope_check" in c]
+        self.assertEqual(len(started), 1, started)
+        self.assertIn("--drop", started[0])
+        self.assertEqual(self.pushed_files(), ["fix.txt"])
+
+    def test_a_stray_file_is_still_refused_when_nothing_is_dropped(self):
+        spawns = self.python_spawns()
+        self.drop_brief()
+        result = self.run_lane(FAKE_AGENT="github-stray")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        started = [c for c in spawns.read_text().splitlines() if "-m bus.scope_check" in c]
+        self.assertEqual(len(started), 1, started)
+        self.assertIn("commit refused: it adds files outside the brief's paths: "
+                      ".github/workflows/extra.yml; nothing pushed", self.run_log())
+        self.assertFalse(any(c.startswith("gh pr create") for c in self.calls()))
 
     def test_no_lane_script_pipes_into_a_quiet_grep(self):
         # grep -q stops reading at its first match; under pipefail the writer's
@@ -2286,6 +2358,29 @@ printf '%s\\n' '{json.dumps(event)}'
         self.assertLess(text.index("Risk: "), text.index("## Why"))
         self.assertTrue(any(c.startswith("gh pr edit") and "--add-label tier:app-code" in c
                             for c in self.calls()), self.calls())
+
+    def test_the_intent_and_its_risk_line_come_from_one_python_process(self):
+        # Each python3 the runner starts costs a whole interpreter and import
+        # graph (#3662), so the class and the Risk line share one process.
+        real = shutil.which("python3", path="/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
+        spawns = Path(str(self.log) + ".python")
+        self.write_tool(self.bin / "python3", '#!/usr/bin/env bash\n'
+                        'printf "%%s\\n" "$*" >> %s\nexec %s "$@"\n'
+                        % (shlex.quote(str(spawns)), shlex.quote(real)))
+        self.drop_brief(text=BRIEF + "\nThe new file is migrations/0001_add.sql.\n")
+        result = self.run_lane(
+            FAKE_MIGRATION="1",
+            FAKE_SUMMARY="Add the column\n\n## Risk\nDoor: two-way\nBlast radius: repo")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        started = spawns.read_text().splitlines()
+        self.assertEqual([c for c in started if "-m bus.change_class" in c], [])
+        self.assertEqual(len([c for c in started if "-m bus.risk_line" in c]), 1, started)
+        text = self.body.read_text()
+        self.assertIn("Class: logic", text)
+        self.assertIn("Risk: app-code, one-way door, blast radius repo", text)
+        edits = [c for c in self.calls() if c.startswith("gh pr edit")]
+        for label in ("class:logic", "tier:app-code"):
+            self.assertTrue(any("--add-label " + label in c for c in edits), edits)
 
     def test_a_lane_that_says_nothing_about_risk_reads_door_unstated(self):
         self.drop_brief()
@@ -4295,6 +4390,31 @@ exec /usr/bin/git "$@"
                  "purchase more credits or try again at 10:28 AM.")
         kind, _, _ = self.classified("\n".join(["working", limit]), limit, status=0)
         self.assertEqual(kind, "limit")
+
+    def test_a_timeout_ignores_limit_phrases_only_in_the_run_body(self):
+        tail = "agent timed out"
+        for body in ("provider usage limit reached",
+                     "Copilot monthly usage limit reached"):
+            with self.subTest(body=body):
+                kind, retry_at, credit = self.classified(
+                    "\n".join([body, tail]), tail, status=124)
+                self.assertEqual((kind, retry_at, credit), ("transient", 0, "none"))
+
+    def test_a_timeout_keeps_a_provider_limit_line_in_the_tail(self):
+        tail = "HTTP 429 Too Many Requests: provider usage limit reached"
+        kind, retry_at, _ = self.classified(
+            "the repo documents monthly limits\n" + tail, tail, status=124)
+        self.assertEqual(kind, "limit")
+        self.assertGreater(retry_at, int(time.time()))
+
+    def test_a_timeout_or_signal_ignores_model_gone_text_only_in_the_run_body(self):
+        tail = "agent stopped before its final answer"
+        body = "ProviderModelNotFoundError: Model not found"
+        for status in (124, 143):
+            with self.subTest(status=status):
+                kind, retry_at, credit = self.classified(
+                    "\n".join([body, tail]), tail, status=status)
+                self.assertEqual((kind, retry_at, credit), ("transient", 0, "none"))
 
     def test_a_stated_reset_time_wins_over_a_credit_pattern(self):
         limit = ("ERROR: You've hit your usage limit. Upgrade to Pro, visit the usage page to "
@@ -8946,6 +9066,34 @@ exit %d
         agent_at = next(i for i, c in enumerate(calls) if c.startswith("codex exec"))
         self.assertIn("uv cache prune cache=%s" % cache, calls[agent_at:])
         self.assertEqual(list((self.loom / "run" / "uv-shared" / "repos").iterdir()), [cache.parent])
+
+    @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
+    def test_a_claude_agents_uv_writes_land_in_its_repos_bounded_cache(self):
+        # The claude agent is unsandboxed with the lane's real home, so its
+        # installs filled ~/.cache. It now writes the repo's shared cache,
+        # which the bound after the final check prunes, and its other caches
+        # go to the per-run agent home, never to HOME.
+        _, contract = self.uv_check()
+        self.contract_repo(contract)
+        inbox = self.loom / "briefs" / "claude"
+        inbox.mkdir(parents=True)
+        (inbox / "T042-fix-the-thing.md").write_text(BRIEF.replace("Lane: codex", "Lane: claude"))
+        self.write_tool(self.bin / "uv", '#!/bin/sh\nprintf "uv %s cache=%s\\n" "$*" "$UV_CACHE_DIR" >> "$FAKE_LOG"\n')
+        self.write_tool(self.bin / "claude", FAKE_AGENT.replace("cat > /dev/null\n", (
+            "cat > /dev/null\n"
+            'printf "claude-env cache=%s python=%s xdg=%s home=%s\\n" "${UV_CACHE_DIR:-unset}" '
+            '"${UV_PYTHON_INSTALL_DIR:-unset}" "${XDG_CACHE_HOME:-unset}" "$HOME" >> "$FAKE_LOG"\n'
+            ': "${UV_CACHE_DIR:?missing uv cache}"\n'
+            'echo built > "$UV_CACHE_DIR/agent-wheel"\n'), 1))
+        result = self.run_contract_lane(lane="claude", LOOM_CHECK_UV_CACHE_MB="0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cache = self.loom / "run" / "uv-shared" / "repos" / "example_repo" / "cache"
+        calls = self.calls()
+        self.assertIn("claude-env cache=%s python=unset xdg=%s home=%s"
+                      % (cache, self.loom / "run" / "claude-home" / "cache", self.home), calls)
+        self.assertEqual((cache / "agent-wheel").read_text(), "built\n")
+        agent_at = next(i for i, c in enumerate(calls) if c.startswith("claude "))
+        self.assertIn("uv cache prune cache=%s" % cache, calls[agent_at:])
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_codex_agent_runs_uv_offline_from_its_repos_check_cache(self):

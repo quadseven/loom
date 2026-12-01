@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from bus import handoff, journal, journal_check  # noqa: E402
 from bus.github import GitHub  # noqa: E402
+from unstamped import bare
 
 REPO = "example-owner/example-repo"
 M = journal.JOURNAL_MARKER
@@ -26,7 +27,7 @@ class Fake:
 
     def __call__(self, method, url, headers, body):
         path = url.split("api.github.com", 1)[-1]
-        self.calls.append((method, path, json.loads(body) if body else None))
+        self.calls.append((method, path, bare(json.loads(body)) if body else None))
         if method == "GET" and path == "/user":
             return 200, {}, json.dumps({"login": "me"}).encode()
         if method == "GET":

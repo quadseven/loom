@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from bus import claimed, evidence_close, station  # noqa: E402
 from bus.github import GitHub  # noqa: E402
 from shadow_env import setUpModule, tearDownModule  # noqa: E402,F401
+from unstamped import bare
 
 REPO = "example-owner/example-repo"
 MERGE_SHA = "a1" * 20
@@ -90,7 +91,7 @@ class FakeGitHub:
 
     def __call__(self, method, url, headers, body):
         parts = urlsplit(url)
-        data = json.loads(body) if body else None
+        data = bare(json.loads(body)) if body else None
         if method == "POST" and parts.path == "/graphql" and "timelineItems" in data["query"]:
             page = {"nodes": [], "pageInfo": {"hasNextPage": False}}
             return reply(200, {"data": {"repository": {"issue": {"timelineItems": page}}}})

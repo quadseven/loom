@@ -599,11 +599,19 @@ work_note() {
 # removal commit on top so the push stays fast-forward. Names each file
 # dropped on stdout and sets DROPPED_FILES and DROPPED_SCRATCH_FILES.
 drop_agent_files() {
-  local probes scratch dropped f stamp
+  local found probes scratch dropped f stamp
   DROPPED_FILES=""
   DROPPED_SCRATCH_FILES=""
-  probes="$(PYTHONPATH="$REPO_ROOT" python3 -B -m bus.probe_drop "$TREE" "$BASE" HEAD 2>/dev/null)" || return 1
-  scratch="$(PYTHONPATH="$REPO_ROOT" python3 -B -m bus.scope_check --scratch "$TREE" "$BASE" HEAD "$BRIEF" ${FIX_UPSTREAM:+"$FIX_UPSTREAM"})" || return 1
+  SCOPE_SEEN_HEAD=""
+  # One process lists both kinds (#3662): probe:<path>, then scratch:<path>,
+  # then head:<sha> and the scope check's stray:<path> lines for that commit,
+  # which check_scope reuses while HEAD is still that commit.
+  found="$(PYTHONPATH="$REPO_ROOT" python3 -B -m bus.scope_check --drop "$TREE" "$BASE" HEAD "$BRIEF" ${FIX_UPSTREAM:+"$FIX_UPSTREAM"})" || return 1
+  probes="$(printf '%s\n' "$found" | sed -n 's/^probe://p')"
+  scratch="$(printf '%s\n' "$found" | sed -n 's/^scratch://p')"
+  SCOPE_SEEN_STRAY="$(printf '%s\n' "$found" | sed -n 's/^stray://p')"
+  SCOPE_SEEN_HEAD="$(printf '%s\n' "$found" | sed -n 's/^head://p')"
+  SCOPE_SEEN_ARGS="$BASE ${FIX_UPSTREAM:-} $BRIEF"
   dropped="$(printf '%s\n%s\n' "$probes" "$scratch" | sed '/^$/d' | sort -u)"
   [ -n "$dropped" ] || return 0
   stamp="$(date -u +%FT%TZ)"
@@ -637,7 +645,21 @@ EOF
 # (bus/scope_check.py). A fix round that merged the default branch passes
 # that branch, so files the merge brought in are never stray. Returns 1 when
 # the check could not run, so a broken check never reads as a clean one.
+# The first check after drop_agent_files reuses that process's answer when
+# HEAD is still the commit it read and the base, merged branch and brief
+# are the same (#3662), so a run that drops nothing starts one Python process
+# for both.
+SCOPE_SEEN_HEAD=""
+SCOPE_SEEN_STRAY=""
+SCOPE_SEEN_ARGS=""
 check_scope() {
+  local seen="$SCOPE_SEEN_HEAD" head
+  SCOPE_SEEN_HEAD=""
+  if [ -n "$seen" ] && [ "$BASE ${FIX_UPSTREAM:-} $1" = "$SCOPE_SEEN_ARGS" ] &&
+     head="$(safe_git rev-parse --verify HEAD)" && [ "$head" = "$seen" ]; then
+    STRAY_FILES="$SCOPE_SEEN_STRAY"
+    return 0
+  fi
   STRAY_FILES="$(timeout "$NET_TIMEOUT" env PYTHONPATH="$REPO_ROOT" python3 -B -m bus.scope_check "$TREE" "$BASE" HEAD "$1" ${FIX_UPSTREAM:+"$FIX_UPSTREAM"})"
 }
 
@@ -703,14 +725,14 @@ stray_list() {
 # directory: a lane sandbox denies that one, and a failed mktemp handed cp
 # an empty target, which macOS cp takes as the working directory.
 prepare_intent() {
-  local brief="$1" dir files_tmp sens_tmp sum_tmp what_tmp full_tmp raw_tmp intent_tmp out risked
+  local brief="$1" dir files_tmp sens_tmp sum_tmp what_tmp full_tmp raw_tmp out rest
   INTENT_CLASS="logic"
   INTENT_TIER=""
   INTENT_TEXT=""
   dir="$(mktemp -d "$LOOM_HOME/run/$SLOT-intent.XXXXXX")" ||
     { echo "intent: could not make a scratch directory; class stays $INTENT_CLASS" >&2; return 0; }
   files_tmp="$dir/files" sens_tmp="$dir/sensitive" sum_tmp="$dir/summary" what_tmp="$dir/what"
-  full_tmp="$dir/full" raw_tmp="$dir/raw" intent_tmp="$dir/intent"
+  full_tmp="$dir/full" raw_tmp="$dir/raw"
   safe_git diff --name-only "$BASE" HEAD 2>/dev/null | sed '/^[[:space:]]*$/d' > "$files_tmp"
   safe_git cat-file blob "$BASE:$SENSITIVE_FILE" 2>/dev/null > "$sens_tmp"
   # Only the change lines before the summary's first heading: its
@@ -724,20 +746,27 @@ prepare_intent() {
   fi
   section What "$brief" > "$what_tmp" 2>/dev/null
   safe_git -c core.quotePath=false diff --raw -M "$BASE" HEAD 2>/dev/null > "$raw_tmp"
-  out="$(PYTHONPATH="$REPO_ROOT" python3 -B -m bus.change_class --files "$files_tmp" --sensitive "$sens_tmp" --summary "$sum_tmp" --what "$what_tmp" 2>/dev/null)"
-  [ -n "$out" ] || { rm -rf "$dir"; return 0; }
-  INTENT_CLASS="$(printf '%s' "$out" | tail -1 | sed 's/^class://')"
+  # One process classifies the change and reads its Risk (#3662): it prints
+  # class:<name>, the tier label (blank when the Risk read failed) and the
+  # Intent section. A failed Risk read costs the line and the label, never the
+  # pull request.
+  out="$(PYTHONPATH="$REPO_ROOT" python3 -B -m bus.risk_line --repo "$REPO" --files "$files_tmp" \
+    --sensitive "$sens_tmp" --changes "$sum_tmp" --what "$what_tmp" --raw "$raw_tmp" \
+    --summary "$full_tmp" --brief "$brief" 2>> "$LOG")" || out=""
+  rm -rf "$dir"
+  case "$out" in class:*$'\n'*$'\n'*) ;; *) return 0 ;; esac
+  INTENT_CLASS="${out%%$'\n'*}"
+  INTENT_CLASS="${INTENT_CLASS#class:}"
   case "$INTENT_CLASS" in sensitive|logic|tests|docs) ;;
     *) INTENT_CLASS="logic" ;;
   esac
-  INTENT_TEXT="$(printf '%s' "$out" | sed '$d')"
-  # A failed Risk read costs the line and the label, never the pull request.
-  printf '%s\n' "$INTENT_TEXT" > "$intent_tmp"
-  risked="$(PYTHONPATH="$REPO_ROOT" python3 -B -m bus.risk_line --repo "$REPO" --class "$INTENT_CLASS" --intent "$intent_tmp" --raw "$raw_tmp" --summary "$full_tmp" --brief "$brief" 2>/dev/null)" || risked=""
-  rm -rf "$dir"
-  [ -n "$risked" ] || { echo "intent: no Risk line; the pull request opens without it" >&2; return 0; }
-  INTENT_TIER="$(printf '%s' "$risked" | tail -1)"
-  INTENT_TEXT="$(printf '%s' "$risked" | sed '$d')"
+  rest="${out#*$'\n'}"
+  INTENT_TIER="${rest%%$'\n'*}"
+  INTENT_TEXT="${rest#*$'\n'}"
+  case "$INTENT_TIER" in tier:?*) ;;
+    *) INTENT_TIER=""
+       echo "intent: no Risk line; the pull request opens without it" >&2 ;;
+  esac
 }
 
 # The verified bugs section of the lane's summary, as "## Bugs discovered"
@@ -757,14 +786,9 @@ bugs_part() {
 }
 
 pr_body() {
-  local size issue refs="" criteria ops bugs why summary
+  local size issue refs="" criteria parts ops bugs why summary
   issue="$(field Issue "$1" || true)"
   [[ "$issue" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#[0-9]+$ ]] && refs="$(printf '\nRefs %s' "$issue")"
-  # The size as the review bot's letter (Medium -> M), so its plan check
-  # passes whatever word the brief used; an unknown size is kept as written.
-  # bus.hunt_plan reads a ## Size section or an inline "Size: S" line.
-  size="$(PYTHONPATH="$REPO_ROOT" python3 -B -m bus.hunt_plan brief-size "$1" 2>/dev/null ||
-    section Size "$1" | head -1 | awk '{print $1}' | tr -d ':')"
   local validated=""
   [ -n "$HAS_CONTRACT" ] && validated="$(printf '\nValidation: %s (%s).' "$(validation_summary)" "$CONTRACT_FILE")"
   [ -n "$INTENT_TEXT" ] || prepare_intent "$1"
@@ -774,12 +798,14 @@ pr_body() {
   criteria="$(criteria_section "$WORKDIR/$TICKET.summary.md" 2>/dev/null)"
   [ -n "$criteria" ] || criteria="$(criteria_section "$TREE/$SUMMARY_FILE" 2>/dev/null)"
   [ -n "$criteria" ] || criteria="$(criteria_section "$1")"
-  criteria="$(printf '%s\n' "$criteria" | PYTHONPATH="$REPO_ROOT" python3 -B -c '
-import sys
-from bus.pr_repair import build_checklist
-with open(sys.argv[1], encoding="utf-8") as brief:
-    print(build_checklist(brief.read(), sys.stdin.read().rstrip("\n")))
-' "$1" 2>> "$LOG")" || return 1
+  # One process (#3662) prints the size as the review bot's letter (Medium
+  # -> M), so its plan check passes whatever word the brief used (an unknown
+  # size is kept as written; bus.hunt_plan reads a ## Size section or an
+  # inline "Size: S" line), then the checklist with each deferred live
+  # criterion in the ticket's wording.
+  parts="$(printf '%s\n' "$criteria" | PYTHONPATH="$REPO_ROOT" python3 -B -m bus.pr_repair body-parts "$1" 2>> "$LOG")" || return 1
+  size="${parts%%$'\n'*}"
+  case "$parts" in *$'\n'*) criteria="${parts#*$'\n'}" ;; *) criteria="" ;; esac
   # The lane's own word on operator steps, else the ticket's; a body with
   # neither says so, and the factory's keyword backstop still reads both.
   ops="$(section "$OPERATOR_SECTION" "$WORKDIR/$TICKET.summary.md" 2>/dev/null)"
@@ -5111,8 +5137,17 @@ markers_left() {
 agent_uv_cache() {
   local key
   AGENT_UV_DIR="" AGENT_UV_PYTHON=""
-  [ "$LANE" = codex ] && [ -n "$HAS_CONTRACT" ] || return 0
+  case "$LANE" in codex|claude) ;; *) return 0 ;; esac
+  [ -n "$HAS_CONTRACT" ] || return 0
   key="$(check_uv_key)" || return 0
+  # A Claude agent has the network and runs unsandboxed: it gets the repo's
+  # cache directory (created if no check made it yet), so what its uv writes
+  # lands under the bound. Never the managed Pythons, which it could write.
+  if [ "$LANE" = claude ]; then
+    mkdir -p "$CHECK_UV_DIR/repos/$key/cache" 2> /dev/null || return 0
+    AGENT_UV_DIR="$CHECK_UV_DIR/repos/$key"
+    return 0
+  fi
   [ -n "$(ls -A "$CHECK_UV_DIR/repos/$key/cache" 2> /dev/null)" ] || return 0
   AGENT_UV_DIR="$CHECK_UV_DIR/repos/$key" AGENT_UV_PYTHON="$CHECK_UV_DIR/python"
 }

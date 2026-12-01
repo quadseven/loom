@@ -29,7 +29,7 @@ from bus import bench as bench_lib
 from bus import labels as bus_labels
 from bus import tickets as bus_tickets
 from bus import metrics as bus_metrics
-from bus import scorecard
+from bus import lane_table, scorecard
 from bus.naming import strip_kind
 from bus.transcripts import COVERAGE_PATH
 
@@ -925,6 +925,7 @@ def _needs_you(document, state, *, source_missing=False, who=""):
         out.append('<p class="card">Backlog source unavailable: Hunt\'s items are not shown.</p>')
     out.append(needs_you_view.goal_caps_section(getattr(state, "goal_caps", None), time.time()))
     out.append(needs_you_view.brain_holds_section(getattr(state, "brain_holds", None), time.time()))
+    out.append(needs_you_view.ready_waits_section(getattr(state, "brain_holds", None), time.time()))
     out.append(cards)
     if not who:
         out.append(_backlog_asks(document, found, repos))
@@ -1977,7 +1978,16 @@ def _lane_view_data(payload, tickets, state=None):
         scoreboard = views.build_scoreboard(_scoreboard_rows(prs, tickets))
     return {"lanes": lanes, "scoreboard": scoreboard,
             "anthropic_share": _anthropic_share(payload),
-            "scorecard": _scorecard_rows(payload.get("lanes", []))}
+            "scorecard": _scorecard_rows(payload.get("lanes", [])),
+            "lane_table": _lane_table_rows(payload.get("lanes", []))}
+
+
+def _lane_table_rows(comments):
+    """The lane table (bus/lane_table.py) from the newest lane status
+    comment; empty for a comment written before the table existed."""
+    status_comments = [c for c in comments if str(c.get("body") or "").startswith(views.LANES_MARKER)]
+    latest = max(status_comments, key=lambda c: str(c.get("created_at") or ""), default=None)
+    return lane_table.parse_rows(latest.get("body") if latest else "")
 
 
 def _scorecard_rows(comments):

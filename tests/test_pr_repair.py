@@ -460,6 +460,37 @@ class PreviewTest(unittest.TestCase):
             edit.assert_not_called()
 
 
+class BodyPartsTest(unittest.TestCase):
+    """`body-parts`: the runner's size and checklist from one Python start
+    (#3662), in place of bus.hunt_plan brief-size then a build_checklist
+    script."""
+
+    def run_parts(self, brief_text, checklist):
+        with tempfile.TemporaryDirectory() as tmp:
+            brief = Path(tmp) / "brief.md"
+            brief.write_text(brief_text)
+            out = io.StringIO()
+            with mock.patch.object(sys, "stdin", io.StringIO(checklist)), \
+                    contextlib.redirect_stdout(out):
+                code = pr_repair.main(["body-parts", str(brief)])
+        return code, out.getvalue()
+
+    def test_prints_the_size_letter_then_the_checklist_with_live_criteria_deferred(self):
+        live = "Live: The page shows the corrected total."
+        brief = (BRIEF.split("## Acceptance criteria\n", 1)[0]
+                 + "## Acceptance criteria\n- [ ] %s\n- [ ] A test or a ledger row shows it\n\n"
+                 "## Size\nMedium: two files.\n" % live)
+        code, out = self.run_parts(brief, "- [x] %s\n- [x] A test or a ledger row shows it\n" % live)
+        self.assertEqual(code, 0)
+        self.assertEqual(out.split("\n"), [
+            "M", "- [ ] %s; not built: checked after merge" % live,
+            "- [x] A test or a ledger row shows it", ""])
+
+    def test_a_brief_with_no_size_and_no_checklist_prints_blank_lines(self):
+        code, out = self.run_parts("# T1: A plain ticket.\n", "")
+        self.assertEqual((code, out), (0, "\n\n"))
+
+
 if __name__ == "__main__":
     unittest.main()
 

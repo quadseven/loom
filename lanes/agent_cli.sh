@@ -95,9 +95,11 @@ claude_lane_print() {
     # after it, the CLI read the brief as a tool name and exited with no
     # prompt on every run.
     printf '%s' "$brief" | CLAUDE_CODE_OAUTH_TOKEN="$(cat "$auth")" timeout "$AGENT_TIMEOUT" \
+      env ${CLAUDE_LANE_ENV[@]+"${CLAUDE_LANE_ENV[@]}"} \
       claude -p --model "$MODEL" --permission-mode acceptEdits --allowedTools Bash "$@"
   else
-    timeout "$AGENT_TIMEOUT" claude -p --model "$MODEL" "$@" "$brief" < /dev/null
+    timeout "$AGENT_TIMEOUT" env ${CLAUDE_LANE_ENV[@]+"${CLAUDE_LANE_ENV[@]}"} \
+      claude -p --model "$MODEL" "$@" "$brief" < /dev/null
   fi
 }
 
@@ -130,6 +132,22 @@ agent_cli() {
     uv_env=("UV_CACHE_DIR=$AGENT_UV_DIR/cache" "UV_PYTHON_INSTALL_DIR=$AGENT_UV_PYTHON"
             UV_OFFLINE=1 UV_MANAGED_PYTHON=1 UV_PYTHON_DOWNLOADS=never PIP_NO_INDEX=1)
     uv_dir=(--add-dir "$AGENT_UV_DIR/cache")
+  fi
+  CLAUDE_LANE_ENV=()
+  if [ "$1:$2" = claude:lane ]; then
+    # The Claude agent runs unsandboxed with the lane's real home, so its
+    # package installs and tool downloads grew ~/.cache and ~/.local without
+    # bound. Give its uv this repo's size-capped shared cache (the one
+    # bound_check_uv_cache prunes, as for codex) and send every other cache
+    # to a folder in the per-run agent home, which drop_run_scratch removes.
+    # Never the managed Pythons: this agent can write wherever it likes, and
+    # the runner relies on that directory being read-only to agents. HOME and
+    # ~/.claude are left alone, so the lane's sign-in keeps working.
+    [ -z "${AGENT_UV_DIR:-}" ] || CLAUDE_LANE_ENV+=("UV_CACHE_DIR=$AGENT_UV_DIR/cache")
+    if [ -n "${AGENT_HOME:-}" ]; then
+      rm -rf "$AGENT_HOME/cache" && mkdir -p "$AGENT_HOME/cache" &&
+        CLAUDE_LANE_ENV+=("XDG_CACHE_HOME=$AGENT_HOME/cache")
+    fi
   fi
   case "$1:$2" in
     claude:lane) claude_lane_cli "$3" ;;
@@ -279,8 +297,9 @@ if not done:
 # exit status $1 and output $2, where $3 is "edited" when the agent changed
 # the tree. $2 is the run's whole output (from LOG_START in the lane runner,
 # log_start in the brain) and $4 is the short tail (its last five non-blank
-# lines); the limit and credit patterns match $2 while auth and transient
-# match $4. On limit also sets RETRY_AT, and STATED_RETRY_AT when the provider
+# lines); limit patterns use the whole output for ordinary failures and the
+# tail for clean exits, timeouts and signals. Auth and transient patterns use
+# the tail. On limit also sets RETRY_AT, and STATED_RETRY_AT when the provider
 # gives a reset time or duration. A key the provider will not take is
 # auth: no retry and no attempt can fix it, so the runner takes its lanes
 # offline until the operator renews it. A crash before any edit, a timeout,
@@ -306,12 +325,13 @@ next_utc_month() {
 classify_failure() {
   local status="$1" whole="$2" edited="$3" now n tail cap stated monthly=0 seen
   tail="${4:-$whole}"
-  # A run that exited 0 wrote its answer: a limit phrase earlier in its
-  # output came from a file or test it read (a Makefile echoing "Rate-limiting
-  # wrapper deployed", a test named test_..._rate_limited parked two codex
-  # lanes until midnight, 2026-10-25), so only what its CLI said last counts.
+  # A clean exit wrote its answer; a timeout or signal stopped the run before
+  # an answer. Earlier output can be text the agent read, so these endings use
+  # only the final lines as provider-limit evidence.
   seen="$whole"
-  [ "$status" -eq 0 ] && seen="$tail"
+  if [ "$status" -eq 0 ] || [ "$status" -eq 124 ] || [ "$status" -gt 128 ]; then
+    seen="$tail"
+  fi
   FAIL_CLASS=work RETRY_AT="" STATED_RETRY_AT="" OUT_OF_CREDIT="" FAIL_REASON=""
   now="$(date +%s)"
   shopt -s nocasematch
@@ -326,7 +346,7 @@ classify_failure() {
   elif [ "$status" -ne 0 ] && [[ "$tail" =~ $CLI_BACKGROUND_WAIT_RE ]] &&
        [[ "$tail" =~ $CLI_INTERRUPTED_RE ]]; then
     FAIL_CLASS=transient FAIL_REASON="the agent CLI was interrupted while it waited on a background task after its root agent went idle"
-  elif [[ "$whole" =~ $MODEL_GONE_RE ]]; then
+  elif [[ "$seen" =~ $MODEL_GONE_RE ]]; then
     FAIL_CLASS=limit RETRY_AT=$((now + LIMIT_WAIT))
   elif [ "${LANE:-}" = copilot ] && [[ "$tail" =~ $COPILOT_ALLOWANCE_RE ]]; then
     FAIL_CLASS=limit RETRY_AT="$(next_utc_month)"
@@ -335,19 +355,19 @@ classify_failure() {
     # A reset time or duration the provider states wins: codex's five-hour
     # limit says "purchase more credits or try again at 10:28 AM", agy's
     # "Resets in 87h14m1s" (2026-10-21).
-    if stated="$(stated_reset "$whole")" && [ -n "$stated" ]; then
+    if stated="$(stated_reset "$seen")" && [ -n "$stated" ]; then
       RETRY_AT="$stated" cap=$RESET_WAIT_MAX
-    elif [[ "$whole" =~ $OUT_OF_CREDIT_RE ]] || [[ "$tail" =~ $CREDIT_CODE_RE ]]; then
+    elif [[ "$seen" =~ $OUT_OF_CREDIT_RE ]] || [[ "$tail" =~ $CREDIT_CODE_RE ]]; then
       OUT_OF_CREDIT=1 RETRY_AT=$((now + LIMIT_WAIT_MAX))
-    elif [[ "$whole" =~ $EPOCH_RE ]]; then
+    elif [[ "$seen" =~ $EPOCH_RE ]]; then
       RETRY_AT="${BASH_REMATCH[2]}" stated="${BASH_REMATCH[2]}"
-    elif [[ "$whole" =~ $AFTER_RE ]]; then
+    elif [[ "$seen" =~ $AFTER_RE ]]; then
       n="${BASH_REMATCH[2]}"
       case "${BASH_REMATCH[3]}" in h*) n=$((n * 3600)) ;; m*) n=$((n * 60)) ;; esac
       RETRY_AT=$((now + n)) stated=$((now + n))
-    elif [[ "$whole" =~ $DAILY_RE ]]; then
+    elif [[ "$seen" =~ $DAILY_RE ]]; then
       RETRY_AT=$((now - now % 86400 + 86400))
-    elif [[ "$whole" =~ $MONTHLY_RE ]]; then
+    elif [[ "$seen" =~ $MONTHLY_RE ]]; then
       monthly=1
       RETRY_AT="$(next_utc_month)"
     fi

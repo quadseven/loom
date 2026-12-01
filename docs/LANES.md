@@ -421,6 +421,15 @@ unset variables.
   `LOOM_CHECK_UV_CACHE_MB` (default 8192) gets `uv cache prune`, then
   `uv cache clean` if it is still over; with no uv on the runner it is
   removed without following links. The managed Pythons are not counted.
+- A claude lane agent runs unsandboxed with the lane's real home, so its
+  caches are kept in two places. Its uv gets the repo's `cache` directory
+  above (`UV_CACHE_DIR`), which the same bound prunes; it gets no
+  `UV_PYTHON_INSTALL_DIR`, because it could write the managed Pythons that
+  agents must only read, and it keeps network access (no `UV_OFFLINE`). Its
+  other caches go to `XDG_CACHE_HOME=<agent home>/cache`, made fresh each
+  run inside the per-run agent home that `LOOM_DROP_TREES=1` removes. `HOME`
+  and `~/.claude` are not moved, so the lane's sign-in is unaffected. A repo
+  with no contract has no shared cache to give, so only the XDG cache applies.
 - Before claiming a ticket for a local lane, the station checks the same
   host load limits as lane checks. A high reading leaves the ticket for
   the next station pass. The local runner checks before preparing a brief
@@ -2414,12 +2423,13 @@ cannot query the viewer or any other local service.
   for days (the provider's `Retry-After` was never read, so every limit fell
   back to a week) and the lane-held invariant fired while 33 tickets of the
   tier waited.
-- A run killed with SIGTERM (exit 143) is a `[transient]` ending, never a
-  `[limit]`: a limit phrase in its output came from what it read, so it writes
-  no provider limit and no hold. Only the runner's own watchdog, which kills a
-  run after the provider's limit line, holds the lane. A codex run killed this
-  way had read about a monthly limit and held the lane until the next month
-  (loom#2683).
+- A run that times out (exit 124) or is stopped by a signal does not become a
+  provider limit just because an earlier line mentions one: limit classification
+  uses only the final output tail for those endings. Exit 124 still holds the
+  lane when the tail contains a provider-limit line; SIGTERM (exit 143) is
+  transient unless the runner's watchdog recorded the limit. A codex run killed
+  by SIGTERM had read about a monthly limit and held the lane until the next
+  month (loom#2683).
 - Go and Zen slots pick each run's model (`bus/model_pick.py`). The picker
   reads the live Go and Zen lists and models.dev, the catalogue the CLI reads,
   drops what is deprecated or paused, probes each candidate, and takes the first

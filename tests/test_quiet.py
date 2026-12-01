@@ -24,6 +24,7 @@ from bus import __main__ as cli  # noqa: E402
 from bus import brain, handoff, journal, metrics, quiet  # noqa: E402
 from bus.github import GitHub  # noqa: E402
 import sub_issue_graphql  # noqa: E402
+from unstamped import bare
 
 REPO = "example-owner/example-repo"
 GOAL = 3
@@ -67,7 +68,7 @@ class GoalHome:
         parts = urlsplit(url)
         path, query = parts.path, parse_qs(parts.query)
         if method == "POST" and path == "/graphql":
-            asked = json.loads(body or b"{}").get("query", "")
+            asked = bare(json.loads(body or b"{}")).get("query", "")
             if sub_issue_graphql.asks(asked):
                 return reply(200, sub_issue_graphql.answer(
                     asked, lambda n: self.children if n == GOAL else []))
@@ -84,7 +85,7 @@ class GoalHome:
             return reply(200, [self.goal()] + self.issues)
         if path == "/repos/%s/issues/%d/comments" % (REPO, GOAL):
             if method == "POST":
-                self.posts.append(json.loads(body)["body"])
+                self.posts.append(bare(json.loads(body))["body"])
                 return reply(201, {"id": 999})
             since = (query.get("since") or [""])[0]
             return reply(200, [c for c in self.comments
@@ -92,7 +93,7 @@ class GoalHome:
         if path == "/repos/%s/issues/%d/sub_issues" % (REPO, GOAL):
             return reply(200, self.children)
         if method == "PATCH" and path.startswith("/repos/%s/issues/comments/" % REPO):
-            self.edits.append((int(path.rsplit("/", 1)[1]), json.loads(body)["body"]))
+            self.edits.append((int(path.rsplit("/", 1)[1]), bare(json.loads(body))["body"]))
             return reply(200, {})
         if method == "GET":
             return reply(200, [])

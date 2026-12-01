@@ -48,5 +48,27 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(ask_block.line("r#1", block), "r#1: Buy it? Recommend: Yes.")
 
 
+class StaleTest(unittest.TestCase):
+    """A block older than STALE_SECONDS no longer vets its ask (loom#3785)."""
+
+    def block(self, at):
+        return ask_block.Block("Do it?", "Yes", "Because", False, at)
+
+    def epoch(self, stamp):
+        from datetime import datetime, timezone
+        return datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+
+    def test_fresh_block_vets(self):
+        self.assertFalse(ask_block.stale(self.block("2030-01-01T00:00:00Z"),
+                                         self.epoch("2030-01-03T00:00:00Z")))
+
+    def test_old_block_is_stale(self):
+        self.assertTrue(ask_block.stale(self.block("2030-01-01T00:00:00Z"),
+                                        self.epoch("2030-01-05T00:00:00Z")))
+
+    def test_unreadable_time_is_stale(self):
+        self.assertTrue(ask_block.stale(self.block(""), self.epoch("2030-01-01T00:00:00Z")))
+
+
 if __name__ == "__main__":
     unittest.main()

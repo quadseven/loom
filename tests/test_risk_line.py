@@ -158,3 +158,52 @@ class Body(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(lines[-1], "tier:app-code")
         self.assertIn("Risk: app-code, one-way door, blast radius repo", lines)
+
+
+class ClassifyAndRisk(unittest.TestCase):
+    """`--files` mode: the runner's one process for the class and the Risk
+    line (#3662), in place of bus.change_class then this module."""
+
+    def run_cli(self, *extra, files="migrations/1.sql\n", diff=None):
+        import contextlib
+        import io
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            def put(name, text):
+                path = Path(tmp) / name
+                path.write_text(text)
+                return str(path)
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = risk_line.main([
+                    "--repo", REPO, "--files", put("f", files), "--sensitive", put("g", ""),
+                    "--changes", put("c", "Add the column\n"), "--what", put("w", "Add it\n"),
+                    "--raw", put("r", raw(("A", "migrations/1.sql")) if diff is None else diff),
+                    "--summary", put("s", LANE_TWO_WAY), "--brief", put("b", ""), *extra])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_prints_the_class_then_the_label_then_the_intent_with_its_risk(self):
+        from bus import change_class
+        code, out, _ = self.run_cli()
+        self.assertEqual(code, 0)
+        lines = out.rstrip("\n").split("\n")
+        self.assertEqual(lines[:2], ["class:logic", "tier:app-code"])
+        intent = change_class.render_intent("logic", ["Add the column"], {"logic": 1})
+        self.assertEqual("\n".join(lines[2:]), risk_line.with_risk(
+            intent, "Risk: app-code, one-way door, blast radius repo"))
+
+    def test_a_failed_risk_read_keeps_the_class_and_intent_with_a_blank_label(self):
+        from unittest import mock
+        with mock.patch.object(risk_line, "compute", side_effect=ValueError("bad diff")):
+            code, out, err = self.run_cli()
+        self.assertEqual(code, 0)
+        lines = out.rstrip("\n").split("\n")
+        self.assertEqual(lines[:3], ["class:logic", "", "## Intent"])
+        self.assertNotIn("Risk:", out)
+        self.assertIn("no Risk line: ValueError: bad diff", err)
+
+    def test_without_files_the_class_and_intent_are_required(self):
+        import contextlib
+        import io
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            risk_line.main(["--repo", REPO, "--raw", "/nonexistent"])
