@@ -3098,14 +3098,14 @@ What changes in a pod:
 - A per-run memory cap, on every lane: while the agent runs, the runner
   sums the resident memory of the agent's whole process tree (the agent CLI
   and every command it starts) every `LOOM_AGENT_MEM_POLL` seconds (default
-  2). Over the cap, it stops every process group in that tree and parks the
+  1). Over the cap, it stops every process group in that tree and parks the
   brief as `transient`, with the reason ("the agent's processes held N MB,
   over the M MB per-run memory cap") in the lane log, the outcome note and
   the ticket's status. The other slots' agents are not in the tree and run
-  on. The cap is `LOOM_AGENT_MEM_GB` (0 turns it off); unset, it is 90
+  on. The cap is `LOOM_AGENT_MEM_GB` (0 turns it off); unset, it is 85
   percent of the container's memory limit (cgroup v2 `memory.max`) shared by
   the slots in `LOOM_POD_SLOTS`, but at least 4 GB (an agent running a repo's
-  own suite holds 3.5 to 4.1 GB) unless the 90 percent is less, and 4 GB
+  own suite holds 3.5 to 4.1 GB) unless the 85 percent is less, and 4 GB
   where there is no limit. It samples resident memory instead of
   limiting address space: the opencode CLI (a Bun binary) reserves 75 to 90
   GB of address space while resident in under 1 GB. On 2026-12-01 one

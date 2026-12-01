@@ -2995,18 +2995,18 @@ printf '%s\\n' '{json.dumps(event)}'
             return int(run.stdout.strip())
 
         limit.write_text("%d\n" % (6 * 1024 ** 3))
-        # One slot in a 6 GiB container: 90 percent of it.
-        self.assertEqual(cap(LOOM_POD_SLOTS="tinker"), 6 * 1024 * 1024 * 9 // 10)
-        # Two slots in 32 GiB: each half of 90 percent.
+        # One slot in a 6 GiB container: 85 percent of it.
+        self.assertEqual(cap(LOOM_POD_SLOTS="tinker"), 6 * 1024 * 1024 * 85 // 100)
+        # Two slots in 32 GiB: each half of 85 percent.
         limit.write_text("%d\n" % (32 * 1024 ** 3))
-        self.assertEqual(cap(LOOM_POD_SLOTS="spark spark-2"), 32 * 1024 * 1024 * 9 // 10 // 2)
-        # Four slots in 16 GiB: a quarter would be 3.6 GB, under the 4 GB
+        self.assertEqual(cap(LOOM_POD_SLOTS="spark spark-2"), 32 * 1024 * 1024 * 85 // 100 // 2)
+        # Four slots in 16 GiB: a quarter would be 3.4 GB, under the 4 GB
         # floor an agent running a repo's suite needs.
         limit.write_text("%d\n" % (16 * 1024 ** 3))
         self.assertEqual(cap(LOOM_POD_SLOTS="spark spark-2 spark-3 spark-4"), 4 * 1024 * 1024)
-        # A container smaller than the floor: 90 percent of it.
+        # A container smaller than the floor: 85 percent of it.
         limit.write_text("%d\n" % (2 * 1024 ** 3))
-        self.assertEqual(cap(LOOM_POD_SLOTS="a b"), 2 * 1024 * 1024 * 9 // 10)
+        self.assertEqual(cap(LOOM_POD_SLOTS="a b"), 2 * 1024 * 1024 * 85 // 100)
         # No container limit (a Mac lane, "max"): 4 GB.
         limit.write_text("max\n")
         self.assertEqual(cap(), 4 * 1024 * 1024)

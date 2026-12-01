@@ -5291,10 +5291,10 @@ agent_egress_watchdog() {
 
 # The per-run memory cap, in KB, for the agent's whole process tree: the
 # agent CLI and every command it starts. LOOM_AGENT_MEM_GB when set (a number
-# of GB; 0 turns the cap off). Else this container's share: 90 percent of its
+# of GB; 0 turns the cap off). Else this container's share: 85 percent of its
 # memory limit (cgroup v2 memory.max, or the file LOOM_CGROUP_MEMORY_MAX
 # names) divided by the slots in LOOM_POD_SLOTS, but never under 4 GB unless
-# the 90 percent itself is: an agent that runs a repo's own test suite holds
+# the 85 percent itself is: an agent that runs a repo's own test suite holds
 # 3.5 to 4.1 GB (a wow-overseer suite, measured 2026-12-01), and a runaway
 # stopped at 4 GB still leaves the container's other slots their room. With
 # no limit (a Mac) 4 GB.
@@ -5315,7 +5315,7 @@ agent_mem_cap_kb() {
     echo "$floor"
     return 0
   fi
-  max=$(( max * 9 / 10240 ))
+  max=$(( max * 85 / 102400 ))
   share=$(( max / slots ))
   [ "$share" -ge "$floor" ] || share="$floor"
   [ "$share" -le "$max" ] || share="$max"
@@ -5340,7 +5340,9 @@ agent_tree_rss_kb() {
 }
 
 # Run outside the sandbox, beside the agent, while the cap is on: samples the
-# agent tree's resident memory every LOOM_AGENT_MEM_POLL seconds (default 2)
+# agent tree's resident memory every LOOM_AGENT_MEM_POLL seconds (default 1:
+# a runaway grew about 100 MB a second, and the cap leaves the container
+# 15 percent)
 # and, over the cap, records why in LOCK/mem-over and kills every process
 # group in the tree. Only this run's tree is read and stopped; the other
 # slots' agents in the same container are not its descendants. An address-
@@ -5348,8 +5350,8 @@ agent_tree_rss_kb() {
 # that reserves 75 to 90 GB of address space while resident in a few hundred
 # MB, and Node and Go CLIs reserve large ranges too.
 agent_mem_watchdog() {
-  local agent="$1" cap="$2" poll="${LOOM_AGENT_MEM_POLL:-2}" rss group groups
-  [[ "$poll" =~ ^[1-9][0-9]{0,3}$ ]] || poll=2
+  local agent="$1" cap="$2" poll="${LOOM_AGENT_MEM_POLL:-1}" rss group groups
+  [[ "$poll" =~ ^[1-9][0-9]{0,3}$ ]] || poll=1
   set +m
   while kill -0 "$agent" 2> /dev/null; do
     rss="$(agent_tree_rss_kb "$agent")"
