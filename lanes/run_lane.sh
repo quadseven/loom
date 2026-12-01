@@ -245,6 +245,7 @@ if ! mkdir "$LOCK" 2>/dev/null; then
   # lock from before loom#2401 has no watchdog_pgid, and that is skipped.
   stop_orphaned_agent "$(cat "$LOCK/watchdog_pgid" 2>/dev/null || true)"
   stop_orphaned_agent "$(cat "$LOCK/egress_pgid" 2>/dev/null || true)"
+  stop_orphaned_agent "$(cat "$LOCK/mem_pgid" 2>/dev/null || true)"
   rm -rf "$LOCK"; mkdir "$LOCK" || exit 0
 fi
 echo $$ > "$LOCK/pid"
@@ -337,7 +338,23 @@ release_heavy_repo() {
   [ -z "$HEAVY_LOCK" ] || heavy_lock release "$HEAVY_LOCK"
   HEAVY_LOCK=""
 }
-trap 'release_heavy_repo; release_check_slot; drop_build_output; drop_run_scratch; drop_check_home; stop_keepalive; github_auth_cleanup; rm -rf "$LOCK"' EXIT
+# A run in progress leaves LOGDIR/<ticket>.running until its runner moves on
+# or exits. A runner that dies without its EXIT trap (SIGKILL: an
+# out-of-memory kill of a lane container takes every process in it at once)
+# leaves the marker, and the brief stays in the inbox. The next runner counts
+# that as a mid-run death in <ticket>.deaths and parks the brief at the
+# LOOM_RUN_DEATHS-th one (default 3) instead of starting it again: on
+# 2026-12-01 a runaway agent killed its container, the same briefs resumed
+# after each restart and died again, and the lane did no work for hours.
+RUN_MARKER="" RUN_MARKER_BRIEF=""
+clear_run_marker() {
+  [ -n "$RUN_MARKER" ] || return 0
+  rm -f "$RUN_MARKER.running"
+  # A brief that left the inbox is settled: its count goes with it.
+  [ -e "$RUN_MARKER_BRIEF" ] || rm -f "$RUN_MARKER.deaths"
+  RUN_MARKER="" RUN_MARKER_BRIEF=""
+}
+trap 'clear_run_marker; release_heavy_repo; release_check_slot; drop_build_output; drop_run_scratch; drop_check_home; stop_keepalive; github_auth_cleanup; rm -rf "$LOCK"' EXIT
 
 AGENT_TIMEOUT="${LOOM_AGENT_TIMEOUT:-3600}"
 NET_TIMEOUT="${LOOM_NET_TIMEOUT:-120}"
@@ -5272,6 +5289,85 @@ agent_egress_watchdog() {
   done
 }
 
+# The per-run memory cap, in KB, for the agent's whole process tree: the
+# agent CLI and every command it starts. LOOM_AGENT_MEM_GB when set (a number
+# of GB; 0 turns the cap off). Else this container's share: 90 percent of its
+# memory limit (cgroup v2 memory.max, or the file LOOM_CGROUP_MEMORY_MAX
+# names) divided by the slots in LOOM_POD_SLOTS, but never under 4 GB unless
+# the 90 percent itself is: an agent that runs a repo's own test suite holds
+# 3.5 to 4.1 GB (a wow-overseer suite, measured 2026-12-01), and a runaway
+# stopped at 4 GB still leaves the container's other slots their room. With
+# no limit (a Mac) 4 GB.
+agent_mem_cap_kb() {
+  local gb="${LOOM_AGENT_MEM_GB:-}" max slots share floor=$((4 * 1048576))
+  if [ -n "$gb" ] && ! [[ "$gb" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    echo "LOOM_AGENT_MEM_GB=$gb is not a number of GB; using the default cap" >&2
+    gb=""
+  fi
+  if [ -n "$gb" ]; then
+    awk -v g="$gb" 'BEGIN { printf "%d\n", g * 1048576 }'
+    return 0
+  fi
+  max="$(cat "${LOOM_CGROUP_MEMORY_MAX:-/sys/fs/cgroup/memory.max}" 2> /dev/null)"
+  slots="$(printf '%s\n' "${LOOM_POD_SLOTS:-}" | wc -w | tr -d ' ')"
+  [[ "$slots" =~ ^[1-9][0-9]*$ ]] || slots=1
+  if ! [[ "$max" =~ ^[0-9]+$ ]]; then
+    echo "$floor"
+    return 0
+  fi
+  max=$(( max * 9 / 10240 ))
+  share=$(( max / slots ))
+  [ "$share" -ge "$floor" ] || share="$floor"
+  [ "$share" -le "$max" ] || share="$max"
+  echo "$share"
+}
+
+# The resident memory, in KB, of pid $1 and every process below it.
+agent_tree_rss_kb() {
+  ps -A -o pid=,ppid=,rss= 2> /dev/null | awk -v root="$1" '
+    { parent[$1] = $2; rss[$1] = $3 }
+    END {
+      total = 0
+      for (p in rss) {
+        q = p
+        for (i = 0; i < 128 && q > 1; i++) {
+          if (q == root) { total += rss[p]; break }
+          q = parent[q]
+        }
+      }
+      print total
+    }'
+}
+
+# Run outside the sandbox, beside the agent, while the cap is on: samples the
+# agent tree's resident memory every LOOM_AGENT_MEM_POLL seconds (default 2)
+# and, over the cap, records why in LOCK/mem-over and kills every process
+# group in the tree. Only this run's tree is read and stopped; the other
+# slots' agents in the same container are not its descendants. An address-
+# space limit (ulimit -v) cannot do this: the opencode CLI is a Bun binary
+# that reserves 75 to 90 GB of address space while resident in a few hundred
+# MB, and Node and Go CLIs reserve large ranges too.
+agent_mem_watchdog() {
+  local agent="$1" cap="$2" poll="${LOOM_AGENT_MEM_POLL:-2}" rss group groups
+  [[ "$poll" =~ ^[1-9][0-9]{0,3}$ ]] || poll=2
+  set +m
+  while kill -0 "$agent" 2> /dev/null; do
+    rss="$(agent_tree_rss_kb "$agent")"
+    if [[ "$rss" =~ ^[0-9]+$ ]] && [ "$rss" -gt "$cap" ]; then
+      printf "the agent's processes held %s MB, over the %s MB per-run memory cap (LOOM_AGENT_MEM_GB)\n" \
+        "$((rss / 1024))" "$((cap / 1024))" > "$LOCK/mem-over"
+      groups="$(agent_groups "$agent" | sort -u)"
+      for group in $groups; do
+        case "$group" in "$agent"|0|1) continue ;; esac
+        kill -KILL -- "-$group" 2> /dev/null || true
+      done
+      kill -KILL -- "-$agent" 2> /dev/null || true
+      return
+    fi
+    sleep "$poll"
+  done
+}
+
 spend() { PYTHONPATH="$LOOM_ROOT" python3 -B -m bus.spend "$@"; }
 
 # The anthropic lanes spend API credits. The CLI's JSON result carries the
@@ -5582,6 +5678,7 @@ if { is_api_lane || [ "$LANE" = agy ]; } && compgen -G "$INBOX/*.md" > /dev/null
 fi
 
 for BRIEF in "$INBOX"/*.md; do
+  clear_run_marker
   [ -e "$BRIEF" ] || continue
   if pod_draining; then
     echo "[$(date -u +%FT%TZ)] the lane pod is stopping: no new brief this pass" >&2
@@ -5772,6 +5869,23 @@ for BRIEF in "$INBOX"/*.md; do
     *) echo "$TICKET: unexpected privacy answer '$REPO_PRIVATE' for $REPO; will retry next pass" >&2; continue ;;
   esac
   LOG_TAIL_OK=1
+  if [ -e "$LOGDIR/$TICKET.running" ]; then
+    RUN_DEATHS_LIMIT="${LOOM_RUN_DEATHS:-3}"
+    [[ "$RUN_DEATHS_LIMIT" =~ ^[1-9][0-9]?$ ]] || RUN_DEATHS_LIMIT=3
+    DEATHS="$(cat "$LOGDIR/$TICKET.deaths" 2> /dev/null)"
+    [[ "$DEATHS" =~ ^[0-9]+$ ]] || DEATHS=0
+    DEATHS=$((DEATHS + 1))
+    printf '%s\n' "$DEATHS" > "$LOGDIR/$TICKET.deaths"
+    rm -f "$LOGDIR/$TICKET.running"
+    echo "[$(date -u +%FT%TZ)] $TICKET: the last runner on this brief died mid-run without its cleanup (most likely its lane container was killed for memory): death $DEATHS of $RUN_DEATHS_LIMIT" >> "$LOG"
+    if [ "$DEATHS" -ge "$RUN_DEATHS_LIMIT" ]; then
+      rm -f "$LOGDIR/$TICKET.deaths"
+      park "$BRIEF" "the run died mid-run $DEATHS times (its lane container was killed, most likely out of memory); parked instead of started again" transient
+      continue
+    fi
+  fi
+  RUN_MARKER="$LOGDIR/$TICKET" RUN_MARKER_BRIEF="$BRIEF"
+  : > "$RUN_MARKER.running"
   # Providers that train on prompts take public repos only. Asked before the
   # clone; a failed lookup proves nothing, so the brief waits for the next pass.
   if trains_on_prompts; then
@@ -5936,7 +6050,7 @@ for BRIEF in "$INBOX"/*.md; do
     release_heavy_repo
     park "$BRIEF" "$AGENT_GH_WHY" transient; continue
   fi
-  rm -f "$LOCK/watchdog-limit" "$LOCK/egress-opened"
+  rm -f "$LOCK/watchdog-limit" "$LOCK/egress-opened" "$LOCK/mem-over"
   # The job's proof that an agent started: without it a cluster run fails in
   # Actions (lanes/k8s/lane_job.py run), whatever this runner exits.
   [ "${LOOM_CLUSTER_RUNNER:-}" != 1 ] || : > "$LOGDIR/$TICKET.agent-ran"
@@ -5962,8 +6076,20 @@ for BRIEF in "$INBOX"/*.md; do
       egress_pid=$!
       echo "$egress_pid" > "$LOCK/egress_pgid"
     fi
+    mem_pid=""
+    mem_cap="$(agent_mem_cap_kb 2>> "$LOG")"
+    if [[ "$mem_cap" =~ ^[0-9]+$ ]] && [ "$mem_cap" -gt 0 ]; then
+      ( agent_mem_watchdog "$agent_pid" "$mem_cap" ) &
+      mem_pid=$!
+      echo "$mem_pid" > "$LOCK/mem_pgid"
+    fi
     wait $agent_pid
     agent_status=$?
+    if [ -n "$mem_pid" ]; then
+      [ -s "$LOCK/mem-over" ] || kill -TERM -- "-$mem_pid" 2>/dev/null || kill -TERM "$mem_pid" 2>/dev/null || true
+      wait "$mem_pid" 2>/dev/null || true
+      rm -f "$LOCK/mem_pgid"
+    fi
     if [ -n "$egress_pid" ]; then
       # Once the watchdog records an open probe, let it finish the kill.
       [ -s "$LOCK/egress-opened" ] || kill -TERM -- "-$egress_pid" 2>/dev/null || true
@@ -6027,7 +6153,7 @@ for BRIEF in "$INBOX"/*.md; do
     esac
   fi
   # A spark run that ended because the box went hot is a limit, not a failure.
-  if [ "$STATUS" -ne 0 ] && { [ "$LANE" = spark ] || [ "$LANE" = free ]; } && { spark_probe; [ $? -eq 1 ]; }; then
+  if [ "$STATUS" -ne 0 ] && [ ! -s "$LOCK/mem-over" ] && { [ "$LANE" = spark ] || [ "$LANE" = free ]; } && { spark_probe; [ $? -eq 1 ]; }; then
     mark_limit
     park "$BRIEF" "limit: $LIMIT_WHY (agent exited $STATUS)" limit; continue
   fi
@@ -6063,6 +6189,12 @@ for BRIEF in "$INBOX"/*.md; do
     FAIL_CLASS=transient RETRY_AT="" OUT_OF_CREDIT="" FAIL_REASON="killed by SIGTERM"
   fi
   [ -f "$LOCK/watchdog-limit" ] && FAIL_CLASS=limit
+  # The memory watchdog stopped this run: it failed on its own, and the
+  # station may hand it to another lane. The reason names the cap.
+  if [ -s "$LOCK/mem-over" ]; then
+    FAIL_CLASS=transient RETRY_AT="" OUT_OF_CREDIT="" FAIL_REASON="stopped: $(head -n 1 "$LOCK/mem-over")"
+    echo "[$(date -u +%FT%TZ)] $TICKET $FAIL_REASON" >> "$LOG"
+  fi
   if [ "$LANE" = workersai ] && [ "$FAIL_CLASS" = limit ] && [ -z "$EDITED" ]; then
     lane_meter
     EVENTS="$WORKDIR/$TICKET.opencode-events"

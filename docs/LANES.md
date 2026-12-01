@@ -3095,6 +3095,29 @@ What changes in a pod:
   lane log, and parks the brief as an `egress-opened` factory incident
   without pushing. A failed allow probe is logged once per run and the
   agent keeps running.
+- A per-run memory cap, on every lane: while the agent runs, the runner
+  sums the resident memory of the agent's whole process tree (the agent CLI
+  and every command it starts) every `LOOM_AGENT_MEM_POLL` seconds (default
+  2). Over the cap, it stops every process group in that tree and parks the
+  brief as `transient`, with the reason ("the agent's processes held N MB,
+  over the M MB per-run memory cap") in the lane log, the outcome note and
+  the ticket's status. The other slots' agents are not in the tree and run
+  on. The cap is `LOOM_AGENT_MEM_GB` (0 turns it off); unset, it is 90
+  percent of the container's memory limit (cgroup v2 `memory.max`) shared by
+  the slots in `LOOM_POD_SLOTS`, but at least 4 GB (an agent running a repo's
+  own suite holds 3.5 to 4.1 GB) unless the 90 percent is less, and 4 GB
+  where there is no limit. It samples resident memory instead of
+  limiting address space: the opencode CLI (a Bun binary) reserves 75 to 90
+  GB of address space while resident in under 1 GB. On 2026-12-01 one
+  opencode agent grew about 100 MB a second to its container's limit, and
+  the kill took every slot in the container with it.
+- Mid-run deaths: a run leaves `logs/<slot>/<ticket>.running` until its
+  runner moves on or exits. A runner killed without its cleanup (an
+  out-of-memory kill of the container takes every process at once) leaves
+  the marker and the brief, and the next runner counts a death in
+  `<ticket>.deaths` before it starts the brief again. At the
+  `LOOM_RUN_DEATHS`-th death (default 3) it parks the brief as `transient`
+  ("the run died mid-run N times") instead of starting it again.
 - `LOOM_DROP_TREES=1`: each run's tree, the runner's files beside it and the
   scratch homes are removed when the run ends, whatever its outcome
   (`drop_run_scratch`). Logs and the brief stay under `LOOM_HOME`.
