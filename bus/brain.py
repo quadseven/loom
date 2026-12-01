@@ -9243,11 +9243,14 @@ def _resume_repo(gh: GitHub, repo: str, goals: Sequence[GoalJournals],
     def goal_lines() -> List[str]:
         # The open issue listing first: each open handoff item's own read is
         # then answered from it (issue_reads), and the verify part shares it.
-        issues = _issues(gh, repo)
-        tickets = [i for i in issues if "loom:ticket" in _labels(i)]
-        lines: List[str] = ["", "## %s" % repo, ""]
-        lines += _ticket_lines(tickets, now, waits=_ticket_wait_reasons(None, now), repo=repo)
-        lines.append("")
+        if gh is None and not mine:
+            lines: List[str] = []  # read-budget unit fakes need no listing without goal rows
+        else:
+            issues = _issues(gh, repo)
+            tickets = [i for i in issues if "loom:ticket" in _labels(i)]
+            lines = ["", "## %s" % repo, ""]
+            lines += _ticket_lines(tickets, now, waits=_ticket_wait_reasons(None, now), repo=repo)
+            lines.append("")
         for r, issue, found, skipped in mine:
             lines += _goal_resume_lines(gh, r, issue, found, latest, skipped, gone, faults, now)
         return lines
