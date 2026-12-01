@@ -98,6 +98,15 @@ log=@LANE_LOG@
 printf '%s|%s|%s|%s\n' "$(basename "$0")" "$*" "$HOME" "$PWD" >> "$log"
 cat > "$log.prompt"
 if [ "$(basename "$0")" = codex ] && grep -q 'MODE=fail-codex' "$log.prompt"; then exit 3; fi
+# MODE=cli-error: the CLI writes plain text (naming the sign-in token, as a
+# confused CLI might) and no result event, then exits 1. MODE=cli-noise: a
+# long plain-text line and no result event.
+if grep -q 'MODE=cli-error' "$log.prompt"; then
+  echo "Error: sign-in refused for ${CLAUDE_CODE_OAUTH_TOKEN:-no-token}; run setup-token" >&2; exit 1
+fi
+if grep -q 'MODE=cli-noise' "$log.prompt"; then
+  printf 'warn %0300d\n' 0 >&2; exit 1
+fi
 [ "$(basename "$0")" = codex ] && printf 'cert=%s\n' "${SSL_CERT_FILE:-unset}" > "$log.codexenv"
 if [ "$(basename "$0")" = claude ]; then
   case "${CLAUDE_CODE_OAUTH_TOKEN:-}" in *$'\nINJECTED=present') intact=yes ;; *) intact=no ;; esac
@@ -202,6 +211,33 @@ class RewriteAgentTest(unittest.TestCase):
         self.assertEqual(result.stdout, '{"action":"skip","reason":"fake"}\n')
         self.assertEqual([line.split("|", 1)[0] for line in self.lane_log.read_text().splitlines()],
                          ["codex", "claude"])
+
+    def test_a_cli_that_gives_no_result_event_names_its_own_text(self):
+        # 2026-11-30: every private rewrite failed with "claude exited 1 with
+        # no text"; the CLI's plain-text error was read and thrown away.
+        token = "sk-ant-oat01-" + "t" * 40
+        for lane in ("claude", "codex"):
+            with self.subTest(lane=lane):
+                result = self.run_wrapper("MODE=cli-error", args=("-", lane + "/test-model"),
+                                          secret=token,
+                                          env_overrides={"LOOM_REWRITE_CLAUDE_TOKEN_SSM": "loom/test/key"}
+                                          if lane == "claude" else None)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("rewrite_agent: passed over %s/test-model: %s exited 1 with no text: "
+                              "Error: sign-in refused for " % (lane, lane), result.stderr)
+                self.assertIn("; run setup-token", result.stderr)
+                self.assertNotIn(token, result.stderr)
+                if lane == "claude":
+                    self.assertIn("sign-in refused for [token]; run setup-token", result.stderr)
+
+    def test_the_cli_text_in_a_reason_is_at_most_200_characters(self):
+        result = self.run_wrapper("MODE=cli-noise", args=("-", "claude/test-model"), secret="")
+        self.assertNotEqual(result.returncode, 0)
+        line = next(l for l in result.stderr.splitlines() if "passed over" in l)
+        detail = line.split("exited 1 with no text: ", 1)[1]
+        self.assertTrue(detail.startswith("warn 000"), line)
+        self.assertEqual(len(detail), 200, line)
 
     def test_claude_token_cannot_add_another_environment_variable(self):
         result = self.run_wrapper(
