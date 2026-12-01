@@ -3025,16 +3025,23 @@ class Station:
             seen[key] = why
             _write_json(path, seen)
 
-    def _owned_elsewhere(self, repo: str, issue: Dict[str, Any]) -> bool:
+    def _owned_elsewhere(self, repo: str, issue: Dict[str, Any], *,
+                         for_dispatch: bool = False) -> bool:
         """True when the issue or pull request is assigned to a login outside
         LOOM_BRIEF_AUTHORS: another operator's Loom owns it. A trusted
-        briefer's own loom:ticket is a hand-off, not theirs."""
-        owner = tickets.owned_elsewhere(issue, self.s.authors, self.s.briefers)
+        briefer's own loom:ticket is a hand-off. At dispatch, operator session
+        claims also hold the ticket."""
+        owner = tickets.owned_elsewhere(issue, self.s.authors, self.s.briefers,
+                                         for_dispatch=for_dispatch)
         if owner is None:
             return False
-        self._note_owned("%s#%s" % (repo, issue.get("number")),
-                         ("assigned to %s, not a LOOM_BRIEF_AUTHORS login" % owner)
-                         if ":" not in owner else "held by %s for outside work" % owner)
+        if ":" in owner:
+            why = "held by %s for outside work" % owner
+        elif owner in tickets.assignees(issue):
+            why = "assigned to %s, not a LOOM_BRIEF_AUTHORS login" % owner
+        else:
+            why = "claimed by %s" % owner
+        self._note_owned("%s#%s" % (repo, issue.get("number")), why)
         return True
 
     def _human_held(self, repo: str, issue: Dict[str, Any]) -> bool:
@@ -3613,6 +3620,9 @@ class Station:
             _say("dropped half-done claim of %s#%d: no longer briefed for lane %s"
                  % (repo, number, lane))
             return
+        if self._owned_elsewhere(repo, issue, for_dispatch=True):
+            os.remove(path)
+            return
         # The body may have changed since the brief was written: trust and
         # render the issue as it is now.
         try:
@@ -3839,6 +3849,8 @@ class Station:
         pass logs what the claim spent (loom#3014)."""
         target = getattr(self.gh, "target", None)
         started = self._pass_counted()
+        kinds = getattr(self.gh, "kinds", {})
+        before = dict(kinds)
         capped = isinstance(target, int) and not isinstance(target, bool)
         budget = 0
         self._claim_deferred = 0
@@ -3850,10 +3862,16 @@ class Station:
         finally:
             if capped:
                 self.gh.target = target
+            spent = sorted(((kind, count - before.get(kind, 0))
+                            for kind, count in kinds.items() if count > before.get(kind, 0)),
+                           key=lambda kv: (-kv[1], kv[0]))
+            breakdown = ", ".join("%s %d" % item for item in spent) or "none"
+            largest = next((kind for kind, _ in spent
+                            if kind not in {"writes", "app login", "app token"}), "none")
             _say("claim pass: %d of %s requests (share %d); %d briefed ticket(s) left "
-                 "unclaimed for budget"
+                 "unclaimed for budget; counted by kind (%s); largest read: %s"
                  % (self._pass_counted() - started, target if capped else "no target",
-                    budget, self._claim_deferred))
+                    budget, self._claim_deferred, breakdown, largest))
 
     def _claim_new_pass(self) -> None:
         """Assign free lanes to ready tickets once per station pass.
@@ -4384,19 +4402,27 @@ class Station:
 
     def _verify_proof_state(self, repo: str, number: int) -> Optional[bool]:
         """Read proof absence strictly before routing a shipped ticket away."""
+        def check_target() -> None:
+            if self._target_reached():
+                raise TargetReached("proof comments read carried over at request target")
+
+        # A comment read can also fetch the issue body for its status events.
+        check = (self.gh.check_requests(check_target)
+                 if isinstance(self.gh, GitHub) else nullcontext())
         path = "/repos/%s/issues/%d/comments?per_page=100" % (repo, number)
         url = path
         comments = []
-        for page in range(SHIP_PAGES):
-            response = self.gh.rest("GET", url)
-            if not self._verify_comments_known(response.data):
-                return None
-            comments.extend(response.data)
-            url, known = self._verify_next_page(path, response, page)
-            if not known:
-                return None
-            if not url:
-                return audit.proven(status.resort(comments), self.s.authors)
+        with check:
+            for page in range(SHIP_PAGES):
+                response = self.gh.rest("GET", url)
+                if not self._verify_comments_known(response.data):
+                    return None
+                comments.extend(response.data)
+                url, known = self._verify_next_page(path, response, page)
+                if not known:
+                    return None
+                if not url:
+                    return audit.proven(status.resort(comments), self.s.authors)
         return None
 
     @staticmethod
@@ -6135,7 +6161,7 @@ class Station:
                     free: List[str]) -> bool:
         if _no_lane_runs(_label_names(issue)):
             return False  # no lane may run it (bus/labels.py NO_LANE_RUNS)
-        if self._owned_elsewhere(repo, issue):
+        if self._owned_elsewhere(repo, issue, for_dispatch=True):
             return False
         if self._skip_known(repo, issue):
             return False
@@ -6174,7 +6200,7 @@ class Station:
         if not self._still_ours(fresh, labelled_lane or lane):
             _say("%s#%s changed before the claim; leaving it" % (repo, issue["number"]))
             return False
-        if (self._owned_elsewhere(repo, fresh) or self._human_held(repo, fresh)
+        if (self._owned_elsewhere(repo, fresh, for_dispatch=True) or self._human_held(repo, fresh)
                 or self._has_open_rewrite(repo, fresh)):
             return False
         if (fresh.get("body") or "") != (issue.get("body") or "") \
@@ -6618,36 +6644,35 @@ class Station:
                    and str(c.get("body") or "").strip() == note
                    for c in comments)
 
+    # AI-REVIEW 2026-12-01 [static analyzer] b8be9831 (PR #3813):
+    # Routine holds share the label write and differ only in their hints.
+    _BRIEF_HOLD_HINTS = {
+        brief_check.HEALTH: "A lane gets it once its body names the cause on a "
+        "`Cause:` line: why the affected are affected, not what the health read counts.",
+        brief_check.AREA: "A lane gets it once it carries the one `area:` label "
+        "that names its area of play.",
+        brief_check.CRITERIA: "A lane gets it once its body names each acceptance "
+        "criterion as a checkbox under `## Acceptance criteria`, stated as "
+        "an observable result: the brief restates each one as the check that proves it.",
+        brief_check.KIND: "A lane gets it once its body carries the required "
+        "sections for its kind (docs/BUSINESS-MODE.md's Ticket kinds table); "
+        "a memo's Owner decision section must be present and empty - the owner "
+        "fills it in after review.",
+    }
+
     def _apply_brief_hold(self, repo: str, number: int, found: brief_check.Verdict,
                           comments: Sequence[Any] = ()) -> bool:
         """Send a brief that needs review back to the brain."""
         try:
             brain.move(self.gh, repo, number, "queued")
-            if found.kind == brief_check.HEALTH:
+            hint = self._BRIEF_HOLD_HINTS.get(found.kind)
+            if hint:
                 # Added, not put: the label list read before the move is stale.
                 self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
                              {"labels": ["needs-brain"]})
-                self._routine(repo, number, brief_check.HEALTH_NOTE % (
-                    found.reason, "A lane gets it once its body names the cause on a "
-                    "`Cause:` line: why the affected are affected, not what the health read "
-                    "counts."))
-            elif found.kind == brief_check.AREA:
-                # Added, not put: the label list read before the move is stale.
-                self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
-                             {"labels": ["needs-brain"]})
-                self._routine(repo, number, brief_check.HEALTH_NOTE % (
-                    found.reason, "A lane gets it once it carries the one `area:` label "
-                    "that names its area of play."))
-            elif found.kind == brief_check.CRITERIA:
-                # Added, not put: the label list read before the move is stale.
-                self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
-                             {"labels": ["needs-brain"]})
-                self._routine(repo, number, brief_check.HEALTH_NOTE % (
-                    found.reason, brief_check.TEST_HINT if found.key.startswith("test-")
-                    else "A lane gets it once its body names each acceptance "
-                    "criterion as a checkbox under `## Acceptance criteria`, stated as "
-                    "an observable result: the brief restates each one as the check "
-                    "that proves it."))
+                if found.kind == brief_check.CRITERIA and found.key.startswith("test-"):
+                    hint = brief_check.TEST_HINT
+                self._routine(repo, number, brief_check.HEALTH_NOTE % (found.reason, hint))
             elif found.kind == brief_check.SPLIT:
                 # Added, not put: the label list read before the move is stale.
                 self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
@@ -8812,7 +8837,7 @@ class Station:
         if self._session_claimed_since_hold(repo, number, issue, at):
             self._routine(repo, number,
                           "held: an operator session claimed this ticket after the hold "
-                          "began, so it is not re-queued for a lane")
+                          "began and still holds it")
             self._forget_held(key)
             _say("factory release: %s#%d kept: an operator session holds it"
                  % (repo, number))
@@ -8863,8 +8888,8 @@ class Station:
         """Whether a claim:<login> label of this Loom's own operator logins was
         added after the hold began (loom#2975). A lane never claims a held
         ticket, so such a claim is an operator session working it by hand."""
-        mine = {a.lower() for a in self.s.authors}
-        if at is None or not (set(tickets.claimed_by(issue)) & mine):
+        own_claims = {a.lower() for a in self.s.authors}.intersection(tickets.claimed_by(issue))
+        if at is None or not own_claims:
             return False
         events = self._paginate("/repos/%s/issues/%d/events" % (repo, number))
         for event in events:
@@ -8873,7 +8898,7 @@ class Station:
             name = str((event.get("label") or {}).get("name") or "").lower()
             login = name[len(tickets.CLAIM_LABEL_PREFIX):].strip()
             when = self._epoch(str(event.get("created_at") or ""))
-            if (name.startswith(tickets.CLAIM_LABEL_PREFIX) and login in mine
+            if (name.startswith(tickets.CLAIM_LABEL_PREFIX) and login in own_claims
                     and when is not None and when > at):
                 return True
         return False
@@ -10283,6 +10308,9 @@ class Station:
         names = _label_names(fresh)
         if (fresh.get("state") != "open" or RUNNING not in names or _lane_of(fresh) != _lane_of(issue)
                 or self._owned_elsewhere(repo, fresh)):
+            return
+        # Leave the claim for incident release to distinguish from a lane's.
+        if WAIT + "incident" in names and stale_claims.own_claims(fresh, self.s.authors):
             return
         kept = self._drop_claim(n for n in names if n != RUNNING and not n.startswith("lane:"))
         if not ticket_move.STATE_LABELS.intersection(kept):
@@ -18341,6 +18369,7 @@ class Station:
         return factory.Factory(self.gh, repos, self.now, trusted=self.s.authors,
                                briefers=self.s.briefers,
                                review_check=self.s.review_check,
+                               review_checks=brain.review_checks(dict(os.environ)),
                                review_bot=self.s.review_bot,
                                plan_check=self.s.plan_check,
                                limited=self.limited_lanes(),

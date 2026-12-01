@@ -3873,6 +3873,37 @@ class Queued(Base):
         self.assertEqual(factory._state(self.gh.issues[8]), "queued")
 
 
+    def test_a_kind_ticket_whose_brief_lacks_a_required_section_gets_no_lane(self):
+        # A kind ticket held by the kind rule: the factory parks it with
+        # needs-brain and a note naming the kind's missing sections.
+        self.queued(7, body="Kind: memo\nDifficulty: medium\n\n## Why\nx\n")
+        self.assign(available=["codex"])
+        issue = self.gh.issues[7]
+        self.assertEqual((factory._state(issue), self.lane(7)), ("queued", ""))
+        names = factory._labels(issue)
+        self.assertIn("needs-brain", names)
+        self.assertIn("memo", self.gh.comments[7][-1]["body"])
+        self.assertIn("required sections", " ".join(
+            str(c.get("body") or "") for c in self.gh.comments[7]))
+
+    def test_a_kind_ticket_with_every_required_section_gets_a_lane(self):
+        self.queued(7, body="Kind: memo\nDifficulty: medium\n\n"
+                           "## Why\nx\n"
+                           "## Decision needed\nA\n"
+                           "## Options\nB\n"
+                           "## Criteria\nC\n"
+                           "## Evidence per option\nD\n"
+                           "## Recommendation\nE\n"
+                           "## Risks\nF\n"
+                           "## Disagreements\nG\n"
+                           "## Not verified\nH\n"
+                           "## Sources\nI\n"
+                           "## Owner decision\n\n")
+        self.assign(available=["codex"])
+        self.assertEqual((factory._state(self.gh.issues[7]), self.lane(7)),
+                         ("briefed", "codex"))
+
+
 class EveryLaneTriesEveryTicket(Base):
     """loom#3550: no difficulty tiers. Every lane may try every ticket, in one
     list ordered by cost; review, CI and the model ladder judge the work."""
@@ -5588,6 +5619,28 @@ class Helpers(unittest.TestCase):
         f = factory.Factory(gh, [REPO], NOW, trusted=["alice-example"])
         self.assertEqual(f._review_state(REPO, 1, "sha", NOW), "reviewed")
 
+    def test_a_mapped_repo_waits_for_its_own_review_check(self):
+        # LOOM_REVIEW_CHECKS (review_checks) names a repo's own check: that
+        # repo is reviewed only once its own check ran on the head, and a
+        # repo not in the map still waits for the global one.
+        other = "example-owner/other"
+        gh = FakeGitHub()
+        names = {"elder": factory.DEFAULT_REVIEW_CHECK, "fact": "Fact check"}
+
+        def rest(method, path, body=None, etag=None, ok=()):
+            sha = path.split("/commits/")[1].split("/")[0]
+            runs = [{"name": names[sha], "status": "completed"}] if "page=1" in path else []
+            return Response(200, {"check_runs": runs})
+        gh.rest = rest
+        f = factory.Factory(gh, [REPO, other], NOW, trusted=["alice-example"],
+                            review_checks={REPO.upper(): "Fact check"})
+        self.assertEqual(f.check_for(REPO), "Fact check")
+        self.assertEqual(f.check_for(other), factory.DEFAULT_REVIEW_CHECK)
+        self.assertEqual(f._review_state(REPO, 1, "elder", 0), "unreviewed")
+        self.assertEqual(f._review_state(REPO, 1, "fact", 0), "reviewed")
+        self.assertEqual(f._review_state(other, 2, "fact", 0), "unreviewed")
+        self.assertEqual(f._review_state(other, 2, "elder", 0), "reviewed")
+
     def test_a_check_judged_by_its_newest_run_not_a_stale_failure(self):
         gh = FakeGitHub()
         seen = []
@@ -5649,7 +5702,7 @@ class Helpers(unittest.TestCase):
 
         class Fake:
             def __init__(self, gh, repos, now, trusted, review_check, limited, review_bot=None,
-                         no_test_repos=(), available=None, briefers=(), held=(),
+                         review_checks=None, no_test_repos=(), available=None, briefers=(), held=(),
                          model_limits=None, silent=None, down=(), limit_until=None,
                          benched=(), known_waits=None, plan_check=None, demoted=None,
                          no_lane_since=None):

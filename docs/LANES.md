@@ -1054,7 +1054,8 @@ is left out of the brief too: by the time a lane reads it, it is settled
 Factory: at most every 5 minutes the station runs `bus/factory.py` over
 `LOOM_REPOS`, with no model. A lane pull request (a `loom/` branch whose
 ticket is `loom:pr`) whose checks have all finished, whose review check
-(`LOOM_REVIEW_CHECK`, default `Grug - Elder`) has run on its head commit,
+(the repo's entry in `LOOM_REVIEW_CHECKS`, else `LOOM_REVIEW_CHECK`, default
+`Grug - Elder`) has run on its head commit,
 and that is mergeable, green and free of open threads is squash-merged
 through `bus.brain merge`. One with a failing check, an open thread or a
 conflict goes back to a lane as a fix brief. It stays on its lane while the
@@ -1318,6 +1319,8 @@ only what is its own, and adding an operator is configuration:
   routing and pull request pass, `bus.brain move`, the station's claim, pull
   request adoption and the verify picker all skip one assigned to anyone
   else. The station logs each skip once (`state/station/owned.json`).
+  When dispatching a build, a claim label without `loom:running` holds the
+  ticket for the claiming session, including one of this Loom's own logins.
 - Outside work beats a claim of ours. A `claim:overflow` label, an `overflow:`
   price with no `overflow paid:` label yet, or a person outside
   `LOOM_BRIEF_AUTHORS` among the assignees makes a ticket someone else's even
@@ -2053,12 +2056,17 @@ name that is not a pass step logs `unknown paused step <name>, ignored` and
 pauses nothing. The rotating steps (`Station._loop_steps`) and the scheduled
 metrics step can be paused.
 
+The `claim pass:` line shows counted requests by kind and names the largest
+read kind during `claim_new`. It uses the same kinds as the pass's `requests:`
+line. Proof comment reads for verify candidates carry over at the claim target.
+
 The step loop keeps `STEP_LOOP_SHARE` (half) of the pass request target past
 whatever the steps before it spent (loom#3119): it runs until the larger of the
 target and the count at its start plus that share. The budget floor still stops
 it. Each time the rotation passes its last step the station logs
 `step rotation: a full turn of <n> steps took <s>s`, and
 `state/station/step-rotation.json` keeps the turn's start as `turn_started`.
+Under normal load, check that full turns take at most 7200 seconds.
 
 ## Log watch
 

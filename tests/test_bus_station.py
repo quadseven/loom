@@ -5844,6 +5844,20 @@ class ClaimTest(Base):
                 for _, text in status.parse(c["body"])]
         self.assertTrue(any("names no acceptance criteria" in text for text in said), said)
 
+    def test_a_ticket_whose_brief_lacks_a_kind_required_section_is_held_for_the_brain(self):
+        # loom#3069: the kind hold at the station's claim check: a memo
+        # ticket missing its required sections goes back to the queue with
+        # needs-brain instead of being claimed.
+        self.fake.add(12, body="Kind: memo\nDifficulty: medium\n\n## Why\nBecause.\n\n## Acceptance criteria\n- [ ] A test fails without the fix.\n")
+        self.run_pass()
+        self.assertEqual(self.listing(), [])
+        self.assertIn("loom:queued", self.fake.names(12))
+        self.assertIn("needs-brain", self.fake.names(12))
+        self.assertNotIn("loom:running", self.fake.names(12))
+        said = [text for c in self.fake.comments[12] if status.is_status(c["body"])
+                for _, text in status.parse(c["body"])]
+        self.assertTrue(any("required sections" in text for text in said), said)
+
     def test_a_two_platform_brief_at_claim_goes_back_to_the_queue_with_the_split_note(self):
         # loom#2929: the split hold (loom#1651) at the station's claim check.
         self.fake.add(12, body=("Difficulty: medium\n\n## Why\nThe tool is missing.\n\n"
@@ -6869,13 +6883,10 @@ class FixTest(Base):
         self.fake.add(12)
         self.comment(12, "Lane codex opened a pull request: https://example.com/pull/99")
         self.comment(12, FIX_BODY)
-        self.run_pass()
+        gh = self.run_pass()
         self.assertIn("Fix-PR: 99\n", self.claimed_brief("example-owner.example-repo-12"))
         os.remove(self.inbox("codex", "example-owner.example-repo-12.md"))
-        issue = self.fake.issues[12]
-        issue["labels"] = [x for x in issue["labels"] if x["name"] != "loom:running"] + [
-            {"name": "loom:briefed"}]
-        self.fake.version += 1
+        station.Station(gh, self.settings)._relabel(REPO, 12, "loom:briefed")
         self.run_pass()
         self.assertNotIn("Fix-PR", self.claimed_brief("example-owner.example-repo-12-r2"))
 
@@ -16547,13 +16558,14 @@ class TwoLoomsTest(Base):
         self.assertEqual(self.listing(), [])
         self.assertIn("loom:briefed", self.fake.names(12))
         self.assertIn("loom:queued", self.fake.names(14))
-        self.assertIn("leaving %s#12 alone: assigned to %s" % (REPO, self.OTHER), err)
+        self.assertIn("leaving %s#12 alone: claimed by %s" % (REPO, self.OTHER), err)
 
-    def test_a_claim_label_for_our_own_login_is_claimed(self):
+    def test_a_claim_label_for_our_own_login_is_skipped(self):
         self.fake.add(12)
         self.fake.issues[12]["labels"].append({"name": "claim:Bob-Example"})
         self.run_quiet()
-        self.assertEqual(self.listing(), ["example-owner.example-repo-12.md"])
+        self.assertEqual(self.listing(), [])
+        self.assertIn("claim:Bob-Example", self.fake.names(12))
 
     def test_triage_adoption_and_rewrite_skip_a_claim_label_for_another_login(self):
         from bus import rewrite
