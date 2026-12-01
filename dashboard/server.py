@@ -925,6 +925,7 @@ def _needs_you(document, state, *, source_missing=False, who=""):
         out.append('<p class="card">Backlog source unavailable: Hunt\'s items are not shown.</p>')
     out.append(needs_you_view.goal_caps_section(getattr(state, "goal_caps", None), time.time()))
     out.append(needs_you_view.brain_holds_section(getattr(state, "brain_holds", None), time.time()))
+    out.append(needs_you_view.ready_waits_section(getattr(state, "brain_holds", None), time.time()))
     out.append(cards)
     if not who:
         out.append(_backlog_asks(document, found, repos))
