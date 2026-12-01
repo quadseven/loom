@@ -1,8 +1,7 @@
 """Loom refuses a write onto a pull request another agent has claimed.
 
 Every agent marks the pull request it works with its own claim:<name> label.
-The fleet's one guard, lanes/github-bin/claim_guard.py (a byte-identical copy
-of the canonical one its header names), runs in the gh wrapper before
+The claim guard in lanes/github-bin/claim_guard.py runs in the gh wrapper before
 `gh pr edit|merge|close|ready|update-branch|review` and `gh api`, and in the
 lane runner before its push (tests/test_run_lane.py). A Loom station's lanes
 are the identity loom:<operator login>, which owns claim:<operator login>.
@@ -200,7 +199,7 @@ class LaneClaimGuardTest(unittest.TestCase):
         bare = tickets.render_brief("example/repo", issue, "codex", 1)
         self.assertFalse(any(line.startswith("Claim:") for line in bare.split("\n\n")[1].splitlines()))
 
-    def test_the_guard_is_the_canonical_copy(self):
+    def test_the_guard_records_its_upstream_source(self):
         text = GUARD.read_text()
         self.assertTrue(any(line.startswith("Canonical copy: ")
                             for line in text.splitlines()[:5]), text[:300])

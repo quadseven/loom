@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Refuse a write onto a pull request another agent has claimed.
 
-Canonical copy: quadseven/claude-stuff scripts/claim-guard/claim_guard.py. The Rex
-image (quadseven/infra production/docker/rex-server) and the Loom lanes
-(quadseven/loom lanes/github-bin) carry byte-identical copies; change this one and
-copy it there.
+Canonical copy: quadseven/claude-stuff scripts/claim-guard/claim_guard.py.
+This Loom copy keeps local parser refactors. Preserve them when syncing.
 
 Every agent marks the pull request it works with its own `claim:<name>` label
 (docs/agents/working-alongside-loom.md in quadseven/infra). The gh and git wrappers
@@ -291,7 +289,7 @@ GIT_GLOBAL_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--co
 PUSH_VALUE = {"-o", "--push-option", "--receive-pack", "--exec", "--repo"}
 
 
-def run_git(argv: list, identity: str) -> int:
+def _split_git_command(argv: list):
     globals_, i = [], 0
     while i < len(argv) and argv[i].startswith("-"):
         if argv[i] in GIT_GLOBAL_VALUE:
@@ -300,59 +298,72 @@ def run_git(argv: list, identity: str) -> int:
         else:
             globals_.append(argv[i])
             i += 1
-    if i >= len(argv) or argv[i] != "push":
-        return 0
-    words, positional, delete, j = argv[i + 1:], [], False, 0
+    return globals_, argv[i:]
+
+
+def _parse_push_options(args: list):
+    positional, delete = [], False
     repo_opt = None
-    while j < len(words):
-        w = words[j]
-        if w == "--":
-            positional += words[j + 1:]
+    words = iter(args)
+    for word in words:
+        if word == "--":
+            positional.extend(words)
             break
-        if w in PUSH_VALUE:
-            if w == "--repo" and j + 1 < len(words):
-                repo_opt = words[j + 1]
-            j += 2
+        if word in PUSH_VALUE:
+            value = next(words, None)
+            if word == "--repo" and value is not None:
+                repo_opt = value
             continue
-        if w.startswith("--repo="):
-            repo_opt = w.split("=", 1)[1]
-        elif w in ("--all", "--branches", "--mirror"):
+        if word.startswith("--repo="):
+            repo_opt = word.split("=", 1)[1]
+        elif word in ("--all", "--branches", "--mirror"):
             print("claim guard: git push %s refused: name the branches to push, so each one's "
-                  "claim can be checked." % w, file=sys.stderr)
-            return 1
-        elif w in ("-d", "--delete") or (w.startswith("-") and not w.startswith("--") and "d" in w[1:]):
+                  "claim can be checked." % word, file=sys.stderr)
+            return None
+        elif word == "--delete" or (word.startswith("-") and not word.startswith("--") and "d" in word[1:]):
             delete = True
-        elif not w.startswith("-"):
-            positional.append(w)
-        j += 1
+        elif not word.startswith("-"):
+            positional.append(word)
     remote = positional[0] if positional else repo_opt
-    refspecs = positional[1:]
-    branches = []
+    return remote, positional[1:], delete
+
+
+def _push_destination(globals_: list, spec: str, delete: bool) -> str:
+    spec = spec.lstrip("+")
+    if delete:
+        return spec
+    if ":" in spec:
+        return spec.split(":", 1)[1]
+    if spec.startswith("HEAD"):
+        return _run_git(globals_, "branch", "--show-current") or ""
+    return spec
+
+
+def _push_targets(globals_: list, remote, refspecs: list, delete: bool):
     if not refspecs:
         push = _run_git(globals_, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{push}")
         if push and "/" in push:
-            r, b = push.split("/", 1)
-            remote = remote or r
-            branches.append(b)
-        else:
-            cur = _run_git(globals_, "branch", "--show-current")
-            if cur:
-                branches.append(cur)
+            push_remote, branch = push.split("/", 1)
+            return remote or push_remote, [branch]
+        current = _run_git(globals_, "branch", "--show-current")
+        return remote, [current] if current else []
+
+    branches = []
     for spec in refspecs:
-        spec = spec.lstrip("+")
-        if delete:
-            dst = spec
-        elif spec.startswith(":"):
-            dst = spec[1:]
-        elif ":" in spec:
-            dst = spec.split(":", 1)[1]
-        elif spec == "HEAD" or spec.startswith("HEAD"):
-            dst = _run_git(globals_, "branch", "--show-current") or ""
-        else:
-            dst = spec
-        b = branch_of_ref(dst)
-        if b:
-            branches.append(b)
+        branch = branch_of_ref(_push_destination(globals_, spec, delete))
+        if branch:
+            branches.append(branch)
+    return remote, branches
+
+
+def run_git(argv: list, identity: str) -> int:
+    globals_, command = _split_git_command(argv)
+    if not command or command[0] != "push":
+        return 0
+    options = _parse_push_options(command[1:])
+    if options is None:
+        return 1
+    remote, branches = _push_targets(globals_, *options)
     remote = remote or "origin"
     url = remote if ("/" in remote or ":" in remote) else _run_git(globals_, "remote", "get-url", "--push", remote)
     repo = repo_of_url(url or "")
@@ -441,17 +452,23 @@ def _gh_pr(sub: str, words: list, identity: str) -> int:
 
 
 API_PULL = re.compile(r"repos/([^/]+/[^/]+)/pulls/(\d+)(/merge|/update-branch|/reviews)?")
+API_PULL_METHODS = {None: "PATCH", "/merge": "PUT", "/update-branch": "PUT", "/reviews": "POST"}
 API_REF = re.compile(r"repos/([^/]+/[^/]+)/git/refs/heads/(.+)")
+
+
+def _api_method(flags: dict) -> str:
+    method = ((flags.get("-X") or flags.get("--method") or [""])[-1]).upper()
+    if method:
+        return method
+    has_body = any(f in flags for f in ("-f", "-F", "--field", "--raw-field", "--input"))
+    return "POST" if has_body else "GET"
 
 
 def _gh_api(words: list, identity: str) -> int:
     positional, flags = _split_gh(words)
     if not positional:
         return 0
-    method = ((flags.get("-X") or flags.get("--method") or [""])[-1]).upper()
-    if not method:
-        has_body = any(f in flags for f in ("-f", "-F", "--field", "--raw-field", "--input"))
-        method = "POST" if has_body else "GET"
+    method = _api_method(flags)
     if method == "GET":
         return 0
     path = positional[0].lstrip("/").split("?")[0]
@@ -463,9 +480,7 @@ def _gh_api(words: list, identity: str) -> int:
         path = path.replace("{owner}", owner).replace("{repo}", name)
     m = API_PULL.fullmatch(path)
     if m:
-        tail = m.group(3) or ""
-        if (tail in ("/merge", "/update-branch") and method == "PUT") or (
-                tail == "" and method == "PATCH") or (tail == "/reviews" and method == "POST"):
+        if method == API_PULL_METHODS[m.group(3)]:
             return _verdict([check(m.group(1), identity, "gh api %s %s" % (method, path),
                                    number=int(m.group(2)))])
         return 0

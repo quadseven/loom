@@ -48,6 +48,8 @@ TARGETS = (
     ("bus/invariants.py", "brain_failing"),
     ("bus/station.py", "Station._verify_pool"),
     ("bus/station.py", "Station._invariant_facts"),
+    ("lanes/github-bin/claim_guard.py", "run_git"),
+    ("lanes/github-bin/claim_guard.py", "_gh_api"),
 )
 
 

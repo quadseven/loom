@@ -909,9 +909,10 @@ tells git to quit without one. `lanes/github-bin/gh` runs the real `gh` only
 with an App installation token (`ghs_...`) in `GH_TOKEN` and an empty config
 directory. It refuses `gh auth login`, `refresh`, `setup-git`, `switch` and
 `token`. Before `gh pr edit`, `merge`, `close`, `ready`, `update-branch`,
-`review` and `gh api`, it runs `lanes/github-bin/claim_guard.py`, a
-byte-identical copy of the fleet's claim guard (its header names the
-canonical copy; change that one and copy it here). The guard refuses a write
+`review` and `gh api`, it runs `lanes/github-bin/claim_guard.py`. It checks
+`gh pr review` when it submits a verdict. For `gh api`, claim checks cover only
+the REST endpoints for pull request edits, merges, branch updates and reviews,
+and for branch ref updates and deletes. The guard refuses a covered write
 onto an open pull request that carries another agent's `claim:<name>` label,
 unless the pull request has been idle 24 hours, and it refuses when it cannot
 read the claims; the real `gh` then does not run. A lane runs the same guard
