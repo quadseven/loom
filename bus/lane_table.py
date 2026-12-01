@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Sequence
 
 from . import labels
 
@@ -34,44 +34,43 @@ def _in_lane(entry_lane: str, lane: str) -> bool:
     return entry_lane == lane or labels.base_lane(entry_lane) == lane
 
 
+def _lane_entries(briefs: Mapping[str, Any], name: str, since: float) -> List[Mapping[str, Any]]:
+    """The lane's briefs finished at or after `since` whose outcome is known,
+    oldest first (a brief with an unknown outcome is counted nowhere)."""
+    found = []
+    for entry in (briefs or {}).values():
+        if not isinstance(entry, dict) or not _in_lane(str(entry.get("lane") or ""), name):
+            continue
+        try:
+            at = float(entry.get("at") or 0)
+        except (TypeError, ValueError):
+            continue
+        if at >= since and entry.get("outcome") in (DONE, ENV_ERROR, MODEL_ERROR):
+            found.append((at, entry))
+    return [entry for _, entry in sorted(found, key=lambda pair: pair[0])]
+
+
+def _counts(entries: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    outcomes = [entry["outcome"] for entry in entries]
+    newest = entries[-1] if entries else {}
+    return {"done": outcomes.count(DONE), "failed": outcomes.count(MODEL_ERROR),
+            "env_failed": outcomes.count(ENV_ERROR),
+            "env_broken": newest.get("outcome") == ENV_ERROR and not newest.get("limit")}
+
+
 def rows(lanes: Sequence[Mapping[str, Any]], briefs: Mapping[str, Any], now: float
          ) -> List[Dict[str, Any]]:
     """One row per lane given ({lane, active, limited_until, benched}), in
     that order, with its 24-hour brief counts. A lane with no briefs gets
     zeros."""
-    since = now - WINDOW
     out = []
     for lane in lanes:
         name = str(lane["lane"])
-        done = failed = env = 0
-        newest: Optional[Mapping[str, Any]] = None
-        for entry in (briefs or {}).values():
-            if not isinstance(entry, dict) or not _in_lane(str(entry.get("lane") or ""), name):
-                continue
-            try:
-                at = float(entry.get("at") or 0)
-            except (TypeError, ValueError):
-                continue
-            if at < since:
-                continue
-            outcome = entry.get("outcome")
-            if outcome == DONE:
-                done += 1
-            elif outcome == MODEL_ERROR:
-                failed += 1
-            elif outcome == ENV_ERROR:
-                env += 1
-            else:
-                continue
-            if newest is None or at >= float(newest.get("at") or 0):
-                newest = entry
-        broken = bool(newest is not None and newest.get("outcome") == ENV_ERROR
-                      and not newest.get("limit"))
         until = lane.get("limited_until")
         out.append({"lane": name, "active": bool(lane.get("active")),
                     "limited_until": float(until) if until else None,
-                    "benched": bool(lane.get("benched")), "env_broken": broken,
-                    "done": done, "failed": failed, "env_failed": env})
+                    "benched": bool(lane.get("benched")),
+                    **_counts(_lane_entries(briefs, name, now - WINDOW))})
     return out
 
 
