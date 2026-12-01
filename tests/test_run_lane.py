@@ -2985,7 +2985,9 @@ printf '%s\\n' '{json.dumps(event)}'
         self.assertTrue(any("per-run memory cap" in b for b in self.tail_bodies()), self.tail_bodies())
 
     def test_the_memory_cap_defaults_to_a_share_of_the_container_limit(self):
-        function = re.search(r"^agent_mem_cap_kb\(\) \{\n.*?^\}\n", RUNNER.read_text(), re.S | re.M).group(0)
+        # The function moved to lanes/agent_mem.sh, shared with the station's rewrite agent.
+        function = re.search(r"^agent_mem_cap_kb\(\) \{\n.*?^\}\n",
+                             (RUNNER.parent / "agent_mem.sh").read_text(), re.S | re.M).group(0)
         limit = Path(self._tmp.name) / "memory.max"
 
         def cap(**env):

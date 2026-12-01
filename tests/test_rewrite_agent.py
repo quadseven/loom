@@ -7,7 +7,9 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -93,11 +95,38 @@ done
 exit 0
 """
 
+# Fake bwrap that keeps its place in the process tree, as the real one does:
+# the agent is a child of the bwrap process, in a session of its own (its PID
+# namespace hides it from the agent, not from the host's process table).
+FAKE_BWRAP_TREE = """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> @BWRAP_LOG@
+while [ $# -gt 0 ]; do
+  [ "$1" = -- ] && { shift; break; }
+  shift
+done
+[ $# -gt 0 ] || exit 0
+exec python3 -c 'import os, subprocess, sys
+try:
+    os.setsid()
+except OSError:
+    pass
+sys.exit(subprocess.call(sys.argv[1:]))' "$@"
+"""
+
 FAKE_LANE = """#!/usr/bin/env bash
 log=@LANE_LOG@
 printf '%s|%s|%s|%s\n' "$(basename "$0")" "$*" "$HOME" "$PWD" >> "$log"
 cat > "$log.prompt"
 if [ "$(basename "$0")" = codex ] && grep -q 'MODE=fail-codex' "$log.prompt"; then exit 3; fi
+# MODE=hog: a child process holds 400 MB resident for 90 seconds (the
+# per-run memory cap); MODE=hog-small holds 40 MB for 3 seconds; MODE=slow
+# only takes 6 seconds. All of them then answer.
+if grep -q 'MODE=hog-small' "$log.prompt"; then
+  python3 -c 'import time; held = [b"x" * 1048576 for _ in range(40)]; time.sleep(3)'
+elif grep -q 'MODE=hog' "$log.prompt"; then
+  python3 -c 'import time; held = [b"x" * 1048576 for _ in range(400)]; time.sleep(90)'
+fi
+if grep -q 'MODE=slow' "$log.prompt"; then sleep 6; fi
 # MODE=cli-error: the CLI writes plain text (naming the sign-in token, as a
 # confused CLI might) and no result event, then exits 1. MODE=cli-noise: a
 # long plain-text line and no result event.
@@ -522,6 +551,141 @@ class RewriteAgentTest(unittest.TestCase):
         self.assertNotIn("aws ssm", (LANES / "run_lane.sh").read_text())
         self.assertNotIn("aws ssm", WRAPPER.read_text())
         self.assertIn("aws ssm", shared.read_text())
+
+
+    # The per-run memory cap (LOOM_REWRITE_MEM_GB): a runaway rewrite agent
+    # fails its own run, not the station container with every job in it.
+    MEM_ENV = {"LOOM_REWRITE_MEM_GB": "0.15", "LOOM_AGENT_MEM_POLL": "1"}
+
+    def sibling_env(self):
+        """Environment for a second wrapper run beside the first: its own fake
+        CLI log, so the two runs do not share a prompt file."""
+        other = Path(self._tmp.name) / "bin-sibling"
+        other.mkdir(exist_ok=True)
+        for name in ("aws", "sandbox-exec"):
+            shutil.copy(self.bin / name, other / name)
+        self.write_tool(other / "codex", FAKE_LANE.replace("@LANE_LOG@", str(other / "lane.log")))
+        return {"PATH": f"{other}:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin",
+                "LANE_LOG": str(other / "lane.log")}
+
+    def outside_process(self):
+        """A process outside every run's tree holding more than the cap."""
+        other = subprocess.Popen(
+            [sys.executable, "-c", "import time; held = b'x' * (300 * 1048576); time.sleep(120)"])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        return other
+
+    def assert_stopped_by_the_cap(self, result, started):
+        self.assertLess(time.time() - started, 75)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        last = result.stderr.strip().splitlines()[-1]
+        self.assertRegex(last, r"^rewrite_agent: the rewrite agent's processes held \d+ MB, "
+                               r"over the 153 MB cap \(LOOM_REWRITE_MEM_GB\)$")
+
+    def test_an_agent_under_the_memory_cap_answers_as_before(self):
+        result = self.run_wrapper("MODE=hog-small", args=("-", "codex/test-model"),
+                                  env_overrides={**self.MEM_ENV, "LOOM_REWRITE_MEM_GB": "1"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '{"action":"skip","reason":"fake"}\n')
+        self.assertNotIn("cap", result.stderr)
+
+    @unittest.skipUnless(sandbox_caps.PROCESS_TABLE, sandbox_caps.NO_PROCESS_TABLE)
+    def test_an_agent_over_the_memory_cap_fails_with_the_reason_and_a_sibling_run_lives_on(self):
+        other = self.outside_process()
+        siblings = []
+        sibling_env = {**self.sibling_env(), **self.MEM_ENV, "LOOM_REWRITE_MEM_GB": "1"}
+        thread = threading.Thread(target=lambda: siblings.append(self.run_wrapper(
+            "MODE=slow", args=("-", "codex/test-model"), env_overrides=sibling_env)))
+        thread.start()
+        started = time.time()
+        result = self.run_wrapper("MODE=hog", args=("-", "codex/test-model"),
+                                  env_overrides=self.MEM_ENV)
+        thread.join()
+        self.assert_stopped_by_the_cap(result, started)
+        # No second model is tried after a runaway.
+        self.assertEqual(len(self.lane_log.read_text().splitlines()), 1)
+        self.assertIsNone(other.poll(), "a process outside the run was stopped")
+        self.assertEqual(siblings[0].returncode, 0, siblings[0].stderr)
+        self.assertEqual(siblings[0].stdout, '{"action":"skip","reason":"fake"}\n')
+        # The run's scratch is gone as on any other failure.
+        self.assertEqual(list((self.loom / "run").glob("rewrite.*")), [])
+
+    @unittest.skipUnless(sandbox_caps.PROCESS_TABLE and sandbox_caps.LOCALHOST,
+                         sandbox_caps.NO_PROCESS_TABLE)
+    def test_the_cap_sees_the_agent_through_bwrap_too(self):
+        # In a pod the agent runs under bwrap, in a PID namespace of its own;
+        # the host's process table still shows it below the bwrap process.
+        env = self.bwrap_env(**self.MEM_ENV)
+        self.write_tool(self.bin / "bwrap", FAKE_BWRAP_TREE.replace("@BWRAP_LOG@", str(self.bwrap_log)))
+        started = time.time()
+        result = self.run_wrapper("MODE=hog", args=("-", "codex/test-model"), env_overrides=env)
+        self.assert_stopped_by_the_cap(result, started)
+        self.assertTrue(any("--unshare-pid" in line and "codex exec" in line
+                            for line in self.bwrap_log.read_text().splitlines()))
+
+    @unittest.skipUnless(sandbox_caps.PROCESS_TABLE, sandbox_caps.NO_PROCESS_TABLE)
+    def test_a_zero_memory_cap_turns_it_off(self):
+        result = self.run_wrapper("MODE=hog-small", args=("-", "codex/test-model"),
+                                  env_overrides={**self.MEM_ENV, "LOOM_REWRITE_MEM_GB": "0"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # The same hog the cap above stops, held for 3 seconds, is let be.
+        self.lane_log.write_text("")
+        result = self.run_wrapper("MODE=hog-small", args=("-", "codex/test-model"),
+                                  env_overrides={**self.MEM_ENV, "LOOM_REWRITE_MEM_GB": "0.02"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("over the 20 MB cap (LOOM_REWRITE_MEM_GB)", result.stderr)
+
+    def test_the_default_cap_leaves_the_station_its_room(self):
+        limit = Path(self._tmp.name) / "memory.max"
+        mem = LANES / "agent_mem.sh"
+
+        def cap(**env):
+            run = subprocess.run(["bash", "-c", '. "$1"; rewrite_mem_cap_kb', "_", str(mem)],
+                                 capture_output=True, text=True, check=True,
+                                 env={"PATH": "/usr/bin:/bin", "LOOM_CGROUP_MEMORY_MAX": str(limit), **env})
+            return int(run.stdout.strip())
+
+        gib = 1024 * 1024
+        # 85 percent of the limit, less 2 GB for the station, shared by the
+        # 5 jobs a pass may start (bus/station.REWRITE_PER_PASS).
+        limit.write_text("%d\n" % (32 * 1024 ** 3))
+        self.assertEqual(cap(), (32 * gib * 85 // 100 - 2 * gib) // 5)
+        limit.write_text("%d\n" % (64 * 1024 ** 3))
+        self.assertEqual(cap(LOOM_REWRITE_JOBS="2", LOOM_REWRITE_MEM_RESERVE_GB="4"),
+                         (64 * gib * 85 // 100 - 4 * gib) // 2)
+        # The station's own 8 GiB: the share is 983 MB, under the 1 GB floor.
+        limit.write_text("%d\n" % (8 * 1024 ** 3))
+        self.assertEqual(cap(), gib)
+        self.assertLessEqual(5 * cap() + 2 * gib, 8 * gib)
+        # A limit below the floor: 85 percent of it.
+        limit.write_text("%d\n" % (1024 ** 3))
+        self.assertEqual(cap(), gib * 85 // 100)
+        # No limit (a Mac, "max", no file): 2 GB.
+        limit.write_text("max\n")
+        self.assertEqual(cap(), 2 * gib)
+        limit.unlink()
+        self.assertEqual(cap(), 2 * gib)
+        # The setting wins; 0 turns the cap off; a word that is not a number is ignored.
+        limit.write_text("%d\n" % (8 * 1024 ** 3))
+        self.assertEqual(cap(LOOM_REWRITE_MEM_GB="2.5"), int(2.5 * gib))
+        self.assertEqual(cap(LOOM_REWRITE_MEM_GB="0"), 0)
+        self.assertEqual(cap(LOOM_REWRITE_MEM_GB="lots"), gib)
+
+    def test_the_default_job_count_is_the_stations_jobs_a_pass(self):
+        from bus import station
+        default = re.search(r"LOOM_REWRITE_JOBS:-(\d+)", (LANES / "agent_mem.sh").read_text())
+        self.assertEqual(int(default.group(1)), station.REWRITE_PER_PASS)
+
+    def test_the_lanes_and_the_rewriter_share_one_watchdog(self):
+        for name in ("agent_mem_watchdog", "agent_tree_rss_kb", "agent_groups"):
+            defined = [p.name for p in sorted(LANES.rglob("*.sh"))
+                       if re.search(r"^%s\(\) \{" % name, p.read_text(), re.M)]
+            self.assertEqual(defined, ["agent_mem.sh"], name)
+        sources = re.compile(r'^\. "\$LOOM_ROOT/lanes/agent_mem\.sh"$', re.M)
+        for user in (LANES / "run_lane.sh", WRAPPER):
+            self.assertRegex(user.read_text(), sources, user.name)
 
 
 if __name__ == "__main__":

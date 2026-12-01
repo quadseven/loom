@@ -14,8 +14,12 @@ import io
 import json
 import os
 import shlex
+import shutil
+import subprocess
 import sys
+import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -206,6 +210,84 @@ class CommandFailureBackoffTest(Base):
         self.assertEqual(len(self.fake.created), 1)
         with open(os.path.join(st.state, "rewrite.json")) as fh:
             self.assertNotIn("7", json.load(fh)[KEY].get("failed", {}))
+
+
+# The station's real rewrite wrapper (lanes/rewrite_agent.sh) with a fake
+# sandbox that keeps the process tree and a fake codex CLI: for the issue it
+# is told is "Old issue 7" it holds 400 MB in a child process, for any other
+# it answers at once.
+WRAPPER = Path(__file__).resolve().parent.parent / "lanes" / "rewrite_agent.sh"
+FAKE_SANDBOX = """#!/usr/bin/env bash
+[ "$1" = -p ] || exit 2
+shift 2
+exec "$@"
+"""
+FAKE_CODEX = """#!/usr/bin/env bash
+prompt="$(cat)"
+case "$prompt" in
+  *"Old issue 7"*) python3 -c 'import time; held = [b"x" * 1048576 for _ in range(400)]; time.sleep(90)' ;;
+esac
+printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\\"action\\":\\"skip\\",\\"reason\\":\\"fake\\"}"}}'
+"""
+
+
+class MemoryCapTest(Base):
+    """A rewrite agent that runs away is stopped as one failed rewrite: the
+    reason reaches the station's log line, the issue backs off, a sibling
+    rewrite and the rest of the machine are untouched."""
+
+    def setUp(self):
+        super().setUp()
+        self.bin = Path(self._tmp.name) / "bin"
+        self.bin.mkdir()
+        for name, body in (("sandbox-exec", FAKE_SANDBOX), ("codex", FAKE_CODEX)):
+            (self.bin / name).write_text(body)
+            (self.bin / name).chmod(0o755)
+        home = Path(self._tmp.name) / "home"
+        home.mkdir()
+        patch = mock.patch.dict(os.environ, {
+            "HOME": str(home), "LOOM_HOME": str(home / "loom"),
+            "PATH": "%s:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin" % self.bin,
+            "LOOM_REWRITE_MEM_GB": "0.15", "LOOM_AGENT_MEM_POLL": "1"})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_runaway_rewrite_agent_fails_that_rewrite_with_the_cap_named_and_backs_off(self):
+        other = subprocess.Popen(
+            [sys.executable, "-c", "import time; held = b'x' * (300 * 1048576); time.sleep(120)"])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        self.fake.add_triage(7)
+        self.fake.add_triage(8)
+        st = self.station(cmd="%s - codex/test-model" % shlex.quote(str(WRAPPER)))
+        started = time.time()
+        err = self.run_station(st)
+        # A pass that started the jobs waits 10 seconds for them; a later
+        # pass writes the answer of one that took longer.
+        while time.time() - started < 60 and "_jobs" in self.ledger(st) and self.ledger(st)["_jobs"]:
+            time.sleep(1)
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                st.collect_rewrite_jobs()
+            err += buf.getvalue()
+        ledger = self.ledger(st)
+        self.assertEqual(ledger["_jobs"], {}, err)
+        self.assertRegex(err, r"rewrite %s#7 wrote nothing: the agent command exited 1: rewrite_agent: "
+                              r"the rewrite agent's processes held \d+ MB, over the 153 MB cap "
+                              r"\(LOOM_REWRITE_MEM_GB\)" % REPO)
+        # Backed off like any failed command.
+        failed = ledger[KEY]["failed"]
+        self.assertEqual(failed["7"]["count"], 1)
+        self.assertEqual(failed["7"]["until"], st.now + station.REWRITE_FAIL_BACKOFF)
+        # The sibling job answered, and nothing outside the run was stopped.
+        self.assertIn("rewrite %s#8: skip" % REPO, err)
+        self.assertNotIn("8", failed)
+        self.assertIsNone(other.poll(), "a process outside the run was stopped")
+        self.assertEqual(os.listdir(os.path.join(st.state, station.REWRITE_JOBS_DIR)), [])
+
+    def ledger(self, st):
+        with open(os.path.join(st.state, "rewrite.json")) as fh:
+            return json.load(fh)
 
 
 if __name__ == "__main__":
