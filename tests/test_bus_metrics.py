@@ -451,6 +451,36 @@ class MetricsTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 metrics.Collector(self.gh, [REPO], self.home, NOW, "Review").generic_files()
 
+    def test_a_tree_with_no_git_is_walked_with_the_same_exclusions(self):
+        # The station runs from a source tarball: no .git, so git ls-files
+        # would fail. The walk finds the same files a work tree tracks.
+        # One of GENERIC_TERMS, built here so this file carries no project
+        # word itself (tests/test_no_project_words.py).
+        word = "gu" + "ild"
+        root = tempfile.mkdtemp(dir=self.home)
+        files = {
+            "bus/game.py": "%s = 1\n" % word,
+            "bus/plain.py": "nothing here\n",
+            "lanes/run.sh": "echo %s\n" % word,
+            "README.md": "a %s of its own\n" % word,
+            "bus/metrics.py": word,
+            "tests/test_game.py": word,
+            "docs/notes.md": word,
+            ".github/ci.yml": word,
+            ".hidden": word,
+            "bus/.cache/x.py": word,
+            "bus/__pycache__/game.cpython-313.py": word,
+            "bus/game.cpython-313.pyc": word,
+        }
+        for rel, text in files.items():
+            path = os.path.join(root, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as fh:
+                fh.write(text)
+        with mock.patch.object(metrics.subprocess, "run", side_effect=AssertionError("git ran")):
+            found = metrics.Collector(self.gh, [REPO], self.home, NOW, "Review").generic_files(root)
+        self.assertEqual(["README.md", "bus/game.py", "lanes/run.sh"], sorted(found))
+
     def _idle_slot(self):
         path = os.path.join(self.home, "state", "station", "slot-samples.jsonl")
         with open(path, "w") as fh:
