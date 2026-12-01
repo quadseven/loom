@@ -122,6 +122,7 @@ from . import watch
 from . import workersai
 from . import weakened
 from . import labels
+from .labels import no_lane_runs as _no_lane_runs
 from . import lock
 from .brain import HUMAN_MARKER, LANES_REPUBLISH, human as brain_human
 from . import home_repo
@@ -6132,8 +6133,8 @@ class Station:
 
     def _try_ticket(self, repo: str, lane: str, issue: Dict[str, Any],
                     free: List[str]) -> bool:
-        if RUNAWAY in _label_names(issue):
-            return False
+        if _no_lane_runs(_label_names(issue)):
+            return False  # no lane may run it (bus/labels.py NO_LANE_RUNS)
         if self._owned_elsewhere(repo, issue):
             return False
         if self._skip_known(repo, issue):

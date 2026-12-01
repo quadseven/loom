@@ -3437,6 +3437,49 @@ class Queued(Base):
             "%s#8" % REPO: factory.NO_FREE_LANE,
             "%s#10" % REPO: "no free lane takes model (its Model: line names no model id)"})
 
+    def test_a_held_queued_ticket_is_placed_on_no_lane(self):
+        for label in (factory.RUNAWAY, "needs-brain"):
+            with self.subTest(label=label):
+                self.setUp()
+                self.queued(7)
+                self.gh.issues[7]["labels"].append({"name": label})
+                worker = self.assign(available=["codex"])
+                self.assertEqual((factory._state(self.gh.issues[7]), self.lane(7)), ("queued", ""))
+                self.assertEqual(worker.waits["%s#7" % REPO], "waits for the brain (%s)" % label)
+
+    def test_a_held_hand_off_ticket_is_not_handed_back_to_a_lane(self):
+        for label in (factory.RUNAWAY, "needs-brain"):
+            with self.subTest(label=label):
+                self.setUp()
+                self.queued(7)
+                self.gh.issues[7]["labels"] += [{"name": factory.HANDOFF_LABEL}, {"name": label}]
+                self.assign(available=["codex"])
+                self.assertEqual((factory._state(self.gh.issues[7]), self.lane(7)), ("queued", ""))
+                self.assertIn(factory.HANDOFF_LABEL, factory._labels(self.gh.issues[7]))
+                self.assertEqual(self.gh.comments.get(7, []), [])
+
+    def test_a_slot_holding_only_a_held_ticket_is_free_for_the_next_real_one(self):
+        for label in (factory.RUNAWAY, "needs-brain"):
+            with self.subTest(label=label):
+                self.setUp()
+                self.gh.ticket(7, "briefed", lane="codex", body="Difficulty: medium\n\n## Why\nx\n")
+                self.gh.issues[7]["labels"].append({"name": label})
+                self.queued(8)
+                worker = self.assign(available=["codex"])
+                self.assertEqual(worker.load.get("codex", 0), 1)
+                self.assertEqual((factory._state(self.gh.issues[8]), self.lane(8)),
+                                 ("briefed", "codex"))
+
+    def test_a_ticket_is_placeable_again_when_its_hold_is_lifted(self):
+        self.queued(7)
+        self.gh.issues[7]["labels"].append({"name": factory.RUNAWAY})
+        self.assign(available=["codex"])
+        self.assertEqual(self.lane(7), "")
+        self.gh.issues[7]["labels"] = [x for x in self.gh.issues[7]["labels"]
+                                       if x["name"] != factory.RUNAWAY]
+        self.assign(available=["codex"])
+        self.assertEqual((factory._state(self.gh.issues[7]), self.lane(7)), ("briefed", "codex"))
+
     def test_an_unclaimed_hand_off_ticket_returns_when_a_lane_of_its_tier_is_free(self):
         # 128 of 200 queued tickets sat in the hand-off pool, 120 of them
         # unclaimed, while lanes of their tiers beat available and idle: the
@@ -4507,6 +4550,39 @@ class Tickets(Base):
         self.assertIn("back to the queue", self.gh.comments[7][0]["body"])
         self.assertNotIn("loom:rung", "".join(c["body"] for c in self.gh.comments[7]))
 
+    def test_a_held_ticket_on_a_lane_goes_off_every_lane_with_one_note(self):
+        # A runaway or a ticket held for the brain is claimed by no lane, yet
+        # it was moved lane to lane every few hours, each slot idling while it
+        # held the ticket: one went 23 places in two days. It stays on none.
+        for label in (factory.RUNAWAY, "needs-brain"):
+            with self.subTest(label=label):
+                self.setUp()
+                self.stalled(7)
+                self.gh.issues[7]["labels"].append({"name": label})
+                f = self.go()
+                names = [x["name"] for x in self.gh.issues[7]["labels"]]
+                self.assertIn("loom:queued", names)
+                self.assertNotIn("loom:briefed", names)
+                self.assertIn(label, names)
+                self.assertFalse([n for n in names if n.startswith("lane:")], names)
+                self.assertEqual(f.load.get("codex", 0), 0)
+                self.assertEqual(len(self.gh.comments[7]), 1)
+                self.assertIn(label, self.gh.comments[7][0]["body"])
+                self.go()
+                self.assertEqual(len(self.gh.comments[7]), 1)
+
+    def test_a_held_ticket_that_is_not_stalled_still_goes_off_its_lane(self):
+        self.gh.ticket(7, "briefed", lane="codex", body="Difficulty: medium\n\n## Why\nx\n")
+        self.gh.issues[7]["labels"].append({"name": factory.RUNAWAY})
+        self.go()
+        self.assertEqual(self.lane(7), "")
+
+    def test_a_held_ticket_whose_brief_is_in_the_inbox_is_left_alone(self):
+        self.stalled(7)
+        self.gh.issues[7]["labels"].append({"name": factory.RUNAWAY})
+        self.go(in_inbox=["%s#7" % REPO])
+        self.assertEqual((self.lane(7), self.gh.comments.get(7, [])), ("codex", []))
+
     def test_a_stall_whose_brief_is_in_the_inbox_is_not_requeued(self):
         # The station wrote the brief and has yet to move the label: a run
         # is starting, not stalled.
@@ -4641,13 +4717,15 @@ class Tickets(Base):
         self.assertIn("Held 48 hours by After: waiting for #5", said[0])
         self.assertIn("needs-brain", [x["name"] for x in self.gh.issues[7]["labels"]])
         self.go()
-        self.assertEqual(len(self.gh.comments[7]), 1)
+        # The next pass reports nothing more to the brain; the held ticket
+        # only leaves its lane (one status note, the held-ticket rule).
+        self.assertEqual(len([c for c in self.gh.comments[7] if "Held 48 hours" in c["body"]]), 1)
 
     def test_a_hold_the_brain_already_heard_about_is_left_alone(self):
         self.waiting(age=factory.HOLD_STUCK + 600)
         self.gh.issues[7]["labels"].append({"name": "needs-brain"})
         self.go()
-        self.assertEqual(self.gh.comments[7], [])
+        self.assertEqual([c for c in self.gh.comments[7] if "Held 48 hours" in c["body"]], [])
 
     def test_a_merged_dependency_is_no_hold_and_the_ticket_stalls_as_usual(self):
         self.waiting(dependency="merged")
@@ -4770,12 +4848,15 @@ class Tickets(Base):
         self.assertIn("loom:queued", {x["name"] for x in self.gh.issues[7]["labels"]})
 
     def test_a_ticket_held_for_the_brain_or_a_runaway_is_not_moved(self):
+        # Never moved to another lane, even a free one; it leaves the lane for
+        # the queue, where nothing places it while the hold stands.
         for label in ("needs-brain", factory.RUNAWAY):
             with self.subTest(label=label):
                 self.setUp()
                 self.all_limited(5 * 86400, labels=(label,), up=("claude",))
-                self.assertEqual(self.lane(7), "codex")
-                self.assertEqual(self.gh.comments.get(7, []), [])
+                self.assertEqual(self.lane(7), "")
+                self.assertIn("loom:queued", {x["name"] for x in self.gh.issues[7]["labels"]})
+                self.assertEqual(len(self.gh.comments.get(7, [])), 1)
                 self.setUp()
                 self.gh.ticket(7, "briefed", lane="opencode-go-2",
                                body="Difficulty: medium\n\n## Why\nx\n")
@@ -4785,8 +4866,7 @@ class Tickets(Base):
                     self.gh.ticket(n, "briefed", lane=other)
                 self.go(limited=["opencode-go-2"], available=busy,
                         limit_until={"opencode-go-2": NOW + 11 * 86400})
-                self.assertEqual(self.lane(7), "opencode-go-2")
-                self.assertNotIn("loom:queued", {x["name"] for x in self.gh.issues[7]["labels"]})
+                self.assertNotIn(self.lane(7), busy)
 
     def test_a_ticket_whose_lane_frees_up_soon_keeps_waiting_for_it(self):
         self.others_busy_on("opencode-go-2", 30 * 60)
