@@ -41,6 +41,9 @@ GREEN = ("success", "neutral", "skipped")
 # A ticket label that holds the merge for a person or the brain.
 HOLD_LABEL = "needs-brain"
 SENSITIVE_LABEL = "class:sensitive"
+# A ticket whose work already merged: its open lane pull request is a
+# leftover to close, not one Loom should land.
+DONE_STATES = {"loom:merged", "loom:shipped", "loom:verified"}
 
 
 def _ts(value: Any) -> float:
@@ -105,6 +108,8 @@ def kind(pr: Mapping[str, Any], ticket: Optional[Mapping[str, Any]],
     since = approved_at(runs, check)
     if not since or now - since < WAIT_AGE:
         return ""
+    if set(_names(ticket)) & DONE_STATES:
+        return ""  # a leftover: another pull request already merged the work
     return PERSON if held_for(pr, ticket) else LAND
 
 

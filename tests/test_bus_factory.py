@@ -4455,6 +4455,53 @@ class Tickets(Base):
         self.assertEqual(self.closed, [])
         self.assertEqual(len(self.kept_notes(70)), 1)
 
+    # loom#3534: a past-ladder pull request kept open for the hand-off was
+    # fixed by another session and approved on its head with every check
+    # green, then waited days: the judge reads only loom:pr tickets, so it
+    # was never landed, while the hygiene step merged its base in hourly.
+    def approved_and_green(self, number):
+        sha = self.gh.pulls[number]["head"]["sha"]
+        self.gh.runs[sha] = [
+            {"name": "unittest", "status": "completed", "conclusion": "success",
+             "completed_at": iso(900)},
+            {"name": factory.DEFAULT_REVIEW_CHECK, "status": "completed",
+             "conclusion": "success", "completed_at": iso(600),
+             "output": {"title": "Elder clear - no markings", "summary": ""}}]
+        self.review(number)
+
+    def test_a_past_ladder_pull_request_approved_and_green_on_its_head_lands(self):
+        self.handed_off_past_ladder()
+        self.gh.pull(70, 7)
+        self.approved_and_green(70)
+        self.go()
+        self.assertEqual(self.merged, [(70, (REPO, 7))])
+        self.assertEqual(self.closed, [])
+        names = [x["name"] for x in self.gh.issues[7]["labels"]]
+        self.assertIn("loom:pr", names)
+        self.assertNotIn("loom:failed", names)
+        self.assertNotIn(factory.HANDOFF_LABEL, names)
+
+    def test_a_past_ladder_pull_request_a_person_claimed_is_left_to_them(self):
+        self.handed_off_past_ladder()
+        self.gh.issues[7]["labels"].append({"name": "claim:alice-example"})
+        self.gh.pull(70, 7)
+        self.approved_and_green(70)
+        self.go()
+        self.assertEqual(self.merged, [])
+        self.assertIn({"name": "loom:failed"}, self.gh.issues[7]["labels"])
+
+    def test_a_past_ladder_pull_request_with_a_neutral_review_or_an_open_thread_stays_failed(self):
+        for neutral in (True, False):
+            self.setUp()
+            self.handed_off_past_ladder()
+            self.gh.pull(70, 7, resolved=neutral)
+            self.approved_and_green(70)
+            if neutral:
+                self.gh.runs["sha70"][1]["conclusion"] = "neutral"
+            self.go()
+            self.assertEqual(self.merged, [], neutral)
+            self.assertIn({"name": "loom:failed"}, self.gh.issues[7]["labels"], neutral)
+
     def test_a_stuck_ticket_past_the_ladder_approved_on_its_head_keeps_its_pull_request(self):
         # The climb-or-stop path.
         self.gh.ticket(5, "pr")
