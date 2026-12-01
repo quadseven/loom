@@ -830,6 +830,8 @@ class _GqlParser:
 
     def take(self, kind=None, value=None):
         tok = self.peek()
+        if tok[0] == "end":  # every loop takes a token, so none runs past the end
+            raise Unplaced("a GraphQL document the guard cannot read (it ends early)")
         if (kind and tok[0] != kind) or (value is not None and tok[1] != value):
             raise Unplaced("a GraphQL document the guard cannot read (expected %s, got %r)" % (
                 value or kind, tok[1]))

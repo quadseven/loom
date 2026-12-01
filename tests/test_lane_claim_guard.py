@@ -169,6 +169,13 @@ class LaneClaimGuardTest(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("gh api -X PUT repos/example/repo/pulls/7/update-branch", self.calls())
 
+    def test_an_open_pull_request_with_no_claim_is_admitted(self):
+        self.pull(["loom:pr", "class:logic"])
+        run = self.wrapped("pr", "merge", "7", "-R", "example/repo")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(self.calls(), ["gh api repos/example/repo/issues/7",
+                                        "gh pr merge 7 -R example/repo"])
+
     def test_a_github_read_that_fails_refuses_the_write(self):
         run = self.wrapped("pr", "merge", "7", "-R", "example/repo", FAKE_API_FAIL="1")
         self.assertEqual(run.returncode, 1, run.stderr)
