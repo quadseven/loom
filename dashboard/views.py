@@ -850,6 +850,33 @@ def _scorecard_section(rows):
                     table, "%d demoted" % len(demoted) if demoted else "none demoted")
 
 
+def _lane_table_section(rows):
+    """Per lane: active, limited until, benched, environment broken, and the
+    last 24 hours of finished briefs. Shown only when the status comment
+    carries the table; an older comment renders as before."""
+    if not rows:
+        return ""
+    esc = html.escape
+    yes = lambda value: "yes" if value else "no"
+    body = "".join(
+        '<tr class="%s"><th scope="row">%s</th><td>%s</td><td>%s</td><td>%s</td><td>%s</td>'
+        '<td>%d</td><td>%d</td><td>%d</td></tr>' % (
+            "lane-table-broken" if r["env_broken"] else "", esc(r["lane"]), yes(r["active"]),
+            esc(r["limited_until"] or "-"), yes(r["benched"]), yes(r["env_broken"]),
+            int(r["done"]), int(r["failed"]), int(r["env_failed"]))
+        for r in rows)
+    table = ('<div class="scorecard-scroll"><table class="results-table lane-table"><thead><tr>'
+             '<th>lane</th><th>active</th><th>limited until (UTC)</th><th>benched</th>'
+             '<th>env broken</th><th>done 24h</th><th>failed 24h</th><th>env failed 24h</th>'
+             '</tr></thead><tbody>%s</tbody></table></div>' % body)
+    broken = sum(1 for r in rows if r["env_broken"])
+    return _section("table", "Lane table",
+                    "Each lane's state now and its finished briefs over the last 24 hours. A "
+                    "failure of the lane's environment (setup, base check, sandbox, network) is "
+                    "counted as env failed and is never counted as a failed brief or against a model.",
+                    table, "%d env broken" % broken if broken else "none env broken")
+
+
 def render_lanes(data):
     lanes = list(data.get("lanes") or [])
     states = {lane["lane"]: lane_state(lane) for lane in lanes}
@@ -871,6 +898,8 @@ def render_lanes(data):
                           "Each lane's ticket or hold reason, its model (with its newest pull request), "
                           "last heartbeat (UTC) and quota. Held lanes come first.",
                           "".join(groups), _plural(len(lanes), "lane")))
+
+    parts.append(_lane_table_section(data.get("lane_table") or []))
 
     parts.append(_section("routing", "How tickets are routed",
                           "Which lanes may take a ticket of each difficulty, best first, and the model ladder "
