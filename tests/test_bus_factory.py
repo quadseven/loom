@@ -5461,6 +5461,28 @@ class Helpers(unittest.TestCase):
         f = factory.Factory(gh, [REPO], NOW, trusted=["alice-example"])
         self.assertEqual(f._review_state(REPO, 1, "sha", NOW), "reviewed")
 
+    def test_a_mapped_repo_waits_for_its_own_review_check(self):
+        # LOOM_REVIEW_CHECKS (review_checks) names a repo's own check: that
+        # repo is reviewed only once its own check ran on the head, and a
+        # repo not in the map still waits for the global one.
+        other = "example-owner/other"
+        gh = FakeGitHub()
+        names = {"elder": factory.DEFAULT_REVIEW_CHECK, "fact": "Fact check"}
+
+        def rest(method, path, body=None, etag=None, ok=()):
+            sha = path.split("/commits/")[1].split("/")[0]
+            runs = [{"name": names[sha], "status": "completed"}] if "page=1" in path else []
+            return Response(200, {"check_runs": runs})
+        gh.rest = rest
+        f = factory.Factory(gh, [REPO, other], NOW, trusted=["alice-example"],
+                            review_checks={REPO.upper(): "Fact check"})
+        self.assertEqual(f.check_for(REPO), "Fact check")
+        self.assertEqual(f.check_for(other), factory.DEFAULT_REVIEW_CHECK)
+        self.assertEqual(f._review_state(REPO, 1, "elder", 0), "unreviewed")
+        self.assertEqual(f._review_state(REPO, 1, "fact", 0), "reviewed")
+        self.assertEqual(f._review_state(other, 2, "fact", 0), "unreviewed")
+        self.assertEqual(f._review_state(other, 2, "elder", 0), "reviewed")
+
     def test_a_check_judged_by_its_newest_run_not_a_stale_failure(self):
         gh = FakeGitHub()
         seen = []
@@ -5522,7 +5544,7 @@ class Helpers(unittest.TestCase):
 
         class Fake:
             def __init__(self, gh, repos, now, trusted, review_check, limited, review_bot=None,
-                         no_test_repos=(), available=None, briefers=(), held=(),
+                         review_checks=None, no_test_repos=(), available=None, briefers=(), held=(),
                          model_limits=None, silent=None, down=(), limit_until=None,
                          benched=(), known_waits=None, plan_check=None, demoted=None,
                          no_lane_since=None):

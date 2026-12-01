@@ -107,7 +107,7 @@ def _actions(entry: Dict[str, Any], pr: Dict[str, Any] | None,
             pr['number'], html.escape(str(pr['head']), quote=True), html.escape(ask['key'], quote=True)))
 
 
-def _review_facts(number: int, pr: Dict[str, Any], tier: str, head: str,
+def _review_facts(repo: str, number: int, pr: Dict[str, Any], tier: str, head: str,
                   threads: List[Dict[str, Any]], reviews: List[Dict[str, Any]],
                   checks: List[Dict[str, Any]]) -> Dict[str, Any]:
     return {'number': number, 'title': pr.get('title'), 'html_url': pr.get('html_url'),
@@ -115,7 +115,7 @@ def _review_facts(number: int, pr: Dict[str, Any], tier: str, head: str,
             'brain_review': any(label.get('name') == 'class:sensitive' for label in pr.get('labels') or []),
             'state': 'merged' if pr.get('merged_at') else pr.get('state'),
             'review_summary': '\n\n'.join(str((check.get('output') or {}).get('summary') or '')
-                                         for check in checks if check.get('name') == brain.review_check_name()),
+                                         for check in checks if check.get('name') == brain.review_check_name(repo)),
             'threads': [{'text': str(node['comments']['nodes'][0].get('body') or ''),
                          'resolved': bool(node.get('isResolved'))} for node in threads],
             'reviews': reviews,
@@ -199,7 +199,7 @@ class Details:
             checks = self._checks(base, head)
             reviews = self.gh.paginate('%s/pulls/%d/reviews' % (base, number))
             raw_threads = self._threads(repo, number)
-            result['pr'] = _review_facts(number, pr, tier, head, raw_threads,
+            result['pr'] = _review_facts(repo, number, pr, tier, head, raw_threads,
                                          self._elder_reviews(reviews), checks)
         except (GitHubError, OSError, ValueError, KeyError, TypeError):
             result['errors']['Review facts'] = 'unavailable'

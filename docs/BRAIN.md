@@ -482,13 +482,22 @@ repo for Loom in one step, and a second run changes nothing:
   is that operator's, so onboard opens this Loom's own beside it. An open
   backlog goal home without the line is left as it is, and onboard prints the
   line to add by hand;
-- checks whether the review check (`--review-check`, else
-  `LOOM_REVIEW_CHECK`, else `Grug - Elder`) ran on any of the repo's last 5
-  pull requests, and prints a `warning:` line when it did not, because the
-  factory never merges a pull request without it;
+- checks whether the review check (`--review-check`, else the repo's entry
+  in `LOOM_REVIEW_CHECKS`, else `LOOM_REVIEW_CHECK`, else `Grug - Elder`) ran
+  on any of the repo's last 5 pull requests, and prints a `warning:` line
+  when it did not, because the factory never merges a pull request without it;
 - says whether the repo is private, and prints the `LOOM_REPOS` value with
-  the repo added. It does not edit any config. Copy that line into the
-  brain's and the station's settings yourself.
+  the repo added. When `--review-check` differs from the global review check
+  it also prints the `LOOM_REVIEW_CHECKS` value with the repo's entry set. It
+  does not edit any config. Copy those lines into the brain's and the
+  station's settings yourself.
+
+A repo's own review check: `LOOM_REVIEW_CHECKS` holds space separated
+`OWNER/REPO=Check_name` words, an underscore read as a space (so
+`example-owner/example-repo=Fact_check` names `Fact check`). The brain's
+merge, status and resume reads and the factory hold a repo named there for
+its own check instead of `LOOM_REVIEW_CHECK`; a repo not named keeps the
+global one.
 
 ## Triage
 

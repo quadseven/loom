@@ -18197,6 +18197,7 @@ class Station:
         return factory.Factory(self.gh, repos, self.now, trusted=self.s.authors,
                                briefers=self.s.briefers,
                                review_check=self.s.review_check,
+                               review_checks=brain.review_checks(dict(os.environ)),
                                review_bot=self.s.review_bot,
                                plan_check=self.s.plan_check,
                                limited=self.limited_lanes(),
