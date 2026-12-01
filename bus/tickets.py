@@ -11,6 +11,7 @@ lane reads; both are settled before the station claims a ticket.
 from __future__ import annotations
 
 import calendar
+import hashlib
 import json
 import re
 import time
@@ -85,6 +86,8 @@ DIFFICULTIES = ("easy", "medium", "hard")
 # Ticket priority, most urgent first; a ticket without the header is P2.
 PRIORITIES = ("P0", "P1", "P2", "P3")
 DEFAULT_PRIORITY = "P2"
+# Kind labels, in order of the BUSINESS-MODE.md table
+KINDS = ("research", "study", "memo", "outreach", "plan")
 # Labels whose tickets go ahead of every priority: a fault to fix now.
 FIRST_LABELS = ("loom:urgent", "loom:regression", "loom:revert")
 
@@ -172,7 +175,7 @@ def rewritten_source(body: Any) -> Optional[int]:
     return int(found.group(1)) if found else None
 
 
-HEADER_RE = re.compile(r"(Difficulty|Priority|Foundational|Model|Base|Not before|After|Deliverable|Repairs incident):[ \t]*(.*)")
+HEADER_RE = re.compile(r"(Difficulty|Priority|Foundational|Model|Base|Not before|After|Deliverable|Repairs incident|Kind):[ \t]*(.*)")
 _HEADER_KEYS_RE = re.compile(
     r"(?:^|(?<=[ \t]))(Difficulty|Priority|Foundational|Model|Base|Not before|After|Deliverable|Repairs incident):")
 
@@ -287,6 +290,8 @@ _HEADER_RULES = {
                      lambda v: "Foundational: must be yes"),
     "Deliverable": (lambda v: v == "answer",
                     lambda v: "Deliverable: must be answer"),
+    "Kind": (lambda v: v in ("research", "study", "memo", "outreach", "plan"),
+             lambda v: "Kind: must be one of research, study, memo, outreach, or plan"),
 }
 
 
@@ -392,6 +397,50 @@ def priority_of(issue: Dict[str, Any]) -> str:
         return parse(issue.get("body"))[0].get("Priority", DEFAULT_PRIORITY)
     except ValueError:
         return DEFAULT_PRIORITY
+
+
+def kind_of(body: str) -> Optional[str]:
+    """The ticket's Kind: header, or None when it has none."""
+    try:
+        headers, _ = parse(body)
+        return headers.get("Kind")
+    except ValueError:
+        return None
+
+
+def kind_required_sections(body: str) -> Optional[Verdict]:
+    """Why a kind ticket with required sections missing gets no lane, or None.
+
+    A ticket with no Kind: header passes through (no change to existing
+    behavior). A kind ticket must have question, scope, output path and
+    acceptance criteria drawn from its kind's required fields. The exact
+    sections and fields are defined in docs/BUSINESS-MODE.md.
+    """
+    kind = kind_of(body)
+    if kind is None:
+        return None
+
+    # Required sections (in order) for each kind
+    required_sections = {
+        "research": ("Summary", "Question", "Findings", "Estimates", "Confidence", "Not verified", "Sources", "Next questions"),
+        "study": ("Summary", "Subject", "Channels and messaging", "Strengths and gaps", "Confidence", "Not verified", "Sources"),
+        "memo": ("Decision needed", "Options", "Criteria", "Evidence", "Recommendation", "Risks", "Disagreements", "Not verified", "Sources", "Owner decision"),
+        "outreach": ("Why this recipient", "Message", "What we ask for", "Facts used", "Notes for the sender", "Follow-up plan", "Not verified"),
+        "plan": ("Goal and metric", "Audience", "Channels and tactics", "Budget", "Timeline", "Risks", "Assumptions", "What we will not do", "Sources", "Not verified"),
+    }
+
+    # Extract each required section
+    missing = []
+    for section in required_sections.get(kind, ()):
+        if not _section(body, section).strip():
+            missing.append(section)
+
+    if missing:
+        stamp = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
+        return Verdict("kind", f"kind-{stamp}",
+                       "%s ticket missing required sections: %s" % (kind, ", ".join(missing)))
+
+    return None
 
 
 def _names(issue: Dict[str, Any]) -> set:

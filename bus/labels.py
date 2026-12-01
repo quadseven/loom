@@ -147,6 +147,12 @@ LABELS: Dict[str, Dict[str, str]] = {
     "tier:deploy-config": {"color": "fbca04", "description": "Risk tier: deploy or dependency config"},
     "tier:security": {"color": "b60205", "description": "Risk tier: workflows, gates or sensitive paths"},
     "tier:cross-repo": {"color": "d93f0b", "description": "Risk tier: a pin or another repo"},
+    # Kind labels (bus/brief_check.py, docs/BUSINESS-MODE.md)
+    "kind:research": {"color": "0e8a16", "description": "Research brief"},
+    "kind:study": {"color": "0e8a16", "description": "Competitor or brand study"},
+    "kind:memo": {"color": "0e8a16", "description": "Decision memo"},
+    "kind:outreach": {"color": "0e8a16", "description": "Outreach draft"},
+    "kind:plan": {"color": "0e8a16", "description": "Marketing or other plan"},
     # Why a ticket waits, set where the station or factory decides it waits
     # and cleared at the claim: a label change sends no email, a comment does.
     "wait:gate": {"color": "fef2c0", "description": "Waiting: the unproven-work gate holds its goal"},
@@ -167,7 +173,7 @@ for _lane in LANES:
     LABELS["lane:" + _lane] = {"color": "bfdadc",
                                "description": "Work for the %s lane" % _lane}
 
-MANAGED_PREFIXES = ("loom:", "lane:", "class:", "tier:", "wait:")
+MANAGED_PREFIXES = ("loom:", "lane:", "class:", "tier:", "wait:", "kind:")
 WAIT_PREFIX = "wait:"
 # One label asks a person. The old names read as it until a write to the
 # ticket migrates them (bus/label_pass.py, loom#2278).
