@@ -1452,7 +1452,7 @@ def _merge_refusals(gh: GitHub, repo: str, pr: Dict[str, Any],
     elif tier != merge_tier.REVERT:
         # merge refuses an auto tier unless the review check succeeded on the
         # head (a neutral run is not enough), so status says so too.
-        check = review_check_name(repo)
+        check = review_check_name(repo=repo)
         if _node_review_check(node, check) is False:
             found.append("review check %s not success on head" % check)
     refusal = _repo_cap_refusal(gh, repo, caps, now)
@@ -2143,7 +2143,7 @@ def _status_pass(gh: GitHub, repos: List[str], lanes_repo: str, env: Dict[str, s
     waiting: Dict[str, Dict[str, Any]] = {}
     late: List[str] = []
     for repo, done, value in per_repo.each(
-            order, lambda r: _status_read(reads, r, now, bot, authors, review_check_name(r, env),
+            order, lambda r: _status_read(reads, r, now, bot, authors, review_check_name(env, r),
                                      caps, hold, stop),
             seconds, READ_WORKERS, clock=lambda: _clock(), until=stop):
         kind, lines = _status_outcome(repo, done, value, seconds)
@@ -5294,7 +5294,7 @@ def onboard(gh: GitHub, repo: str, review_check: Optional[str] = None,
     env = os.environ if env is None else env
     if operator is not None and not tickets._OPERATOR_RE.match("Operator: " + operator):
         raise ValueError("--operator %r is not a GitHub login" % operator)
-    check = review_check or review_check_name(repo, env)
+    check = review_check or review_check_name(env, repo)
     info = gh.rest("GET", "/repos/%s" % repo).data or {}
     lines = ["%s is %s" % (repo, "private: its briefs never go to lanes that train on prompts"
                            if info.get("private") else "public")]
@@ -5308,7 +5308,7 @@ def onboard(gh: GitHub, repo: str, review_check: Optional[str] = None,
     if repo not in repos:
         repos.append(repo)
     lines.append('LOOM_REPOS="%s"' % " ".join(repos))
-    if check != review_check_name("", env):
+    if check != review_check_name(env):
         lines.append(_review_checks_line(repo, check, env))
     return lines
 
@@ -6192,7 +6192,7 @@ def merge(gh: GitHub, repo: str, number: int,
             from . import factory
             bot = ((os.environ if env is None else env).get("LOOM_REVIEW_BOT", "").strip()
                    or factory.DEFAULT_REVIEW_BOT)
-            _validate_sensitive_merge(gh, repo, details, bot, review_check_name(repo, env))
+            _validate_sensitive_merge(gh, repo, details, bot, review_check_name(env, repo))
         association, issue = _validated_ticket(gh, repo, number, pr, ticket, "pr")
         owner = owned_elsewhere(issue, env)
         if owner is not None:
@@ -6589,7 +6589,7 @@ def _refuse_risk_tier(gh: GitHub, repo: str, number: int, pr: Dict[str, Any],
             asked = "" if outcome in ("asked", "already") else " (%s)" % outcome
         raise ValueError("held for the operator: %s%s" % (reason, asked))
     sha = str(details.get("headRefOid") or (pr.get("head") or {}).get("sha") or "")
-    check = review_check_name(repo, env)
+    check = review_check_name(env, repo)
     if not sha or not _review_check_passed(gh, repo, sha, check):
         raise ValueError("a %s change merges on its own only when the review check %s "
                          "succeeded on its head commit" % (tier, check))
@@ -6709,7 +6709,7 @@ def _fix_cancellation(gh: GitHub, repo: str, number: int, comments: List[Any],
     if not _checks_green(details):
         return None
     sha = str(details.get("headRefOid") or "")
-    check = review_check_name(repo, env)
+    check = review_check_name(env, repo)
     if not sha or not _review_check_passed(gh, repo, sha, check):
         return None
     found = _fix_round(body)
@@ -7050,11 +7050,12 @@ def review_checks(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     return found
 
 
-def review_check_name(repo: str, env: Optional[Dict[str, str]] = None) -> str:
+def review_check_name(env: Optional[Dict[str, str]] = None, repo: str = "") -> str:
     """The check run that must have run on a head of `repo` before it lands:
     the repo's own check from `LOOM_REVIEW_CHECKS`, else the operator's
     global review check, `LOOM_REVIEW_CHECK` (factory default). An empty
-    `repo` reads the global one."""
+    `repo` reads the global one. `env` defaults to the process
+    environment."""
     from . import factory  # factory imports this module
     own = review_checks(env).get(repo.lower()) if repo else None
     raw = (os.environ if env is None else env).get("LOOM_REVIEW_CHECK", "")
@@ -7133,7 +7134,7 @@ def _validate_adopt_pr(gh: GitHub, repo: str, pr: Dict[str, Any],
     # loom#509). A logic, sensitive or unlabeled pull request needs success:
     # an operator's or brain's ticketless pull request carries no class label.
     if not sha or not _review_check_passed(
-            gh, repo, sha, review_check_name(repo, env),
+            gh, repo, sha, review_check_name(env, repo),
             allow_neutral=change_class.class_of(pr) in ("docs", "tests")):
         raise ValueError("the review check has not passed on the head commit")
 
@@ -8898,7 +8899,7 @@ def _sensitive_resume_lines(gh: GitHub, repos: Sequence[str], now: datetime,
     read for `repos`), oldest first."""
     if ready is None:
         ready = [item for repo in repos
-                 for item in _ready_sensitive_in(gh, repo, now, review_check_name(repo, env))]
+                 for item in _ready_sensitive_in(gh, repo, now, review_check_name(env, repo))]
     ready = list(ready)
     ready.sort(key=lambda item: (item["created"], item["repo"], int(item["pr"]["number"])))
     out = ["", "## Sensitive pull requests (up to %d, oldest first)" % SENSITIVE_RESUME_MAX]
@@ -9158,7 +9159,7 @@ def _resume_pass(gh: GitHub, repos: List[str], holder: str, authors: Sequence[st
 
     def gather(repo: str) -> Tuple[Any, ...]:
         _progress("resume: reading %s (requests: %d)" % (repo, getattr(gh, "requests", 0)))
-        return _resume_one(reads, repo, authors, shared, now, review_check_name(repo, env),
+        return _resume_one(reads, repo, authors, shared, now, review_check_name(env, repo),
                            trusted, stop)
 
     # The lightest repos are read first, as status reads them (lightest_first):
@@ -9672,7 +9673,7 @@ def _nothing_to_fix(gh: GitHub, repo: str, pr: int,
             or author not in {a.lower() for a in trusted_authors(env)}):
         return None
     sha = str(details.get("headRefOid") or "")
-    check = review_check_name(repo, env)
+    check = review_check_name(env, repo)
     from . import factory
     bot = (env if env is not None else os.environ).get("LOOM_REVIEW_BOT", "").strip() \
         or factory.DEFAULT_REVIEW_BOT

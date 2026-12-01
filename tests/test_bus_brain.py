@@ -446,7 +446,7 @@ class SensitiveResumeTests(unittest.TestCase):
                 sha = path.split("/")[-2]
                 n = int(sha[3:])
                 passed = next(row[3] for row in entries if row[0] == n)
-                runs = [{"name": brain.review_check_name(REPO, {}), "status": "completed",
+                runs = [{"name": brain.review_check_name({}, REPO), "status": "completed",
                          "conclusion": "success" if passed else "failure"}] if passed else []
                 return reply(200, {"check_runs": runs})
             if path.startswith("/repos/%s/issues/" % REPO):
@@ -1489,7 +1489,7 @@ class SensitiveResumeTests(unittest.TestCase):
                   ("GET", "/repos/%s/pulls" % REPO): reply(200, [self._ticketless_pr()]),
                   ("POST", "/graphql"): reply(200, {"data": {"repository": {"p6": node}}}),
                   ("GET", "/repos/%s/commits/head1/check-runs" % REPO):
-                      reply(200, {"check_runs": [{"name": brain.review_check_name(REPO),
+                      reply(200, {"check_runs": [{"name": brain.review_check_name(repo=REPO),
                                                   "status": "completed",
                                                   "conclusion": "success"}]})}
         routes.update(lanes_routes(()))
@@ -2750,7 +2750,7 @@ class SensitiveResumeTests(unittest.TestCase):
                                     "details": details})
 
     def _passing_check(self):
-        return reply(200, {"check_runs": [{"name": brain.review_check_name(REPO),
+        return reply(200, {"check_runs": [{"name": brain.review_check_name(repo=REPO),
                                            "status": "completed", "conclusion": "success"}]})
 
     def test_merge_refuses_a_sensitive_pr_with_an_open_high_finding(self):
@@ -2992,10 +2992,10 @@ class SensitiveResumeTests(unittest.TestCase):
     def test_review_check_name_reads_the_per_repo_map(self):
         env = {"LOOM_REVIEW_CHECK": "My Review",
                "LOOM_REVIEW_CHECKS": "Example-Owner/Example-Repo=Fact__check  junk =x y="}
-        self.assertEqual(brain.review_check_name(REPO, env), "Fact check")
-        self.assertEqual(brain.review_check_name("example-owner/other", env), "My Review")
-        self.assertEqual(brain.review_check_name("", env), "My Review")
-        self.assertEqual(brain.review_check_name(REPO, {}), "Grug - Elder")
+        self.assertEqual(brain.review_check_name(env, REPO), "Fact check")
+        self.assertEqual(brain.review_check_name(env, "example-owner/other"), "My Review")
+        self.assertEqual(brain.review_check_name(env), "My Review")
+        self.assertEqual(brain.review_check_name({}, REPO), "Grug - Elder")
         self.assertEqual(brain.review_checks(env), {REPO: "Fact check"})
 
     def test_review_check_passed_reads_past_the_first_page(self):
@@ -4819,7 +4819,7 @@ class EscalateTests(unittest.TestCase):
             pr["head"] = dict(pr["head"], repo={"full_name": "someone-else/" + REPO.split("/")[1]})
         routes[("GET", "/pulls/8")] = reply(200, pr)
         routes[("GET", "/commits/abc123/check-runs")] = reply(200, {"check_runs": [
-            {"name": brain.review_check_name(REPO, {}), "status": "completed", "conclusion": review}]})
+            {"name": brain.review_check_name({}, REPO), "status": "completed", "conclusion": review}]})
         return routes
 
     def test_escalate_refuses_a_ticket_whose_pull_request_has_nothing_to_fix(self):
@@ -4832,7 +4832,7 @@ class EscalateTests(unittest.TestCase):
         said = str(caught.exception)
         self.assertIn("pull request #8 has nothing to fix", said)
         self.assertIn("head abc123 is green", said)
-        self.assertIn("the review check %s passed on it" % brain.review_check_name(REPO, {}), said)
+        self.assertIn("the review check %s passed on it" % brain.review_check_name({}), said)
         self.assertIn("no review thread is open", said)
         self.assertEqual([c for c in fake.calls if c[0] in ("PUT", "PATCH")
                           or (c[0] == "POST" and "/graphql" not in c[1])], [])

@@ -115,7 +115,7 @@ def _review_facts(repo: str, number: int, pr: Dict[str, Any], tier: str, head: s
             'brain_review': any(label.get('name') == 'class:sensitive' for label in pr.get('labels') or []),
             'state': 'merged' if pr.get('merged_at') else pr.get('state'),
             'review_summary': '\n\n'.join(str((check.get('output') or {}).get('summary') or '')
-                                         for check in checks if check.get('name') == brain.review_check_name(repo)),
+                                         for check in checks if check.get('name') == brain.review_check_name(repo=repo)),
             'threads': [{'text': str(node['comments']['nodes'][0].get('body') or ''),
                          'resolved': bool(node.get('isResolved'))} for node in threads],
             'reviews': reviews,
