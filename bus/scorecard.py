@@ -63,7 +63,7 @@ import sys
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from . import change_class, difficulty, labels, merge_tier, revert
+from . import change_class, difficulty, labels, merge_tier, revert, scorecard_size
 from .github import GitHubError, TargetReached
 
 FILE = "scorecard.json"
@@ -416,6 +416,8 @@ class Scorecard:
                       "at": _ts(pr.get("merged_at") or pr.get("closed_at"))}
             self._first_read(gh, repo, pr, record, bot)
             self.data["records"][key] = record
+        if "size" not in record:  # the 14-day size scorecard (loom#3526)
+            record["size"] = scorecard_size.size_of(pr.get("body"))
         record["merged"] = bool(pr.get("merged_at"))
         record["reverted"] = bool(record.get("reverted")) or (
             record["merged"] and any(revert.undoes(r, pr) for r in reverts))
@@ -885,7 +887,8 @@ class Scorecard:
             lines.append("| %s | %s | %s | %s |" % (
                 lane, model or "-", " | ".join(str(got[c]) for c in COLUMNS),
                 "yes" if lane in demoted or MODEL_KEY + model in demoted else "no"))
-        return lines + difficulty.markdown(self.data["records"], self.now)
+        return (lines + difficulty.markdown(self.data["records"], self.now)
+                + scorecard_size.markdown(self.data["records"], self.now))
 
 
 def demoted_models_line(card: "Scorecard") -> str:
