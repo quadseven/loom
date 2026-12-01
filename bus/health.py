@@ -506,6 +506,22 @@ class NotLooked(Exception):
     """The endpoint could not be read as a findings document."""
 
 
+IN_CLUSTER_SUFFIX = ".svc.cluster.local"
+
+
+def readable(url: str) -> bool:
+    """An endpoint Loom reads: https with a host, or plain http to an
+    in-cluster Service (`<name>.<namespace>.svc.cluster.local`). The station
+    runs in the cluster with no route to the tailnet (infra#8077), and the
+    read carries no credential, only an Accept header."""
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if parts.scheme == "https":
+        return bool(host)
+    labels = host[: -len(IN_CLUSTER_SUFFIX)].split(".") if host.endswith(IN_CLUSTER_SUFFIX) else []
+    return parts.scheme == "http" and len(labels) == 2 and all(labels)
+
+
 def parse_sources(raw: str, diagnose: Optional[Dict[str, str]] = None
                   ) -> Tuple[List[Source], List[str]]:
     """LOOM_HEALTH_URLS ("owner/name#goal=https://... ...") as sources, and
@@ -520,7 +536,7 @@ def parse_sources(raw: str, diagnose: Optional[Dict[str, str]] = None
             # Never echo the entry: it may be a bare URL, and log lines can
             # reach GitHub through the log watch.
             problems.append("entry %d is not owner/name#goal=https://..." % (len(found) + len(problems) + 1))
-        elif urlsplit(url).scheme != "https" or not urlsplit(url).hostname:
+        elif not readable(url):
             problems.append("%s#%s: the endpoint is not an https URL" % (repo, goal))
         else:
             command = (diagnose or {}).get("%s#%s" % (repo, goal), "")
@@ -631,11 +647,11 @@ def _run_diagnosis(command: str, key: str) -> Tuple[Optional[str], str]:
 
 
 def fetch(url: str) -> Any:
-    """The endpoint's JSON. NotLooked for anything but a 200 https answer
-    under MAX_BYTES that parses."""
-    if urlsplit(url).scheme != "https":
+    """The endpoint's JSON. NotLooked for anything but a 200 answer from a
+    readable() endpoint under MAX_BYTES that parses."""
+    if not readable(url):
         raise NotLooked("the endpoint is not https")
-    # https only (checked above); the opener refuses redirects to any scheme.
+    # readable() only (checked above); the opener refuses redirects to any scheme.
     req = urllib.request.Request(url, headers={"Accept": "application/json"})  # noqa: S310
     try:
         with _OPENER.open(req, timeout=TIMEOUT) as resp:  # noqa: S310
