@@ -771,24 +771,6 @@ job waits at most 10 seconds for it, and a later pass writes the answer of
 any job that ended since. A job with no result 5 minutes past its 10-minute
 timeout is logged as a rewrite that wrote nothing.
 
-The rewrite step keeps its place in the step rotation and also runs from the
-pass's due steps, ahead of the rotation (loom#3791), because a full rotation
-turn took 3.6 to 12 hours on 2026-11-30:
-
-- every pass writes the answers of jobs that have ended, at most 5 a pass
-  (`REWRITE_COLLECT_PER_PASS`), with no model call and nothing more once the
-  pass is deferred;
-- once an hour has passed since the step last ran (`_ran` in
-  `state/station/rewrite.json`), the pass runs it and logs
-  `step rewrite_triaged ran (due hourly)`. The per-goal, per-pass and
-  station-wide hourly caps are kept in the same file, so they bind both paths.
-
-Holding `rewrite_triaged` with `LOOM_PAUSED_STEPS` holds both. An issue whose
-agent command failed (it exited non-zero, or the job could not start) is not
-tried again on the next run: it waits 2 hours, doubled for each failure in a
-row, at most a day (`failed` in its goal's record). An answer clears the
-count.
-
 ## Proof
 
 A ticket moves to `loom:verified` only with a proof record, and closes as
@@ -2275,9 +2257,7 @@ decides merge-ready, so consequence decides the rule:
   request `needs-brain`, and `bus.brain status` lists it under "Sensitive
   pull requests". Only a brain merges it, with `bus.brain merge`, which for
   this class also requires that the review check passed and that no high or
-  critical finding is open on the head commit. A clean one approved on its
-  head for 2 hours puts its ticket to `needs:human` with one ask a head
-  commit to merge it by hand (loom#3534); the factory still never merges it.
+  critical finding is open on the head commit.
 - A pull request with no class label keeps the `logic` rule.
 
 ## Operator holds

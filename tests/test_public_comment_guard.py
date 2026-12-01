@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 from bus.github import GitHub, GitHubError, Response
+from unstamped import bare
 
 
 class PublicWriteGuardTest(unittest.TestCase):
@@ -37,7 +38,7 @@ class PublicWriteGuardTest(unittest.TestCase):
         with mock.patch("bus.github.read_ssm", return_value=denied_host):
             gh.rest("POST", "/repos/quadseven/loom/issues/12/comments", {"body": body})
 
-        posted = [c[2]["body"] for c in calls if c[0] == "POST"]
+        posted = [bare(c[2])["body"] for c in calls if c[0] == "POST"]
         self.assertEqual(len(posted), 1)
         self.assertNotIn(private_repo, posted[0])
         self.assertIn("issue 42 of a private repo", posted[0])
@@ -51,7 +52,7 @@ class PublicWriteGuardTest(unittest.TestCase):
         with mock.patch("bus.github.read_ssm") as read:
             gh.rest("POST", "/repos/quadseven/loom/issues/12/comments", {"body": body})
 
-        posted = [c[2]["body"] for c in calls if c[0] == "POST"]
+        posted = [bare(c[2])["body"] for c in calls if c[0] == "POST"]
         self.assertEqual(posted, [body])
         read.assert_not_called()
 
@@ -86,7 +87,7 @@ class PublicWriteGuardTest(unittest.TestCase):
                     with mock.patch.dict(os.environ, environment, clear=True):
                         gh.rest("POST", "/repos/quadseven/loom/issues/12/comments",
                                 {"body": "Checked denied-host.example.com."})
-                    posted = [c[2]["body"] for c in calls if c[0] == "POST"]
+                    posted = [bare(c[2])["body"] for c in calls if c[0] == "POST"]
                     self.assertEqual(posted, ["Checked <private identifier>."])
 
     def test_invalid_configured_aws_does_not_fall_back_or_reveal_path(self):
@@ -152,7 +153,7 @@ class PublicWriteGuardTest(unittest.TestCase):
         with mock.patch("bus.github.read_ssm", return_value="safe-term.invalid"):
             gh.rest("PATCH", "/repos/quadseven/loom/issues/12", {"body": body})
 
-        patch_bodies = [c[2]["body"] for c in calls if c[0] == "PATCH"]
+        patch_bodies = [bare(c[2])["body"] for c in calls if c[0] == "PATCH"]
         self.assertEqual(patch_bodies, ["status detail: issue 7 of a private repo"])
 
     def test_metrics_comment_edit_uses_the_same_public_guard(self):
@@ -162,7 +163,7 @@ class PublicWriteGuardTest(unittest.TestCase):
         with mock.patch("bus.github.read_ssm", return_value="safe-term.example.com"):
             gh.rest("PATCH", "/repos/quadseven/loom/issues/comments/99",
                     {"body": body})
-        patch_bodies = [c[2]["body"] for c in calls if c[0] == "PATCH"]
+        patch_bodies = [bare(c[2])["body"] for c in calls if c[0] == "PATCH"]
         self.assertEqual(patch_bodies, ["metrics cite issue 19 of a private repo"])
 
     def test_public_review_reply_uses_same_guard(self):
@@ -191,7 +192,7 @@ class PublicWriteGuardTest(unittest.TestCase):
         mutations = [c[2] for c in calls if c[1] == "/graphql" and
                      c[2].get("query", "").startswith("mutation")]
         self.assertEqual(len(mutations), 1)
-        self.assertEqual(mutations[0]["variables"]["body"],
+        self.assertEqual(bare(mutations[0]["variables"])["body"],
                          "See issue 42 of a private repo")
 
     def test_private_review_reply_is_left_unchanged(self):
@@ -212,7 +213,7 @@ class PublicWriteGuardTest(unittest.TestCase):
         with mock.patch("bus.github.read_ssm") as read:
             gh.graphql("mutation { addPullRequestReviewThreadReply }",
                        {"id": "thread-id", "body": body})
-        sent = [c[2]["variables"]["body"] for c in calls
+        sent = [bare(c[2]["variables"])["body"] for c in calls
                 if c[1] == "/graphql" and
                 c[2].get("query", "").startswith("mutation")]
         self.assertEqual(sent, [body])

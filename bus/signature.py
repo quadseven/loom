@@ -23,7 +23,7 @@ import argparse
 import os
 import re
 import sys
-from typing import Mapping, Optional, Sequence
+from typing import Mapping, Optional, Sequence, Tuple
 
 PREFIX = "Signed: "
 UNKNOWN_MODEL = "unknown"
@@ -91,6 +91,21 @@ def sign(text: str, slot: str, model: Optional[str] = None) -> str:
     """The text with exactly one final signature line."""
     body = strip(text)
     return (body + "\n\n" if body else "") + line(slot, model)
+
+
+_PARSE = re.compile(r"(?m)^Signed: (lane-[A-Za-z0-9._-]+), model ([^\n]*?)[ \t]*$")
+
+
+def authored_by(text: str) -> Tuple[str, str]:
+    """The (lane, model) a pull request body's last signature names, each
+    `unknown` when the body has none or the value is not a plain token. The
+    result is safe to print into a public post (bus/provenance.clean)."""
+    found = _PARSE.findall(str(text or ""))
+    if not found:
+        return (UNKNOWN_MODEL, UNKNOWN_MODEL)
+    from . import provenance
+    lane, model = found[-1]
+    return (provenance.clean(lane), provenance.clean(model))
 
 
 def engine_for(slot: str, env: Optional[Mapping[str, str]] = None) -> str:
