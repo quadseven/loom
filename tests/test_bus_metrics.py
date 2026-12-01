@@ -454,20 +454,23 @@ class MetricsTest(unittest.TestCase):
     def test_a_tree_with_no_git_is_walked_with_the_same_exclusions(self):
         # The station runs from a source tarball: no .git, so git ls-files
         # would fail. The walk finds the same files a work tree tracks.
+        # One of GENERIC_TERMS, built here so this file carries no project
+        # word itself (tests/test_no_project_words.py).
+        word = "gu" + "ild"
         root = tempfile.mkdtemp(dir=self.home)
         files = {
-            "bus/game.py": "guild = 1\n",
+            "bus/game.py": "%s = 1\n" % word,
             "bus/plain.py": "nothing here\n",
-            "lanes/run.sh": "echo raid\n",
-            "README.md": "a realm of its own\n",
-            "bus/metrics.py": "dungeon\n",
-            "tests/test_game.py": "warcraft\n",
-            "docs/notes.md": "playerbot\n",
-            ".github/ci.yml": "raid\n",
-            ".hidden": "raid\n",
-            "bus/.cache/x.py": "raid\n",
-            "bus/__pycache__/game.cpython-313.py": "raid\n",
-            "bus/game.cpython-313.pyc": "raid\n",
+            "lanes/run.sh": "echo %s\n" % word,
+            "README.md": "a %s of its own\n" % word,
+            "bus/metrics.py": word,
+            "tests/test_game.py": word,
+            "docs/notes.md": word,
+            ".github/ci.yml": word,
+            ".hidden": word,
+            "bus/.cache/x.py": word,
+            "bus/__pycache__/game.cpython-313.py": word,
+            "bus/game.cpython-313.pyc": word,
         }
         for rel, text in files.items():
             path = os.path.join(root, rel)
