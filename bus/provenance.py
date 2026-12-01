@@ -141,11 +141,15 @@ def line(known: Optional[Mapping[str, Any]] = None,
 def chat(content: str, known: Optional[Mapping[str, Any]] = None,
          env: Optional[Mapping[str, str]] = None, limit: int = 2000) -> str:
     """A chat message with the visible line last, the message cut to leave it
-    room. A message that already ends in one is returned as it is."""
+    room. A trailing `Posted by:` line the text brings is removed first, so
+    the line that ends the message is always the real one, never a forged one."""
     tail = "\n" + line(known, env)
     text = str(content or "")
-    if text.endswith(tail) or re.search(r"\nPosted by: [^\n]*\Z", text):
-        return text
+    while True:
+        cut = re.search(r"\n?Posted by: [^\n]*\Z", text)
+        if not cut:
+            break
+        text = text[:cut.start()]
     return text[:max(0, limit - len(tail))].rstrip() + tail
 
 
@@ -158,7 +162,7 @@ def unstamped(data: Any) -> Any:
     holds a block, and the caller's data is never changed."""
     if isinstance(data, list):
         changed = [unstamped(item) for item in data]
-        return changed if any(a is not b for a, b in zip(changed, data)) else data
+        return changed if any(a is not b for a, b in zip(changed, data, strict=True)) else data
     if not isinstance(data, dict):
         return data
     out = data

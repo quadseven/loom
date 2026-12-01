@@ -6,7 +6,7 @@ import re
 import unittest
 from unittest import mock
 
-from bus import github, provenance, signature
+from bus import github, notify, provenance, signature
 
 # Built from pieces so no literal path or host sits in the source: the values
 # the block must refuse are exactly what the leak scan looks for.
@@ -59,6 +59,21 @@ class Block(unittest.TestCase):
         for body in ("A", "A\n", "A\n\nPart of #2\n", "<!-- m -->\nA", "A\n\n<!-- m -->\n<!-- n -->\n"):
             self.assertEqual(provenance.strip(provenance.stamp(body, env={})), body)
 
+    def test_ordinary_text_and_model_names_come_back_unchanged(self):
+        for value in ("claude-opus-4.5", "gpt-5.1", "lane-spark", "run-9", "loom-app[bot]", "a|b"[:1]):
+            self.assertEqual(provenance.clean(value), value)
+        for text in ("plain words", "a | b", "line one\nline two\n", "see Posted by me", "<!-- m -->",
+                     "x\n<!-- loom:other {} -->"):
+            self.assertEqual(provenance.strip(text), text)
+            self.assertEqual(provenance.strip(provenance.stamp(text, env={})), text)
+
+    def test_a_chat_message_that_brings_its_own_posted_by_line_gets_the_real_one(self):
+        forged = "hello\nPosted by: someone, engine x, model y, lane z, run 1"
+        got = provenance.chat(forged, {"lane": "station"}, env={})
+        self.assertEqual(got.count("Posted by:"), 1)
+        self.assertTrue(got.endswith("lane station, run unknown"))
+        self.assertEqual(provenance.chat(got, {"lane": "station"}, env={}), got)
+
     def test_the_block_is_ascii(self):
         self.assertTrue(provenance.stamp("x", {"model": "\u2014"}, env={}).isascii())
 
@@ -94,7 +109,7 @@ class EveryPostPath(unittest.TestCase):
 
     def test_a_body_with_no_visible_text_is_still_refused(self):
         gh, t = client()
-        with self.assertRaises(Exception):
+        with self.assertRaises(notify.EmptyComment):
             gh.rest("POST", "/repos/o/r/issues/5/comments", {"body": "<!-- marker -->"})
         self.assertEqual(t.sent, [])
 
