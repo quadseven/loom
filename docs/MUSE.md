@@ -1212,18 +1212,7 @@ head commit from its files and raises the label to match, never lowering it:
   medium and low findings are deferred, as for any class. A brain merges it with
   `python3 -m bus.brain merge`, which for this class also requires that the
   review check passed and no high or critical finding is open on the head
-  commit. Its needs-brain mark is on the pull request, not the ticket, so the
-  4-hour brain-stall ask never reached anyone (loom#3534): once a clean one
-  has been approved on its head for 2 hours (the review check concluded
-  success, not neutral or partial, and every other check is green), the
-  factory puts its ticket to `needs:human` with the operator hold's ask (merge
-  it yourself, or close it), once per head commit. The ask changes nothing
-  about who merges it.
-- The Needs-you page counts, a repo a row, the open lane pull requests
-  approved on their head for over 2 hours (`bus/ready_wait.py`): the ones Loom
-  should have landed itself, a fault that should stay at 0, and the ones held
-  for a person (sensitive, operator steps, or a ticket waiting on a person or
-  the brain).
+  commit.
 - A pull request with no class label keeps the `logic` rule.
 - A medium or low finding from a bad-work rule is never deferred (below).
 

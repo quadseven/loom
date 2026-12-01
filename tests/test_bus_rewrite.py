@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from bus import brain, brain_hold, health, rewrite, station, status  # noqa: E402
 from bus.github import GitHub  # noqa: E402
+from unstamped import bare
 
 REPO = "example-owner/example-repo"
 GOAL = 30
@@ -70,7 +71,7 @@ class FakeGitHub:
     def __call__(self, method, url, headers, body):
         parts = urlsplit(url)
         self.requests.append((method, parts.path + ("?" + parts.query if parts.query else "")))
-        data = json.loads(body) if body else None
+        data = bare(json.loads(body)) if body else None
         path = parts.path
         if path == "/repos/%s" % REPO:
             return reply(200, {"private": self.private})
