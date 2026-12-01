@@ -412,6 +412,19 @@ close an issue, approve a pull request, or add ready-to-land by any route \
 record what they would do; a move to loom:shipped is a state fact and is sent." ;;
 esac
 
+# The `buzz` CLI for the direct-thread read. A configured absolute path
+# (LOOM_BUZZ_BIN) wins over a PATH lookup; prints nothing when neither exists.
+buzz_bin() {
+  local b=""
+  if [ -n "${LOOM_BUZZ_BIN:-}" ]; then
+    case "$LOOM_BUZZ_BIN" in
+      /*) [ -x "$LOOM_BUZZ_BIN" ] && b="$LOOM_BUZZ_BIN" ;;
+    esac
+  fi
+  [ -n "$b" ] || b="$(command -v buzz 2>/dev/null)"
+  [ -n "$b" ] && printf '%s\n' "$b"
+}
+
 # Step 0 (docs/MUSE.md): verify that the scheduled environment can run the
 # documented direct-thread reader before continuing the tick. When buzz is
 # absent or fails, log the exact command and error and pass them into the
@@ -420,7 +433,8 @@ DIRECT_THREAD_CHANNEL="${LOOM_DIRECT_THREAD_CHANNEL:-116b0815-4938-4486-a5b6-e21
 DIRECT_THREAD_EVENT="${LOOM_DIRECT_THREAD_EVENT:-4835ea7e5bd9abda0b1c28934e8e91d98ad4a417ef541737478e6f1275c5a70d}"
 DIRECT_THREAD_NOTE=""
 check_direct_thread() {
-  local out="" rc=0 cmd
+  local out="" rc=0 cmd buzz=""
+  buzz="$(buzz_bin)"
   if [[ ! "$DIRECT_THREAD_CHANNEL" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]; then
     out="LOOM_DIRECT_THREAD_CHANNEL must be a UUID"
   elif [[ ! "$DIRECT_THREAD_EVENT" =~ ^[[:xdigit:]]{64}$ ]]; then
@@ -431,15 +445,15 @@ check_direct_thread() {
     DIRECT_THREAD_NOTE="Direct-thread reader unavailable before the tick: $out. Report this configuration error in the tick journal before continuing the rest of the tick."
     return 0
   fi
-  if ! command -v buzz > /dev/null 2>&1; then
+  if [ -z "$buzz" ]; then
     out="buzz: command not found (not on PATH)"
     rc=127
   elif command -v timeout > /dev/null 2>&1; then
-    out="$(timeout "${LOOM_NET_TIMEOUT:-30}" buzz messages thread \
+    out="$(timeout "${LOOM_NET_TIMEOUT:-30}" "$buzz" messages thread \
       --channel "$DIRECT_THREAD_CHANNEL" \
       --event "$DIRECT_THREAD_EVENT" 2>&1)" || rc=$?
   else
-    out="$(buzz messages thread \
+    out="$("$buzz" messages thread \
       --channel "$DIRECT_THREAD_CHANNEL" \
       --event "$DIRECT_THREAD_EVENT" 2>&1)" || rc=$?
   fi

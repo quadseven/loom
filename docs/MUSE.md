@@ -23,6 +23,12 @@ This checkout cannot determine whether the failure is membership, permission,
 or another cause, and it does not contain the failing output. After access is
 fixed, verify that a test mention is read and answered within one tick.
 
+The lane-machine brain wrapper resolves the `buzz` CLI from `LOOM_BUZZ_BIN`
+(an absolute path) before falling back to `PATH`; set `LOOM_BUZZ_BIN` to the
+`buzz` binary's install location, or put `buzz` on `PATH`, so Step 0 can read
+the direct thread. When `buzz` is absent the wrapper reports `buzz: command
+not found` once and continues the tick without the direct-thread read.
+
 At the start of each tick, run `git -C loom pull`. Clone
 `https://github.com/quadseven/loom` into `loom` first if it is not present.
 Run every command from that checkout.
