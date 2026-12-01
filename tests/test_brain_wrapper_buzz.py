@@ -68,7 +68,10 @@ class BrainWrapperBuzzTest(unittest.TestCase):
         missing = self.tmp / "nowhere" / "buzz"
         run, calls = self.tick(LOOM_BUZZ_BIN=str(missing))
         self.assertEqual(0, run.returncode, run.stderr)
-        self.assertFalse(any(" messages thread " in c for c in calls))
+        # The fake agent invocation records its whole prompt on one line, so
+        # searching for the command text anywhere would match the instruction
+        # that the reader is unavailable. Only a `buzz` entry proves a call ran.
+        self.assertFalse(any(c.startswith("buzz messages thread ") for c in calls))
         cmd = "%s %s" % (missing, THREAD_ARGS)
         prompt, = self.agent_calls(calls, "claude")
         error = "LOOM_BUZZ_BIN=%s is not an executable file" % missing
