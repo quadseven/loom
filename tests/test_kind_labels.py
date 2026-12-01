@@ -5,7 +5,7 @@ kind carries a `Kind:` header and required sections, except a memo whose
 Owner decision section must be present and empty (the owner fills it in
 after review). A kind ticket missing required sections is held by
 bus.brief_check.kind_required_sections; a ticket with no Kind: header is
-never held by this rule.
+never held by this rule, and an unsupported Kind: value behaves the same way.
 """
 from __future__ import annotations
 
@@ -44,6 +44,14 @@ class TestKindLabels(unittest.TestCase):
             self.assertIsNone(bus.tickets.kind_of("Kind: %s\n" % bogus))
         with self.assertRaises(ValueError):
             bus.labels.spec("kind:researchx")
+
+    def test_unknown_kind_header_behaves_as_no_kind(self):
+        """An unsupported Kind: value does not make the brief unreadable."""
+        unsupported = bus.tickets.parse(
+            "Kind: novel\nDifficulty: medium\n\n## Why\nA ticket.\n")
+        no_kind = bus.tickets.parse(
+            "Difficulty: medium\n\n## Why\nA ticket.\n")
+        self.assertEqual(unsupported, no_kind)
 
 
 class TestKindBriefCheck(unittest.TestCase):

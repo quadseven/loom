@@ -330,6 +330,9 @@ def parse(body: Optional[str]) -> Tuple[Dict[str, str], str]:
             # A ticket written before the operator's rule (grug#1189 named
             # gemini-4-argon-high) runs the allowed model instead.
             value = allowed_model(value)
+        if key == "Kind" and value not in KINDS:
+            # Unknown kinds behave like a ticket with no kind header.
+            continue
         if key in headers:
             if headers[key] == value:
                 # The same line twice (a brief whose file repeated the header
@@ -399,7 +402,7 @@ def priority_of(issue: Dict[str, Any]) -> str:
 
 
 def kind_of(body: str) -> Optional[str]:
-    """The ticket's Kind: header, or None when it has none."""
+    """The recognized Kind: header, or None when absent or unsupported."""
     try:
         headers, _ = parse(body)
         return headers.get("Kind")
