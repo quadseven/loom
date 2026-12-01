@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from bus import metrics, proof, station
 from bus.github import GitHub, GitHubError, Response
+from unstamped import bare
 
 REPO = "example-owner/example-repo"
 NOW = datetime(2030, 1, 2, 17, tzinfo=timezone.utc).timestamp()
@@ -93,7 +94,7 @@ class MetricsTransport:
         path, query = parsed.path, parse_qs(parsed.query)
         response_headers = {}
         if method == "POST":
-            data = self.data.rest(method, path, json.loads(body)).data
+            data = self.data.rest(method, path, bare(json.loads(body))).data
         else:
             self.reads.append((path, headers.get("If-None-Match")))
             if "/check-runs" in path:

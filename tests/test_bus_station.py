@@ -34,6 +34,7 @@ from bus import labels as labels_module  # noqa: E402
 from bus.github import AppToken, GitHub, GitHubError, RateLimited, TargetReached  # noqa: E402
 from shadow_env import setUpModule, tearDownModule  # noqa: E402,F401
 from bus import handoff, workersai  # noqa: E402
+from unstamped import bare
 
 REPO = "example-owner/example-repo"
 # A goal report this old is past its next reading time and grace whatever the
@@ -239,7 +240,7 @@ class FakeGitHub:
                                     or "labels=loom:goal" in parts.query)
         if not internal_validation_read:
             self.calls.append((method, path))
-        data = json.loads(body) if body else None
+        data = bare(json.loads(body)) if body else None
         if method == "POST" and parts.path == "/graphql":
             return self._graphql(data)
         if method == "GET" and parts.path == "/search/issues":
@@ -2514,6 +2515,23 @@ class ShipRollTest(Base):
         self.assertNotIn(self.DEPLOY, note)
         self.assertIn("loom:merged", self.fake.names(13))
         self.assertEqual(self.fake.comments[13], [])
+
+    def test_the_shipped_note_names_the_authoring_lane_and_model_of_the_pull_request(self):
+        # loom#3525: a deterministic note says which lane and model wrote the
+        # pull request it reports, and that no model wrote the note.
+        rolled = "e" * 40
+        sha = self.merged(12, 99)
+        self.merged(13, 100)
+        self.fake.pulls[0]["body"] += "\n\nSigned: lane-spark, model claude-x-1"
+        self.carried = {(sha, rolled), ("%040x" % 100, rolled)}
+        self.record = "EXAMPLE_REPO_SHA=%s  # roll 70\n" % rolled
+        self.fake.private = False
+        self.ship()
+        signed = self.fake.comments[12][-1]["body"]
+        self.assertIn("authored by lane-spark, model claude-x-1", signed)
+        self.assertIn("no model wrote it", signed)
+        unsigned = self.fake.comments[13][-1]["body"]
+        self.assertIn("authored by unknown, model unknown", unsigned)
 
     def test_a_record_that_names_no_commit_ships_nothing(self):
         self.merged(12, 99)
@@ -14427,7 +14445,7 @@ class CloseDoneTest(Base):
             if path == "/repos/" + second:
                 return reply(404, {"message": "Not Found"})
             if method == "POST" and path == "/repos/%s/issues" % REPO:
-                payload = json.loads(body)
+                payload = bare(json.loads(body))
                 asks.append(payload)
                 return reply(201, {"number": 99})
             return self.fake(method, url, headers, body)
@@ -17571,7 +17589,7 @@ class ReviewPostFake(FakeGitHub):
         found = re.match(r"/repos/%s/pulls/(\d+)/comments$" % REPO, parts.path)
         if method == "POST" and found:
             self.reviews_posted.append(
-                (int(found.group(1)), json.loads(body) if body else None))
+                (int(found.group(1)), bare(json.loads(body)) if body else None))
             return reply(201, {"id": 9})
         return super().__call__(method, url, headers, body)
 

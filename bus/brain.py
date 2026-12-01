@@ -10192,6 +10192,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args = parser().parse_args(argv)
         gh = GitHub(auth_from_env(), unsubscribe=True)
         gh.status_in_body = True  # read the events in the issue body (loom#1341)
+        gh.provenance["lane"] = "brain"
         # Status comments by the trusted writers read as events (bus/status.py).
         gh.status_authors |= {a.lower() for a in trusted_authors()}
         # The station's fix-rounds comments read as their rounds (loom#1640).

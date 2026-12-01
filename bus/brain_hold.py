@@ -217,27 +217,17 @@ def stall_ask(repo: str, ticket: int, number: int, sha: str, hours: float) -> st
                ticket, STALL_MARKER % sha))
 
 
-# In the same report (bus/ready_wait.py, loom#3534): open lane pull requests
-# approved on their head for ready_wait.WAIT_AGE or longer, those Loom should
-# have landed and those held for a person or the brain.
-READY_LAND, READY_PERSON = "ready_land", "ready_person"
-
-
 def counts() -> Dict[str, int]:
     """A repo's holds older than HOLD_AGE: all of them, those a person set,
     those whose setter is unknown, those Loom set (the ones a run may
-    resolve), and those resolved this run; and its approved pull requests
-    waiting past ready_wait.WAIT_AGE (READY_LAND, READY_PERSON)."""
-    return {"old": 0, PERSON: 0, UNKNOWN: 0, LOOM: 0, "lifted": 0,
-            READY_LAND: 0, READY_PERSON: 0}
+    resolve), and those resolved this run."""
+    return {"old": 0, PERSON: 0, UNKNOWN: 0, LOOM: 0, "lifted": 0}
 
 
 def report_rows(report: Dict[str, Dict[str, int]]) -> List[Dict[str, Any]]:
     """The dashboard's form of a brain_holds report: one row a repo with
-    any old hold or any approved pull request waiting, sorted by name."""
+    any old hold, sorted by name."""
     return [{"repo": repo, "old": int(c.get("old", 0)), "person": int(c.get(PERSON, 0)),
-             "unknown": int(c.get(UNKNOWN, 0)), READY_LAND: int(c.get(READY_LAND, 0)),
-             READY_PERSON: int(c.get(READY_PERSON, 0))}
-            for repo, c in sorted(report.items())
-            if c.get("old") or c.get(READY_LAND) or c.get(READY_PERSON)]
+             "unknown": int(c.get(UNKNOWN, 0))}
+            for repo, c in sorted(report.items()) if c.get("old")]
 
