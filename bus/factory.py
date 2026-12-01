@@ -80,7 +80,9 @@ Neither needs a model:
   (bus/change_class.py; docs/MUSE.md, Merge by change class). docs and tests
   defer a minor finding at once; logic is the rule above; a sensitive change
   is never merged here: it is marked needs-brain for the brain's merge, and
-  its conflicts, failing checks and high findings go back to its lane.
+  its conflicts, failing checks and high findings go back to its lane. A
+  clean one approved on its head for 2 hours puts its ticket to needs:human
+  with one ask a head to merge it by hand (_ask_sensitive, loom#3534).
 - A pull request whose only fault is a failed Actions job gets that job run
   once more before it is sent back, since one flaky run should not cost a
   lane round.
@@ -213,7 +215,7 @@ from . import bug_refs, human_claims, no_change
 from . import already_done, answer, bench, brain, brain_hold, brief_check, change_class, claimed, closing, comment_findings, converge, criteria_gate, flake, history, hold_boxes, hunk_overlap, hunt_plan, labels, landing, merge_tier, merge_verdict, naming, notify, operator_hold, pr_repair, scope_fit, split, stale_claims, status, tickets, vacuous
 from .github import GitHub, GitHubError, GitHubOutage, RateLimited, ShadowHeld, rest_login
 from .labels import HUMAN_LABELS, NEEDS_HUMAN, REMOTE_LANES, needs_human
-from . import runners
+from . import ready_wait, runners
 from .tickets import FIX_MARKER, PRIORITIES, priority_of
 
 FACTORY_CHECK = 300
@@ -699,6 +701,12 @@ EPIC_REPAIR_MARKER = "<!-- loom:epic-repaired %s -->"
 # On the ticket's status comment: the factory rebuilt the pull request body
 # from the ticket for this head commit after a body-only plan check failure.
 PLAN_REPAIR_MARKER = "<!-- loom:plan-repaired %s -->"
+# On the ticket's status comment: a person was asked to merge this sensitive
+# pull request on this head (Factory._ask_sensitive, loom#3534).
+SENSITIVE_ASK_MARKER = "<!-- loom:sensitive-ask #%d %s -->"
+# The reason that ask gives (operator_hold.ask quotes it).
+SENSITIVE_WHY = ("it is a sensitive change (class:sensitive), which only a person merges, and "
+                 "it has been approved and green on its head for over 2 hours")
 # The plan check's summary table names this row for a ticket under no epic.
 EPIC_ROW = "which epic"
 _ORPHAN_NUMBER_RE = re.compile(r"#(\d+)")
@@ -3964,12 +3972,48 @@ class Factory:
             # behind it, so keep it current while it waits (2026-10-27: green
             # sensitive pull requests sat 4 to 66 commits behind).
             self._keep_current(repo, number, full)
+            self._ask_sensitive(repo, number, full, issue, comments)
         elif (self._operator_holds(repo, number, full, issue, comments)
               or self._risk_holds(repo, number, full, issue, comments)):
             self._keep_current(repo, number, full)
         else:
             self._file_criterion_follow_up(repo, number, issue, full)
             self._land(repo, number, full, issue, comments)
+
+    def _ask_sensitive(self, repo: str, number: int, full: Dict[str, Any],
+                       issue: Dict[str, Any], comments: Sequence[Dict[str, Any]]) -> None:
+        """Ask a person, once per head commit, to merge a clean sensitive pull
+        request approved on its head for ready_wait.WAIT_AGE (loom#3534). The
+        factory never merges one (docs/MUSE.md, Merge by change class), and
+        its needs-brain mark sits on the pull request, not the ticket, so
+        _escalate_brain_stall never asked anyone: on 2026-11-28 one sat
+        approved and current for three hours until a session happened to run
+        the merge gate. The ask is the operator hold's (operator_hold.hold:
+        needs:human on the ticket, merge it yourself or close it). It only
+        asks: no answer to it makes this factory merge the pull request."""
+        sha = str((full.get("head") or {}).get("sha") or "")
+        if not sha:
+            return
+        runs = self._runs.get(sha)
+        if runs is None:
+            runs = self._runs[sha] = self._check_runs(repo, sha)
+        since = ready_wait.approved_at(runs, self.review_check)
+        if not since or self.now - since < ready_wait.WAIT_AGE:
+            return
+        ticket = int(issue["number"])
+        marker = SENSITIVE_ASK_MARKER % (number, sha)
+        if any(marker in str(c.get("body") or "") for c in comments):
+            return
+        outcome = operator_hold.hold(self.gh, repo, ticket, number, [SENSITIVE_WHY], self.human)
+        if outcome not in ("asked", "already"):
+            _say("%s#%d is sensitive and approved, but the ask failed: %s" % (repo, number, outcome))
+            return
+        self._status_note(repo, ticket, "%s\nPull request #%d is a sensitive change approved on "
+                          "its head %s for %.0f hours; a person was asked to merge it."
+                          % (marker, number, sha[:12], (self.now - since) / 3600))
+        self.actions += 1
+        _say("asked a person to merge sensitive %s#%d, approved %.0f hours ago"
+             % (repo, number, (self.now - since) / 3600))
 
     def _keep_current(self, repo: str, number: int, full: Dict[str, Any]) -> None:
         """Bring a ready pull request held for the operator or the brain up
@@ -6378,6 +6422,7 @@ class Factory:
                     continue
                 if found.kind == brain_hold.LOOM:
                     due.append((age, repo, issue, found, triage))
+            self._guarded(self._ready_waits, repo, by_number, counts)
         for age, repo, issue, found, triage in sorted(due, key=lambda d: -d[0]):
             if not write or limit <= 0:
                 break
@@ -6389,6 +6434,28 @@ class Factory:
             if not ok or done[:1] == [True]:
                 limit -= 1
         return report
+
+    def _ready_waits(self, repo: str, tickets: Dict[int, Dict[str, Any]],
+                     counts: Dict[str, int]) -> None:
+        """Count the repo's open lane pull requests approved on their head
+        for ready_wait.WAIT_AGE or longer into `counts`: the ones the factory
+        should have landed (brain_hold.READY_LAND, the dashboard's fault count,
+        which should stay 0) and the ones held for a person or the brain
+        (brain_hold.READY_PERSON); bus/ready_wait.py, loom#3534. It reads
+        only and merges nothing: a held one waits for its person by design,
+        and _escalate_brain_stall asks that person once per head."""
+        items = []
+        for pr in self._open_pull_requests(repo):
+            if not self._is_lane_pr(pr):
+                continue
+            association = self._association(repo, pr)
+            sha = str((pr.get("head") or {}).get("sha") or "")
+            if association is None or not sha:
+                continue
+            items.append((pr, tickets.get(association[1]), self._check_runs(repo, sha)))
+        found = ready_wait.tally(items, self.review_check, self.now)
+        counts[brain_hold.READY_LAND] = found[ready_wait.LAND]
+        counts[brain_hold.READY_PERSON] = found[ready_wait.PERSON]
 
     def _lift_triage_hold(self, repo: str, issue: Dict[str, Any], found: brain_hold.Setter,
                           _age: float, done: List[bool]) -> None:
