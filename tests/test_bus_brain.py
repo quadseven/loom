@@ -1616,6 +1616,16 @@ class SensitiveResumeTests(unittest.TestCase):
         brain.move(GitHub("t", transport=fake), REPO, 8, "briefed", "codex")
         self.assertEqual([c[0] for c in fake.calls], ["GET", "PUT"])
 
+    def test_move_returns_a_briefed_ticket_to_pr_and_keeps_its_lane(self):
+        issue = {"state": "open", "labels": [
+            {"name": "loom:ticket"}, {"name": "loom:briefed"}, {"name": "lane:codex"}]}
+        fake = Fake(reply(200, issue), reply(200, []))
+
+        brain.move(GitHub("t", transport=fake), REPO, 8, "pr")
+
+        self.assertEqual(fake.calls[1][2], {"labels": [
+            "loom:ticket", "lane:codex", "loom:pr"]})
+
     def test_move_briefs_an_epic_or_a_map_with_no_acceptance_checkbox(self):
         for name in ("epic", "wayfinder:map"):
             with self.subTest(name=name):
