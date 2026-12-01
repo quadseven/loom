@@ -29,6 +29,10 @@ TITLE_MAX = 100
 ASK_MAX = 2000
 OUTPUT_MAX = 200000
 DIFFICULTIES = ("easy", "medium", "hard")
+# A failed agent command's stderr lines written to the station log: the last
+# this many, each cut to this many characters (answer_of).
+STDERR_LINES_LOGGED = 20
+STDERR_LINE_MAX = 600
 DOCS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "BRAIN.md")
 
 
@@ -217,6 +221,14 @@ def answer_of(result: Dict[str, Any], timeout: float) -> str:
     stderr = str(result.get("stderr") or "")
     if result["rc"] != 0:
         lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+        # Every line to the station log, not only the last: the wrapper's
+        # "passed over <model>: <why>" lines say what each model did, and
+        # the last line alone hid why every private rewrite failed
+        # (2026-11-30). Scrubbed as the reason is; the log is not public.
+        for line in lines[-STDERR_LINES_LOGGED:]:
+            print("rewrite: agent stderr: %s"
+                  % scrub_paths(SECRET_RE.sub("[redacted]", line))[:STDERR_LINE_MAX],
+                  file=sys.stderr)
         reason = SECRET_RE.sub("[redacted]", lines[-1]) if lines else "the agent command exited %d" % result["rc"]
         reason = scrub_paths(reason)[:300]
         raise CommandFailure("the agent command exited %d: %s" % (result["rc"], reason))
