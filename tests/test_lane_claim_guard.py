@@ -90,17 +90,35 @@ class LaneClaimGuardTest(unittest.TestCase):
         self.assertIn("gh pr merge refused", run.stderr)
         self.assertEqual(self.calls(), ["gh api repos/example/repo/issues/7"])
 
-    def test_a_missing_guard_refuses_every_guarded_command(self):
+    def test_flags_before_the_command_cannot_hide_a_merge(self):
+        # The guard admits only listed shapes: a flag before the command or
+        # subcommand is refused outright, and gh never runs.
+        for n, args in enumerate((("--repo", "example/repo", "pr", "merge", "7"),
+                                  ("pr", "-R", "example/repo", "merge", "7"),
+                                  ("pr", "merge", "loom/7-branch", "-R", "example/repo"))):
+            with self.subTest(args=args):
+                self.log.unlink(missing_ok=True)
+                run = self.wrapped(*args, CLAIM_GUARD_CACHE=str(self.tmp / ("g%d" % n)))
+                self.assertEqual(run.returncode, 1, run.stderr)
+                self.assertIn("claim guard", run.stderr)
+                self.assertNotIn("gh pr merge", "\n".join(self.calls()))
+                self.assertNotIn("gh --repo", "\n".join(self.calls()))
+
+    def test_a_missing_guard_refuses_pull_request_and_issue_calls_only(self):
         bare = self.tmp / "bare-bin"
         bare.mkdir()
         shutil.copy(WRAPPER, bare / "gh")
-        for args in (("pr", "merge", "7"), ("issue", "close", "7"), ("api", "user")):
+        for args in (("pr", "merge", "7"), ("--repo", "example/repo", "issue", "close", "7")):
             with self.subTest(args=args):
                 run = subprocess.run([str(bare / "gh"), *args], env=self.env(), capture_output=True,
                                      text=True, timeout=60)
                 self.assertEqual(run.returncode, 1, run.stderr)
                 self.assertIn("the claim guard", run.stderr)
         self.assertEqual(self.calls(), [])
+        run = subprocess.run([str(bare / "gh"), "api", "user"], env=self.env(), capture_output=True,
+                             text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(self.calls(), ["gh api user"])
 
     def test_a_stdin_body_is_checked_and_handed_on(self):
         run = subprocess.run([str(WRAPPER), "api", "-X", "PATCH", "repos/example/repo/pulls/7",
@@ -168,7 +186,7 @@ class LaneClaimGuardTest(unittest.TestCase):
 
     def test_reads_and_other_commands_run_without_a_claim_read(self):
         for args in (("api", "repos/example/repo/pulls/7"), ("pr", "view", "7"),
-                     ("pr", "review", "7", "-R", "example/repo", "--comment", "-b", "note"),
+                     ("pr", "review", "7", "-R", "example/repo", "--comment", "--body", "note"),
                      ("issue", "view", "7")):
             with self.subTest(args=args):
                 self.log.unlink(missing_ok=True)

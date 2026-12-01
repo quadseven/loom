@@ -1,28 +1,39 @@
 #!/usr/bin/env python3
 """Refuse a write onto a pull request another agent has claimed.
 
-Canonical copy: quadseven/claude-stuff scripts/claim-guard/claim_guard.py. The Rex
-image (quadseven/infra production/docker/rex-server) and the Loom lanes
-(quadseven/loom lanes/github-bin) carry byte-identical copies; change this one and
-copy it there.
+Canonical copy: scripts/claim-guard/claim_guard.py in the fleet tooling repository.
+The Rex server image and the Loom lanes (lanes/github-bin) carry byte-identical
+copies; change the canonical one and copy it there. This text names no private
+repository, since one copy is public.
 
-Every agent marks the pull request it works with its own `claim:<name>` label
-(docs/agents/working-alongside-loom.md in quadseven/infra). The gh and git wrappers
-each agent runs call this guard before a write. It refuses:
+Every agent marks the pull request it works with its own `claim:<name>` label, per
+the fleet's claim and takeover rules. The gh and git wrappers each agent runs call
+this guard before a write. It refuses a `git push` to a branch when an open pull
+request from that branch carries a claim that is not the caller's.
 
-- a `git push` to a branch when an open pull request from that branch carries a
-  claim that is not the caller's;
-- `gh pr edit|merge|close|ready|update-branch` and `gh pr review` with a verdict
-  (`--approve`, `--request-changes`) on such a pull request, and any of them whose
-  selector resolves to no open pull request (a fork head `owner:branch` is looked up
-  under its own owner);
-- `gh issue edit|close|reopen` on a number that is such a pull request;
-- a `gh api` write onto one: REST writes on `pulls/N` or `issues/N` (edit, merge,
-  update-branch, reviews, reviewers, labels, assignees, lock), branch refs, `git/refs`,
-  `merges` and `contents` on a branch, and GraphQL `createCommitOnBranch`. Any other
-  GraphQL mutation outside a short list of comment and thread mutations, and any
-  repository write the guard does not know, is refused. Flags are read as gh reads
-  them (`-XPATCH`, `-fkey=v`), and a call with body fields and no method is a POST.
+For gh it does not emulate gh's parser, which three security reviews showed it
+could not match. It admits an explicit list of command shapes, read exactly, and
+refuses everything else with a message naming them (see "gh: the command shapes"):
+
+- the first word is a built-in gh command, never an alias or an extension, and for
+  pr, issue, label, repo, alias and extension the second word is a known subcommand;
+- a group or subcommand that writes no pull request, issue or branch passes whole;
+- `gh pr merge|edit|close|reopen|ready|review|update-branch` and
+  `gh issue edit|close|reopen` name one number with -R/--repo, or one URL, and only
+  the flags their tables list, each once in either spelling, as separate words: no
+  bundles, no `--flag=value`, no `--`. The pull request's claim is checked;
+- `gh api` takes the flags API_FLAGS lists and one endpoint. A write's endpoint is a
+  literal path (no {placeholder}, query, percent-encoding or dot segment) on a route
+  the guard knows: writes on `pulls/N` or `issues/N`, branch refs, `git/refs`,
+  `merges`, `contents` and `stacks` are checked; comment, label, release and similar
+  routes pass; anything else, and any write outside a repository but a short
+  allowlist, refuses. A -F value gh would fill ({owner}, {repo}, {branch}) refuses;
+- GraphQL documents are parsed: every mutation, by its real name through aliases and
+  fragments. createCommitOnBranch is checked against its own `input` argument (never
+  a branch id); other mutations outside a short comment and thread list refuse;
+- a body the guard reads for a target (an `--input` file or stdin) is read once, and
+  exec-gh pipes those bytes to gh as `--input -`; a -F @file field on such a route
+  refuses. A cache directory another user could write is not used.
 
 A claim is the caller's when it matches one of the labels IDENTITIES gives the
 caller's identity (FLEET_CLAIM_IDENTITY, set by each wrapper). A claim on a pull
@@ -40,7 +51,9 @@ Usage (exit 0 admits, 1 refuses, 2 usage):
   claim_guard.py pre-push REMOTE URL       refs on stdin, as git gives a pre-push hook
   claim_guard.py git ARG...                a git command line (global options, then push)
   claim_guard.py gh ARG...                 a gh command line (a `--input -` body refuses)
-  claim_guard.py exec-gh REAL ARG...       check, then exec REAL gh; reads a `--input -` body
+  claim_guard.py exec-gh REAL ARG...       check, then exec REAL gh with the checked body
+
+It runs on Python 3.9 and later (macOS /usr/bin/python3 is 3.9).
   claim_guard.py check --repo O/R (--pr N | --branch B) [--action TEXT]
 """
 
@@ -52,6 +65,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -61,7 +75,7 @@ from urllib.parse import quote
 
 STALE_SECONDS = 24 * 3600
 CACHE_SECONDS = 60
-RULES = "the takeover rules in quadseven/infra docs/agents/working-alongside-loom.md"
+RULES = "the fleet's claim takeover rules"
 
 # The one map from an agent identity to the claim labels that are its own. The first
 # label is the one the identity puts on the work it claims. Patterns use fnmatch.
@@ -74,7 +88,7 @@ IDENTITIES = {
     # identity (crush-<name>) owns only its claim; until each does, Rex owns the
     # crushers' claims as a family.
     "rex": ("claim:rex", "claim:crush-*"),
-    # The fleet-pacer PR shepherd (claude-stuff scripts/fleet-pacer). It shares the
+    # The fleet-pacer PR shepherd (scripts/fleet-pacer). It shares the
     # Claude Code App with every Claude session, so it has a claim of its own.
     "shepherd": ("claim:shepherd",),
     "muse": ("claim:muse",),
@@ -116,8 +130,25 @@ def _cache_dir() -> str:
     return d
 
 
+def _private_dir(path: str):
+    """PATH, made if missing, when it is a real directory owned by this uid that no
+    group or other user can reach; None otherwise. A cache another user could write
+    could plant an admission, so such a cache is not used."""
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        return None
+    return path
+
+
 def _cached(key: str, now: float):
-    path = os.path.join(_cache_dir(), hashlib.sha256(key.encode()).hexdigest() + ".json")
+    d = _private_dir(_cache_dir())
+    if d is None:
+        return None
+    path = os.path.join(d, hashlib.sha256(key.encode()).hexdigest() + ".json")
     try:
         with open(path, encoding="utf-8") as f:
             entry = json.load(f)
@@ -129,9 +160,10 @@ def _cached(key: str, now: float):
 
 
 def _store(key: str, now: float, prs: list) -> None:
-    d = _cache_dir()
+    d = _private_dir(_cache_dir())
+    if d is None:
+        return  # no private cache: every check reads GitHub
     try:
-        os.makedirs(d, mode=0o700, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=d)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump({"key": key, "at": now, "prs": prs}, f)
@@ -410,136 +442,203 @@ def _push_targets(globals_: list, push: dict):
     return remote or "origin", branches
 
 
-GH_VALUE = {"-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--title", "-B", "--base",
-            "--add-label", "--remove-label", "--add-reviewer", "--remove-reviewer",
-            "--add-assignee", "--remove-assignee", "--add-project", "--remove-project",
-            "-m", "--milestone", "--match-head-commit", "--subject", "-A", "--author-email",
-            "-c", "--comment", "-q", "--jq", "-T", "--template", "-X", "--method", "-f",
-            "--raw-field", "--field", "-H", "--header", "--input", "--hostname", "-p", "--preview",
-            "--cache", "-a", "--assignee", "-l", "--label", "-r", "--reason", "--duplicate-of"}
-PR_WRITES = {"edit", "merge", "close", "ready", "update-branch", "review"}
-ISSUE_WRITES = {"edit", "close", "reopen"}
-PULL_URL = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:pull|issues)/(\d+)(?:[/?#].*)?")
+class Unplaced(Exception):
+    """A command the guard does not fully understand, which it refuses."""
 
 
-# Flags that take no value in one subcommand though they take one elsewhere:
-# `gh pr merge -m` is --merge, `gh pr review -c` is --comment, `-a`/`-r` are
-# review verdicts, and `gh pr merge -r` is --rebase.
-GH_BOOLEAN = {"merge": {"-m", "-r"}, "review": {"-c", "--comment", "-a", "-r"}}
-BODY_FLAGS = ("-f", "-F", "--field", "--raw-field", "--input")
+# -- gh: the command shapes the guard admits ----------------------------------
+#
+# The guard does not emulate gh's parser. It admits an explicit list of command
+# shapes, each read exactly, and refuses everything else:
+#
+# - the first word is a built-in gh command (no alias or extension) and, for pr,
+#   issue, label, repo, alias and extension, the second word is a known subcommand;
+# - a command group that cannot write a pull request or a branch passes whole;
+# - a pull request or issue write names one number or URL, its repository by
+#   -R/--repo or the URL, and only the flags its table lists, each once (in either
+#   spelling), as separate words: no bundles, no `--flag=value`, no `--`;
+# - gh api takes the flags API_FLAGS lists, one literal endpoint (no {placeholder},
+#   dot segment or percent-encoding on a write), and a body the guard reads once
+#   and hands to gh itself.
+
+ALLOWED_SHAPES = (
+    "gh pr merge|edit|close|reopen|ready|review|update-branch N -R owner/repo [listed flags]; "
+    "gh issue edit|close|reopen N -R owner/repo [listed flags]; "
+    "gh pr|issue view|list|create|comment ...; "
+    "gh api [-X METHOD] repos/owner/repo/... [-f k=v] [-F k=v] [--input FILE|-]; "
+    "gh api graphql with a query, or the createCommitOnBranch --input body; "
+    "gh auth|run|workflow|release|search|... (groups that write no pull request)")
+
+BUILTIN = {"alias", "api", "attestation", "auth", "browse", "cache", "codespace", "completion",
+           "config", "extension", "gist", "gpg-key", "help", "issue", "label", "org", "pr",
+           "project", "release", "repo", "ruleset", "run", "search", "secret", "ssh-key", "status",
+           "variable", "workflow", "version"}
+# Groups none of whose subcommands writes a pull request, an issue or a branch.
+PASS_GROUPS = {"attestation", "auth", "browse", "cache", "codespace", "completion", "config", "gist",
+               "gpg-key", "help", "org", "project", "release", "ruleset", "run", "search", "secret",
+               "ssh-key", "status", "variable", "workflow", "version"}
+# For the other groups: the subcommands that pass, and those the guard checks.
+PASS_SUBCOMMANDS = {
+    "pr": {"view", "list", "diff", "checks", "status", "checkout", "create", "comment"},
+    "issue": {"view", "list", "status", "create", "comment"},
+    "label": {"list", "create", "clone"},
+    "repo": {"view", "list", "clone", "create", "fork", "set-default", "gitignore", "license"},
+    "alias": {"list"},
+    "extension": {"list"},
+}
+HELP = {"--help", "-h"}
 
 
-def _gh_words(words: list, value_flags: set) -> list:
-    """WORDS with attached short values split off, as pflag reads them: `-XPATCH` is
-    `-X PATCH` and `-fkey=v` is `-f key=v`."""
-    out = []
-    for i, w in enumerate(words):
-        if w == "--":
-            return out + words[i:]
-        if len(w) > 2 and w[0] == "-" and w[1] != "-" and w[:2] in value_flags:
-            out += [w[:2], w[2:].lstrip("=")]
-        else:
-            out.append(w)
-    return out
+def _flags(*entries) -> dict:
+    """{spelling: (name, kind)} for (name, spellings, kind) entries; kind is "bool",
+    "value" (given at most once) or "multi" (repeatable)."""
+    table = {}
+    for name, spellings, kind in entries:
+        for spelling in spellings:
+            table[spelling] = (name, kind)
+    return table
 
 
-def _split_gh(words: list, sub: str = ""):
-    """(positional words, {flag: [values]}) for a gh argument list."""
-    value_flags = GH_VALUE - GH_BOOLEAN.get(sub, set())
-    words = _gh_words(words, value_flags)
+REPO_FLAG = ("repo", ("-R", "--repo"), "value")
+BODY_FLAGS = (("body", ("--body",), "value"), ("body-file", ("--body-file",), "value"))
+EDIT_FLAGS = BODY_FLAGS + (
+    ("title", ("--title",), "value"), ("add-label", ("--add-label",), "multi"),
+    ("remove-label", ("--remove-label",), "multi"), ("add-assignee", ("--add-assignee",), "multi"),
+    ("remove-assignee", ("--remove-assignee",), "multi"), ("add-project", ("--add-project",), "multi"),
+    ("remove-project", ("--remove-project",), "multi"), ("milestone", ("--milestone",), "value"),
+    ("remove-milestone", ("--remove-milestone",), "bool"))
+PR_FLAGS = {
+    "merge": _flags(REPO_FLAG, *BODY_FLAGS, ("squash", ("--squash",), "bool"),
+                    ("merge", ("--merge",), "bool"), ("rebase", ("--rebase",), "bool"),
+                    ("delete-branch", ("--delete-branch",), "bool"), ("admin", ("--admin",), "bool"),
+                    ("auto", ("--auto",), "bool"), ("disable-auto", ("--disable-auto",), "bool"),
+                    ("match-head-commit", ("--match-head-commit",), "value"),
+                    ("subject", ("--subject",), "value"), ("author-email", ("--author-email",), "value")),
+    "edit": _flags(REPO_FLAG, *EDIT_FLAGS, ("base", ("--base",), "value"),
+                   ("add-reviewer", ("--add-reviewer",), "multi"),
+                   ("remove-reviewer", ("--remove-reviewer",), "multi")),
+    "close": _flags(REPO_FLAG, ("comment", ("--comment",), "value"),
+                    ("delete-branch", ("--delete-branch",), "bool")),
+    "reopen": _flags(REPO_FLAG, ("comment", ("--comment",), "value")),
+    "ready": _flags(REPO_FLAG, ("undo", ("--undo",), "bool")),
+    "review": _flags(REPO_FLAG, *BODY_FLAGS, ("approve", ("--approve",), "bool"),
+                     ("request-changes", ("--request-changes",), "bool"), ("comment", ("--comment",), "bool")),
+    "update-branch": _flags(REPO_FLAG, ("rebase", ("--rebase",), "bool")),
+}
+ISSUE_FLAGS = {
+    "edit": _flags(REPO_FLAG, *EDIT_FLAGS),
+    "close": _flags(REPO_FLAG, ("comment", ("--comment",), "value"), ("reason", ("--reason",), "value"),
+                    ("duplicate-of", ("--duplicate-of",), "value")),
+    "reopen": _flags(REPO_FLAG, ("comment", ("--comment",), "value")),
+}
+API_FLAGS = _flags(
+    ("method", ("-X", "--method"), "value"), ("raw-field", ("-f", "--raw-field"), "multi"),
+    ("field", ("-F", "--field"), "multi"), ("header", ("-H", "--header"), "multi"),
+    ("input", ("--input",), "value"), ("jq", ("-q", "--jq"), "value"),
+    ("template", ("-t", "--template"), "value"), ("paginate", ("--paginate",), "bool"),
+    ("slurp", ("--slurp",), "bool"), ("include", ("-i", "--include"), "bool"),
+    ("silent", ("--silent",), "bool"), ("verbose", ("--verbose",), "bool"), ("cache", ("--cache",), "value"))
+
+REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+PULL_URL = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)")
+ISSUE_URL = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:issues|pull)/([1-9][0-9]*)")
+
+
+def _parse(words: list, table: dict):
+    """(positional words, {flag name: [values]}) for WORDS read against TABLE. A word
+    that starts with `-` must be a spelling TABLE lists; a value flag takes the next
+    word whatever it is, as pflag does. A non-multi flag given twice, in either
+    spelling, refuses."""
     positional, flags, j = [], {}, 0
     while j < len(words):
         w = words[j]
-        if w == "--":
-            positional += words[j + 1:]
-            break
-        if w.startswith("--") and "=" in w:
-            k, v = w.split("=", 1)
-            flags.setdefault(k, []).append(v)
-        elif w in value_flags:
-            flags.setdefault(w, []).append(words[j + 1] if j + 1 < len(words) else "")
-            j += 1
-        elif w.startswith("-"):
-            flags.setdefault(w, []).append("")
-        else:
+        j += 1
+        if not w.startswith("-") or w == "-":
             positional.append(w)
+            continue
+        if w not in table:
+            raise Unplaced("the flag %r is not one the guard accepts in this command" % w)
+        name, kind = table[w]
+        if name in flags and kind != "multi":
+            raise Unplaced("the flag %s is given twice" % w)
+        if kind == "bool":
+            flags.setdefault(name, []).append("")
+            continue
+        if j >= len(words):
+            raise Unplaced("the flag %s has no value" % w)
+        flags.setdefault(name, []).append(words[j])
         j += 1
     return positional, flags
 
 
-def _default_repo():
-    env = os.environ.get("GH_REPO", "").strip()
-    if env:
-        return env.split("github.com/")[-1].strip("/")
-    return repo_of_url(_run_git([], "remote", "get-url", "origin") or "")
+def _value_index(words: list, table: dict, name: str) -> int:
+    """The index in WORDS of flag NAME's value, read as _parse reads WORDS."""
+    j = 0
+    while j < len(words):
+        w = words[j]
+        j += 1
+        if w.startswith("-") and w != "-" and table[w][1] != "bool":
+            if table[w][0] == name:
+                return j
+            j += 1
+    raise Unplaced("no %s value" % name)
 
 
-def _flag_repo(flags: dict):
-    repo = (flags.get("-R") or flags.get("--repo") or [None])[-1]
-    return repo.split("github.com/")[-1].strip("/") if repo else None
-
-
-def run_gh(argv: list, identity: str) -> int:
-    if len(argv) >= 2 and argv[0] == "pr" and argv[1] in PR_WRITES:
-        return _gh_pr(argv[1], argv[2:], identity)
-    if len(argv) >= 2 and argv[0] == "issue" and argv[1] in ISSUE_WRITES:
-        return _gh_issue(argv[1], argv[2:], identity)
-    if argv and argv[0] == "api":
-        return _gh_api(argv[1:], identity)
-    return 0
-
-
-def _gh_pr(sub: str, words: list, identity: str) -> int:
-    positional, flags = _split_gh(words, sub)
-    if sub == "review" and not any(f in flags for f in ("-a", "--approve", "-r", "--request-changes")):
-        return 0  # a comment review takes no verdict and moves nothing
-    action = "gh pr %s" % sub
-    target = _pr_target(positional[0] if positional else None, _flag_repo(flags))
-    if not target:
-        print("claim guard: %s refused: no pull request could be resolved, so its claim cannot "
-              "be checked. Name it by number or URL." % action, file=sys.stderr)
-        return 1
-    repo, where = target
-    return _verdict([check(repo, identity, action, require_pr=True, **where)])
-
-
-def _gh_issue(sub: str, words: list, identity: str) -> int:
-    """gh issue edit|close|reopen on a number that is a pull request is a pull request write."""
-    positional, flags = _split_gh(words, sub)
-    sel = positional[0] if positional else ""
-    m = PULL_URL.fullmatch(sel)
+def _target(kind: str, positional: list, flags: dict):
+    """(repo, number) for a pr or issue write: one number with -R/--repo, or one URL
+    (with a -R that agrees, if given)."""
+    if len(positional) != 1:
+        raise Unplaced("a %s write names exactly one number or URL" % kind)
+    sel = positional[0]
+    repo = (flags.get("repo") or [None])[0]
+    if repo is not None and not REPO_NAME.fullmatch(repo):
+        raise Unplaced("-R %r is not owner/repo" % repo)
+    m = (PULL_URL if kind == "pr" else ISSUE_URL).fullmatch(sel)
     if m:
-        repo, number = m.group(1), int(m.group(2))
-    elif re.fullmatch(r"#?\d+", sel):
-        repo, number = _flag_repo(flags) or _default_repo(), int(sel.lstrip("#"))
-    else:
-        return 0  # gh refuses an issue command with no number
-    if not repo:
-        return 0
-    return _verdict([check(repo, identity, "gh issue %s" % sub, number=number)])
+        if repo is not None and repo.lower() != m.group(1).lower():
+            raise Unplaced("-R %s and %s name different repositories" % (repo, sel))
+        return m.group(1), int(m.group(2))
+    if not re.fullmatch(r"[1-9][0-9]*", sel):
+        raise Unplaced("%r is not a number or a %s URL" % (sel, "pull request" if kind == "pr" else "issue"))
+    if repo is None:
+        raise Unplaced("name the repository with -R owner/repo")
+    return repo, int(sel)
 
 
-def _pr_target(sel, repo):
-    """(repo, where) for a gh pr selector: a number, a URL, a branch or [owner:]branch (a
-    fork's head names its own owner), or the current branch; None when none resolves."""
-    m = PULL_URL.fullmatch(sel or "")
-    if m:
-        return m.group(1), {"number": int(m.group(2))}
-    repo = repo or _default_repo()
-    if not repo:
-        return None
-    if not sel:
-        cur = _run_git([], "branch", "--show-current")
-        return (repo, {"branch": cur}) if cur else None
-    if re.fullmatch(r"#?\d+", sel):
-        return repo, {"number": int(sel.lstrip("#"))}
-    owner, _, branch = sel.rpartition(":")
-    return repo, {"branch": branch, "head_owner": owner or None}
+def _only_help(argv: list, words: int) -> bool:
+    """Whether ARGV is command words followed only by --help/-h, which prints help."""
+    return len(argv) > words and all(w in HELP for w in argv[words:])
+
+
+def classify(argv: list):
+    """("pass",) | ("pr"|"issue", subcommand, positional, flags) | ("api", positional, flags).
+    Raises Unplaced for any command line outside the admitted shapes. Reads nothing."""
+    if not argv or (len(argv) == 1 and argv[0] in HELP | {"--version"}):
+        return ("pass",)
+    group = argv[0]
+    if group not in BUILTIN:
+        raise Unplaced("%r is not a built-in gh command (aliases and extensions are not checked)" % group)
+    if group in PASS_GROUPS:
+        return ("pass",)
+    if group == "api":
+        return ("api",) + _parse(argv[1:], API_FLAGS)
+    if _only_help(argv, 1):
+        return ("pass",)
+    sub = argv[1] if len(argv) > 1 else ""
+    if sub in PASS_SUBCOMMANDS[group]:
+        return ("pass",)
+    writes = PR_FLAGS if group == "pr" else ISSUE_FLAGS if group == "issue" else {}
+    if sub not in writes:
+        raise Unplaced("gh %s %s is not a command the guard admits" % (group, sub or "with no subcommand"))
+    if _only_help(argv, 2):
+        return ("pass",)
+    return (group, sub) + _parse(argv[2:], writes[sub])
 
 
 # -- gh api --------------------------------------------------------------------
 
-REPO_PATH = re.compile(r"repos/([^/]+/[^/]+)(?:/(.*))?")
+REPO_PATH = re.compile(r"repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/(.*))?")
+SEGMENT = re.compile(r"[A-Za-z0-9_.@:+=,~-]+")
 # Writes inside a repository that touch no pull request or branch: comments and
 # reactions, new issues and pull requests, repository labels, git objects (which
 # move no ref), tags, releases, statuses, checks, Actions and dispatches.
@@ -550,197 +649,519 @@ SAFE_REPO_WRITES = [re.compile(p) for p in (
     r"git/refs/tags/.+", r"releases(?:/.*)?", r"statuses/[0-9a-f]+", r"check-runs(?:/.*)?",
     r"check-suites(?:/.*)?", r"actions/.+", r"dispatches", r"deployments(?:/.*)?",
 )]
+# Writes outside any repository the guard admits; every other one refuses, including
+# `repositories/<id>/...`, which names a repository by number.
+SAFE_OTHER_WRITES = [re.compile(p) for p in (
+    r"markdown(?:/raw)?", r"notifications", r"notifications/threads/\d+(?:/subscription)?",
+    r"gists(?:/.*)?", r"user/repos", r"orgs/[^/]+/repos", r"app/installations/\d+/access_tokens",
+)]
 # Writes on one pull request or issue by number (an issue that is no pull request
 # reads back as none and is admitted).
 NUMBERED_WRITES = re.compile(r"(?:pulls|issues)/(\d+)(?:/(?:merge|update-branch|reviews(?:/\d+(?:/events)?)?"
                              r"|requested_reviewers|labels(?:/.+)?|assignees|lock))?")
 REF_WRITE = re.compile(r"git/refs/heads/(.+)")
+# Routes whose target the guard reads from the body, so the body must be one it
+# holds: fields given inline, or an --input it read and hands to gh itself.
+BODY_ROUTES = {"git/refs", "merges", "stacks"}
 # GraphQL mutations that move nothing a claim guards.
 SAFE_MUTATIONS = {"addComment", "updateIssueComment", "deleteIssueComment", "addReaction",
                   "removeReaction", "addPullRequestReviewThreadReply", "resolveReviewThread",
                   "unresolveReviewThread", "minimizeComment", "unminimizeComment", "createIssue"}
-
-
-class Unplaced(Exception):
-    """A write the guard cannot place, which it refuses."""
+HEADER = re.compile(r"(?i)\s*(accept|x-github-api-version)\s*:.*")
+PLACEHOLDER = re.compile(r"\{(owner|repo|branch)\}")
 
 
 def _api_method(flags: dict) -> str:
-    method = ((flags.get("-X") or flags.get("--method") or [""])[-1]).upper()
-    if method:
+    if "method" in flags:
+        method = flags["method"][0].upper()
+        if method not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+            raise Unplaced("-X %s is not an HTTP method the guard knows" % flags["method"][0])
         return method
-    return "POST" if any(f in flags for f in BODY_FLAGS) else "GET"
+    return "POST" if any(k in flags for k in ("raw-field", "field", "input")) else "GET"
 
 
-def _api_path(endpoint: str):
-    """The endpoint as a bare path: no scheme, host, query or edge slashes, with
-    {owner}/{repo} filled from the current repo."""
-    path = re.sub(r"^[a-z]+://[^/]+", "", endpoint.strip()).split("?")[0].split("#")[0].strip("/")
-    if "{owner}" in path or "{repo}" in path:
-        repo = _default_repo()
-        if not repo:
-            raise Unplaced("%s names {owner}/{repo} outside a repository" % endpoint)
-        owner, name = repo.split("/", 1)
-        path = path.replace("{owner}", owner).replace("{repo}", name)
+def _write_path(endpoint: str) -> str:
+    """A write's endpoint as a literal path: an optional leading slash, then segments
+    with no placeholder, percent-encoding, query, empty or dot segment."""
+    path = endpoint[1:] if endpoint.startswith("/") else endpoint
+    segments = path.split("/")
+    if not path or any(s in (".", "..") or not SEGMENT.fullmatch(s) for s in segments):
+        raise Unplaced("the endpoint %r is not a literal path" % endpoint)
     return path
 
 
-def _fields(flags: dict, stdin_body=None) -> dict:
-    """The request body: -f/-F/--field/--raw-field key=value pairs, or --input JSON.
-    `-F key=@file` reads the file. A body the guard cannot read raises Unplaced."""
-    body = {}
-    for flag in ("-f", "-F", "--field", "--raw-field"):
+def _field_pairs(flags: dict) -> list:
+    """[(flag, key, value)] for -f and -F; a key given twice refuses, and so does a -F
+    value gh would expand ({owner}, {repo}, {branch})."""
+    pairs, seen = [], set()
+    for flag in ("raw-field", "field"):
         for kv in flags.get(flag, []):
-            k, _, v = kv.partition("=")
-            if flag in ("-F", "--field") and v.startswith("@"):
-                v = _read_input(v[1:], stdin_body)
-            body[k] = v
-    for src in flags.get("--input", []):
-        text = _read_input(src, stdin_body)
+            key, eq, value = kv.partition("=")
+            if not eq or not key:
+                raise Unplaced("the field %r is not key=value" % kv)
+            if key in seen:
+                raise Unplaced("the field %s is given twice" % key)
+            if flag == "field" and PLACEHOLDER.search(value):
+                raise Unplaced("the field %s holds a {placeholder} gh would fill" % key)
+            seen.add(key)
+            pairs.append((flag, key, value))
+    return pairs
+
+
+def _held_body(flags: dict, input_bytes):
+    """The body a body-dependent write sends, as the guard holds it: the --input bytes
+    it read (parsed JSON), or the inline fields. A -F @file field, or --input beside
+    fields, refuses: gh would read the file again, or send the fields elsewhere."""
+    pairs = _field_pairs(flags)
+    if "input" in flags:
+        if pairs:
+            raise Unplaced("gh api with --input and fields; send one body")
         try:
-            parsed = json.loads(text)
-        except ValueError as e:
+            return json.loads(input_bytes.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as e:
             raise Unplaced("the --input body is not JSON") from e
-        if isinstance(parsed, dict):
-            body.update(parsed)
-    return body
+    if any(flag == "field" and value.startswith("@") for flag, _, value in pairs):
+        raise Unplaced("a -F key=@file field on a write whose target is in its body; use --input")
+    return {key: value for _, key, value in pairs}
 
 
-def _read_input(src: str, stdin_body) -> str:
-    if src == "-":
-        if stdin_body is None:
-            raise Unplaced("the body comes from stdin, which only exec-gh can read")
-        return stdin_body
-    try:
-        with open(src, encoding="utf-8") as f:
-            return f.read()
-    except OSError as e:
-        raise Unplaced("the body file %s cannot be read" % src) from e
-
-
-def _repo_target(repo: str, rest: str, method: str, body: dict):
-    """(repo, where) a repository write must be checked against, None for a safe one."""
+def _repo_target(repo: str, rest: str, method: str, body):
+    """(repo, where) a repository write must be checked against, None for a safe one.
+    BODY is a callable that returns the held body; only body routes call it."""
     m = NUMBERED_WRITES.fullmatch(rest)
     if m:
-        return repo, {"number": int(m.group(1))}
+        return [(repo, {"number": int(m.group(1))})]
     m = REF_WRITE.fullmatch(rest)
     if m:
-        return repo, {"branch": m.group(1)}
-    if rest == "git/refs":
-        ref = str(body.get("ref", ""))
-        if ref.startswith("refs/tags/"):
-            return None
-        if not ref.startswith("refs/heads/"):
-            raise Unplaced("git/refs %s names no branch" % method)
-        return repo, {"branch": ref[len("refs/heads/"):]}
-    if rest == "merges":
-        if not body.get("base"):
-            raise Unplaced("merges names no base branch")
-        return repo, {"branch": str(body["base"])}
+        return [(repo, {"branch": m.group(1)})]
+    if rest in BODY_ROUTES:
+        return _body_route(repo, rest, method, body())
     if rest.startswith("contents/"):
-        return (repo, {"branch": str(body["branch"])}) if body.get("branch") else None
+        data = body()
+        branch = data.get("branch") if isinstance(data, dict) else None
+        return [(repo, {"branch": str(branch)})] if branch else []
     if any(p.fullmatch(rest) for p in SAFE_REPO_WRITES):
-        return None
+        return []
     raise Unplaced("%s repos/%s/%s is not a write the guard knows" % (method, repo, rest))
 
 
-GRAPHQL_TOKENS = re.compile(r'"""(?:\\"""|(?!""").)*"""|"(?:\\.|[^"\\\n])*"|#[^\n\r]*', re.S)
+def _body_route(repo: str, rest: str, method: str, data) -> list:
+    if not isinstance(data, dict):
+        raise Unplaced("%s %s sends no JSON object the guard can read" % (method, rest))
+    if rest == "git/refs":
+        ref = str(data.get("ref", ""))
+        if ref.startswith("refs/tags/"):
+            return []
+        if not ref.startswith("refs/heads/") or len(ref) == len("refs/heads/"):
+            raise Unplaced("git/refs %s names no branch" % method)
+        return [(repo, {"branch": ref[len("refs/heads/"):]})]
+    if rest == "merges":
+        if not isinstance(data.get("base"), str) or not data["base"]:
+            raise Unplaced("merges names no base branch")
+        return [(repo, {"branch": data["base"]})]
+    numbers = data.get("pull_requests")  # stacks: every pull request it links
+    if not isinstance(numbers, list) or not all(isinstance(n, int) and n > 0 for n in numbers):
+        raise Unplaced("stacks names no pull request numbers")
+    return [(repo, {"number": n}) for n in numbers]
 
 
-def _graphql_code(query: str) -> str:
-    """QUERY with comments dropped and every string emptied, so neither can hide or fake
-    an operation: `# x` before `mutation`, or a `"#"` that would end a line early."""
-    return GRAPHQL_TOKENS.sub(lambda m: "" if m.group(0).startswith("#") else '""', query)
+# -- GraphQL -------------------------------------------------------------------
+# A small parser for executable GraphQL documents (the October 2021 spec's lexical
+# and executable grammar). The guard runs under `python3 -I` in images that carry no
+# GraphQL library, so it reads the document itself: every mutation operation, each
+# top-level field by its real name (an alias is dropped), fragments resolved, and
+# createCommitOnBranch's target from its own `input` argument. Anything it cannot
+# read refuses.
+
+GQL_TOKEN = re.compile(r'''
+    (?P<skip>[\ufeff\s,]+|\#[^\n\r]*)
+  | (?P<block>"""(?:\\"""|[^"]|"(?!""))*""")
+  | (?P<string>"(?:\\(?:["\\/bfnrt]|u[0-9A-Fa-f]{4})|[^"\\\n\r])*")
+  | (?P<spread>\.\.\.)
+  | (?P<punct>[!$&():=@\[\]{|}])
+  | (?P<number>-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)
+  | (?P<name>[_A-Za-z][_0-9A-Za-z]*)
+''', re.X | re.S)
 
 
-def _graphql_targets(body: dict) -> list:
-    """(repo, where) targets of a GraphQL request; [] for a document with no mutation or
-    only safe ones. Any operation in the document counts, whatever operationName picks."""
-    query = str(body.get("query", ""))
-    code = _graphql_code(query)
-    if not re.search(r"\bmutation\b", code):
-        return []
-    names = set(re.findall(r"\b([a-z][A-Za-z]+)\s*\(\s*input\s*:", code))
-    if not names:
-        raise Unplaced("a GraphQL mutation the guard cannot read")
+class _Var:
+    """A $variable reference inside a GraphQL value."""
+
+    def __init__(self, name: str):
+        self.name = name
+
+
+def _gql_tokens(src: str) -> list:
+    tokens, pos = [], 0
+    while pos < len(src):
+        m = GQL_TOKEN.match(src, pos)
+        if not m:
+            raise Unplaced("a GraphQL document the guard cannot read (at offset %d)" % pos)
+        pos = m.end()
+        kind = m.lastgroup
+        if kind == "skip":
+            continue
+        text = m.group(0)
+        if kind == "block":
+            tokens.append(("string", text[3:-3].replace('\\"""', '"""')))
+        elif kind == "string":
+            tokens.append(("string", json.loads(text)))
+        elif kind in ("spread", "punct"):
+            tokens.append(("punct", text))
+        else:
+            tokens.append((kind, text))
+    return tokens
+
+
+class _GqlParser:
+    def __init__(self, src: str):
+        self.tokens = _gql_tokens(src)
+        self.i = 0
+
+    def peek(self, offset=0):
+        j = self.i + offset
+        return self.tokens[j] if j < len(self.tokens) else ("end", "")
+
+    def take(self, kind=None, value=None):
+        tok = self.peek()
+        if (kind and tok[0] != kind) or (value is not None and tok[1] != value):
+            raise Unplaced("a GraphQL document the guard cannot read (expected %s, got %r)" % (
+                value or kind, tok[1]))
+        self.i += 1
+        return tok[1]
+
+    def at(self, value) -> bool:
+        return self.peek() == ("punct", value)
+
+    def document(self):
+        """([(operation type, selections)], {fragment name: selections})."""
+        ops, fragments = [], {}
+        while self.peek()[0] != "end":
+            if self.at("{"):
+                ops.append(("query", self.selections()))
+                continue
+            word = self.take("name")
+            if word == "fragment":
+                name = self.take("name")
+                self.take("name", "on")
+                self.take("name")
+                self.directives()
+                fragments[name] = self.selections()
+            elif word in ("query", "mutation", "subscription"):
+                if self.peek()[0] == "name":
+                    self.take("name")
+                if self.at("("):
+                    self.skip_group("(", ")")
+                self.directives()
+                ops.append((word, self.selections()))
+            else:
+                raise Unplaced("a GraphQL definition the guard cannot read (%r)" % word)
+        return ops, fragments
+
+    def skip_group(self, open_, close):
+        depth = 0
+        while True:
+            tok = self.take()
+            if tok == open_ and self.tokens[self.i - 1][0] == "punct":
+                depth += 1
+            elif tok == close and self.tokens[self.i - 1][0] == "punct":
+                depth -= 1
+                if depth == 0:
+                    return
+
+    def directives(self):
+        while self.at("@"):
+            self.take("punct", "@")
+            self.take("name")
+            if self.at("("):
+                self.arguments()
+
+    def selections(self) -> list:
+        """[("field", name, args) | ("spread", name) | ("inline", selections)]."""
+        self.take("punct", "{")
+        out = []
+        while not self.at("}"):
+            out.append(self.selection())
+        self.take("punct", "}")
+        return out
+
+    def selection(self):
+        if self.at("..."):
+            self.take("punct", "...")
+            if self.peek()[0] == "name" and self.peek()[1] != "on":
+                name = self.take("name")
+                self.directives()
+                return ("spread", name)
+            if self.peek() == ("name", "on"):
+                self.take("name", "on")
+                self.take("name")
+            self.directives()
+            return ("inline", self.selections())
+        name = self.take("name")
+        if self.at(":"):
+            self.take("punct", ":")
+            name = self.take("name")  # the field itself, not its alias
+        args = self.arguments() if self.at("(") else {}
+        self.directives()
+        if self.at("{"):
+            self.selections()
+        return ("field", name, args)
+
+    def arguments(self) -> dict:
+        self.take("punct", "(")
+        args = {}
+        while not self.at(")"):
+            key = self.take("name")
+            self.take("punct", ":")
+            if key in args:
+                raise Unplaced("a GraphQL argument given twice (%s)" % key)
+            args[key] = self.value()
+        self.take("punct", ")")
+        return args
+
+    def value(self):
+        kind, text = self.peek()
+        if kind == "punct" and text == "$":
+            self.take()
+            return _Var(self.take("name"))
+        if kind == "punct" and text == "[":
+            self.take()
+            items = []
+            while not self.at("]"):
+                items.append(self.value())
+            self.take("punct", "]")
+            return items
+        if kind == "punct" and text == "{":
+            return self.object_value()
+        if kind in ("string", "number"):
+            return self.take()
+        if kind == "name":
+            self.take()
+            return {"true": True, "false": False, "null": None}.get(text, ("enum", text))
+        raise Unplaced("a GraphQL value the guard cannot read (%r)" % text)
+
+    def object_value(self) -> dict:
+        self.take("punct", "{")
+        obj = {}
+        while not self.at("}"):
+            key = self.take("name")
+            self.take("punct", ":")
+            if key in obj:
+                raise Unplaced("a GraphQL input field given twice (%s)" % key)
+            obj[key] = self.value()
+        self.take("punct", "}")
+        return obj
+
+
+def _top_fields(selections: list, fragments: dict, seen=()) -> list:
+    """The top-level fields of an operation, through inline fragments and spreads."""
+    fields = []
+    for sel in selections:
+        if sel[0] == "field":
+            fields.append(sel)
+        elif sel[0] == "inline":
+            fields += _top_fields(sel[1], fragments, seen)
+        elif sel[1] in seen or sel[1] not in fragments:
+            raise Unplaced("a GraphQL fragment the guard cannot resolve (%s)" % sel[1])
+        else:
+            fields += _top_fields(fragments[sel[1]], fragments, seen + (sel[1],))
+    return fields
+
+
+def _resolve(value, variables: dict):
+    if isinstance(value, _Var):
+        if value.name not in variables:
+            raise Unplaced("GraphQL variable $%s has no value the guard can read" % value.name)
+        return variables[value.name]
+    if isinstance(value, dict):
+        return {k: _resolve(v, variables) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_resolve(v, variables) for v in value]
+    return value
+
+
+def _commit_on_branch(args: dict, variables: dict) -> tuple:
+    """(repo, {"branch": B}) from createCommitOnBranch's own input argument."""
+    if set(args) != {"input"}:
+        raise Unplaced("createCommitOnBranch without a single input argument")
+    data = _resolve(args["input"], variables)
+    branch = data.get("branch") if isinstance(data, dict) else None
+    if not isinstance(branch, dict):
+        raise Unplaced("createCommitOnBranch names no branch the guard can read")
+    if branch.get("id") is not None:
+        raise Unplaced("createCommitOnBranch addresses its branch by id; name it by "
+                       "repositoryNameWithOwner and branchName")
+    repo, name = branch.get("repositoryNameWithOwner"), branch.get("branchName")
+    if not (isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
+            and isinstance(name, str) and name):
+        raise Unplaced("createCommitOnBranch names no repository and branch the guard can read")
+    return repo, {"branch": name[len("refs/heads/"):] if name.startswith("refs/heads/") else name}
+
+
+def _graphql_targets(query: str, variables: dict) -> list:
+    """(repo, where) targets of a GraphQL request; [] for a document whose mutations
+    are all safe. Every operation in the document counts, whatever operationName picks."""
+    ops, fragments = _GqlParser(query).document()
     targets = []
-    for name in sorted(names - SAFE_MUTATIONS):
-        if name != "createCommitOnBranch":
-            raise Unplaced("GraphQL mutation %s; use the gh or REST form, which the guard can check" % name)
-        targets.append(_commit_on_branch(query, body.get("variables")))
+    for kind, selections in ops:
+        if kind != "mutation":
+            continue
+        for _, name, args in _top_fields(selections, fragments):
+            if name in SAFE_MUTATIONS or name == "__typename":
+                continue
+            if name != "createCommitOnBranch":
+                raise Unplaced("GraphQL mutation %s; use the gh or REST form, which the guard can check" % name)
+            targets.append(_commit_on_branch(args, variables))
     return targets
 
 
-def _commit_on_branch(query: str, variables) -> tuple:
-    text = json.dumps(variables) if variables is not None else ""
-    repo = re.search(r'"?repositoryNameWithOwner"?\s*:\s*"([^"]+)"', text + query)
-    branch = re.search(r'"?branchName"?\s*:\s*"([^"]+)"', text + query)
-    if not repo or not branch:
-        raise Unplaced("createCommitOnBranch names no repository and branch the guard can read")
-    return repo.group(1), {"branch": branch.group(1)}
+def _graphql_request(flags: dict, input_bytes):
+    """(query, variables) as gh sends them, in its two shapes. With --input, the body
+    is the bytes the guard read: variables come only from its `variables`, and any
+    other key refuses. Without, `query` and `operationName` are fields and every
+    other field is a flat variable (a nested key[...] refuses). A -F @file refuses."""
+    data = _held_body(flags, input_bytes)
+    if "input" not in flags:
+        variables = {}
+        for key, value in data.items():
+            if "[" in key:
+                raise Unplaced("the GraphQL variable %s is nested; use --input" % key)
+            if key not in ("query", "operationName"):
+                variables[key] = value
+        return str(data.get("query", "")), variables
+    if not isinstance(data, dict) or set(data) - GRAPHQL_BODY_KEYS:
+        raise Unplaced("a GraphQL --input body with keys beyond query, variables and operationName")
+    variables = data.get("variables")
+    if variables is None:
+        variables = {}
+    if not isinstance(variables, dict):
+        raise Unplaced("a GraphQL --input body whose variables are not an object")
+    return str(data.get("query", "")), variables
 
 
-def api_targets(words: list, stdin_body=None):
-    """(method, path, [(repo, where)]) for a gh api command line. A non-GET write, or any
-    call with a body, that the guard cannot place raises Unplaced."""
-    positional, flags = _split_gh(words)
+GRAPHQL_BODY_KEYS = {"query", "variables", "operationName"}
+
+
+def api_targets(positional: list, flags: dict, input_bytes=None):
+    """(method, path, [(repo, where)]) for a parsed gh api call. A write the guard
+    cannot place raises Unplaced."""
+    if len(positional) != 1:
+        raise Unplaced("gh api takes exactly one endpoint")
     method = _api_method(flags)
-    if not positional:
-        return method, "", []  # gh refuses an api call with no endpoint
-    path = _api_path(positional[0])
-    if method == "GET" and path != "graphql":
-        return method, path, []  # a read; any fields are its query string
-    body = _fields(flags, stdin_body) if any(f in flags for f in BODY_FLAGS) else {}
+    if method == "GET":
+        return method, positional[0], []  # a read; any fields are its query string
+    for header in flags.get("header", []):
+        if not HEADER.fullmatch(header):
+            raise Unplaced("the header %r is not one the guard admits on a write" % header)
+    path = _write_path(positional[0])
     if path == "graphql":
-        return method, path, _graphql_targets(body)
+        return method, path, _graphql_targets(*_graphql_request(flags, input_bytes))
     m = REPO_PATH.fullmatch(path)
     if not m:
-        return method, path, []  # outside any repository: users, orgs, gists, search, markdown
-    target = _repo_target(m.group(1), m.group(2) or "", method, body)
-    return method, path, [target] if target else []
+        if any(p.fullmatch(path) for p in SAFE_OTHER_WRITES):
+            return method, path, []
+        raise Unplaced("%s %s is not a write the guard knows" % (method, path))
+    _field_pairs(flags)  # placeholder and duplicate checks on every write
+    return method, path, _repo_target(m.group(1), m.group(2) or "", method,
+                                      lambda: _held_body(flags, input_bytes))
 
 
-def _gh_api(words: list, identity: str, stdin_body=None) -> int:
+# -- running a gh command line ---------------------------------------------------
+
+def _input_bytes(flags: dict, stdin_bytes):
+    """The --input body, read once: stdin as given to the guard, or the file."""
+    if "input" not in flags:
+        return None
+    src = flags["input"][0]
+    if src == "-":
+        if stdin_bytes is None:
+            raise Unplaced("the body comes from stdin, which only exec-gh reads")
+        return stdin_bytes
     try:
-        method, path, targets = api_targets(words, stdin_body)
+        with open(src, "rb") as f:
+            return f.read()
+    except OSError as e:
+        raise Unplaced("the --input file %s cannot be read" % src) from e
+
+
+def plan(argv: list, identity: str, stdin_bytes=None):
+    """(results, body): the claim checks a gh command line needs, and the --input body
+    the guard read (None without one), which exec-gh hands to gh itself."""
+    shape = classify(argv)
+    if shape[0] == "pass":
+        return [], None
+    if shape[0] == "api":
+        positional, flags = shape[1], shape[2]
+        body = _input_bytes(flags, stdin_bytes)
+        method, path, targets = api_targets(positional, flags, body)
+        action = "gh api %s %s" % (method, path)
+        return [check(repo, identity, action, **where) for repo, where in targets], body
+    kind, sub, positional, flags = shape
+    repo, number = _target(kind, positional, flags)
+    if kind == "pr" and sub == "review" and not ({"approve", "request-changes"} & set(flags)):
+        return [], None  # a comment review takes no verdict and moves nothing
+    return [check(repo, identity, "gh %s %s" % (kind, sub), number=number)], None
+
+
+def run_gh(argv: list, identity: str, stdin_bytes=None) -> int:
+    try:
+        results, _ = plan(argv, identity, stdin_bytes)
     except Unplaced as e:
-        print("claim guard: gh api refused: %s. The guard refuses a write it cannot place." % e,
-              file=sys.stderr)
-        return 1
-    action = "gh api %s %s" % (method, path)
-    return _verdict([check(repo, identity, action, **where) for repo, where in targets])
+        return _refuse(argv, e)
+    return _verdict(results)
 
 
-def _body_file():
-    """A private file for a stdin body gh reads after the exec; bodies over an hour old
-    are swept first, since the exec leaves no step to remove this one."""
-    d = os.path.join(_cache_dir(), "bodies")
-    os.makedirs(d, mode=0o700, exist_ok=True)
-    for name in os.listdir(d):
-        p = os.path.join(d, name)
+def _refuse(argv: list, why) -> int:
+    print("claim guard: gh %s refused: %s. The guard admits only these shapes: %s." % (
+        " ".join(argv[:2]), why, ALLOWED_SHAPES), file=sys.stderr)
+    return 1
+
+
+def _wants_stdin(argv: list) -> bool:
+    try:
+        shape = classify(argv)
+    except Unplaced:
+        return False
+    return shape[0] == "api" and shape[2].get("input") == ["-"]
+
+
+def _exec_with_stdin(real: str, argv: list, body: bytes) -> None:
+    """Exec REAL with BODY on its stdin through a pipe: a forked writer feeds the pipe,
+    so a body of any size reaches gh and no file holds it."""
+    r, w = os.pipe()
+    if os.fork() == 0:
+        os.close(r)
+        data = body
         try:
-            if time.time() - os.path.getmtime(p) > 3600:
-                os.remove(p)
+            while data:
+                data = data[os.write(w, data):]
         except OSError:
             pass
-    return tempfile.mkstemp(dir=d)
+        os._exit(0)
+    os.close(w)
+    os.dup2(r, 0)
+    os.close(r)
+    os.execv(real, [real, *argv])  # noqa: S606 -- see exec_gh
 
 
 def exec_gh(real: str, argv: list, identity: str) -> int:
-    """Check a gh command line, then run REAL with it. A `--input -` body is read here,
-    checked, and handed to gh as a file, since the check consumes stdin."""
-    args, stdin_body = list(argv), None
-    if args[:1] == ["api"] and "-" in args and "--input" in args:
-        stdin_body = sys.stdin.read()
-        fd, path = _body_file()
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(stdin_body)
-        args = [path if (a == "-" and i and args[i - 1] == "--input") else a for i, a in enumerate(args)]
-    rc = _gh_api(argv[1:], identity, stdin_body) if args[:1] == ["api"] else run_gh(argv, identity)
+    """Check a gh command line, then run REAL with it. An --input body (stdin or a
+    file) is read once, checked, and piped to gh as `--input -` from those bytes."""
+    stdin_bytes = sys.stdin.buffer.read() if _wants_stdin(argv) else None
+    try:
+        results, body = plan(argv, identity, stdin_bytes)
+    except Unplaced as e:
+        return _refuse(argv, e)
+    rc = _verdict(results)
     if rc:
         return rc
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if body is not None:
+        i = 1 + _value_index(argv[1:], API_FLAGS, "input")  # the --input value, as parsed
+        _exec_with_stdin(real, argv[:i] + ["-"] + argv[i + 1:], body)
     # The wrapper's own gh, by absolute path, with the caller's argv: exec, not a shell.
-    os.execv(real, [real, *args])  # noqa: S606
+    os.execv(real, [real, *argv])  # noqa: S606
     return 0  # not reached
 
 
