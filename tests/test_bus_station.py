@@ -16921,6 +16921,27 @@ class RemoteClaimCountTest(unittest.TestCase):
             body = runner._lanes_body(runner._lane_rows())
         self.assertIn("Remote claims: muse 1/4", body)
 
+    def test_lanes_body_carries_the_lane_table_with_24_hour_counts(self):
+        """loom#3526: one done and one environment failure for the first lane
+        in the last day read back as 1 done, 0 failed, 1 env failed, env broken."""
+        from bus import lane_table, scorecard
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            runner = self.runner()
+            lane = station.LANES[0]
+            card = scorecard.Scorecard(runner.state, runner.now)
+            card.record_brief(lane, "t1", done=True, at=runner.now - 7200, outcome="done")
+            card.record_brief(lane, "t2", done=False, at=runner.now - 60, outcome="env_error")
+            card.record_brief(lane, "t3", done=False, at=runner.now - 90000, outcome="model_error")
+            card.save()
+            body = runner._lanes_body(runner._lane_rows())
+        got = {r["lane"]: r for r in lane_table.parse_rows(body)}
+        self.assertEqual(set(got), set(station.LANES))
+        first = got[lane]
+        self.assertEqual((first["done"], first["failed"], first["env_failed"], first["env_broken"]),
+                         (1, 0, 1, True))
+
 
 class PaceTest(Base):
     """loom#3630: each pass the station paces every windowed subscription and

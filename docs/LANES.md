@@ -421,6 +421,15 @@ unset variables.
   `LOOM_CHECK_UV_CACHE_MB` (default 8192) gets `uv cache prune`, then
   `uv cache clean` if it is still over; with no uv on the runner it is
   removed without following links. The managed Pythons are not counted.
+- A claude lane agent runs unsandboxed with the lane's real home, so its
+  caches are kept in two places. Its uv gets the repo's `cache` directory
+  above (`UV_CACHE_DIR`), which the same bound prunes; it gets no
+  `UV_PYTHON_INSTALL_DIR`, because it could write the managed Pythons that
+  agents must only read, and it keeps network access (no `UV_OFFLINE`). Its
+  other caches go to `XDG_CACHE_HOME=<agent home>/cache`, made fresh each
+  run inside the per-run agent home that `LOOM_DROP_TREES=1` removes. `HOME`
+  and `~/.claude` are not moved, so the lane's sign-in is unaffected. A repo
+  with no contract has no shared cache to give, so only the XDG cache applies.
 - Before claiming a ticket for a local lane, the station checks the same
   host load limits as lane checks. A high reading leaves the ticket for
   the next station pass. The local runner checks before preparing a brief
