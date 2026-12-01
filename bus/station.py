@@ -6618,36 +6618,35 @@ class Station:
                    and str(c.get("body") or "").strip() == note
                    for c in comments)
 
+    # AI-REVIEW 2026-12-01 [static analyzer] b8be9831 (PR #3813):
+    # Routine holds share the label write and differ only in their hints.
+    _BRIEF_HOLD_HINTS = {
+        brief_check.HEALTH: "A lane gets it once its body names the cause on a "
+        "`Cause:` line: why the affected are affected, not what the health read counts.",
+        brief_check.AREA: "A lane gets it once it carries the one `area:` label "
+        "that names its area of play.",
+        brief_check.CRITERIA: "A lane gets it once its body names each acceptance "
+        "criterion as a checkbox under `## Acceptance criteria`, stated as "
+        "an observable result: the brief restates each one as the check that proves it.",
+        brief_check.KIND: "A lane gets it once its body carries the required "
+        "sections for its kind (docs/BUSINESS-MODE.md's Ticket kinds table); "
+        "a memo's Owner decision section must be present and empty - the owner "
+        "fills it in after review.",
+    }
+
     def _apply_brief_hold(self, repo: str, number: int, found: brief_check.Verdict,
                           comments: Sequence[Any] = ()) -> bool:
         """Send a brief that needs review back to the brain."""
         try:
             brain.move(self.gh, repo, number, "queued")
-            if found.kind == brief_check.HEALTH:
+            hint = self._BRIEF_HOLD_HINTS.get(found.kind)
+            if hint:
                 # Added, not put: the label list read before the move is stale.
                 self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
                              {"labels": ["needs-brain"]})
-                self._routine(repo, number, brief_check.HEALTH_NOTE % (
-                    found.reason, "A lane gets it once its body names the cause on a "
-                    "`Cause:` line: why the affected are affected, not what the health read "
-                    "counts."))
-            elif found.kind == brief_check.AREA:
-                # Added, not put: the label list read before the move is stale.
-                self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
-                             {"labels": ["needs-brain"]})
-                self._routine(repo, number, brief_check.HEALTH_NOTE % (
-                    found.reason, "A lane gets it once it carries the one `area:` label "
-                    "that names its area of play."))
-            elif found.kind == brief_check.CRITERIA:
-                # Added, not put: the label list read before the move is stale.
-                self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
-                             {"labels": ["needs-brain"]})
-                self._routine(repo, number, brief_check.HEALTH_NOTE % (
-                    found.reason, brief_check.TEST_HINT if found.key.startswith("test-")
-                    else "A lane gets it once its body names each acceptance "
-                    "criterion as a checkbox under `## Acceptance criteria`, stated as "
-                    "an observable result: the brief restates each one as the check "
-                    "that proves it."))
+                if found.kind == brief_check.CRITERIA and found.key.startswith("test-"):
+                    hint = brief_check.TEST_HINT
+                self._routine(repo, number, brief_check.HEALTH_NOTE % (found.reason, hint))
             elif found.kind == brief_check.SPLIT:
                 # Added, not put: the label list read before the move is stale.
                 self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),

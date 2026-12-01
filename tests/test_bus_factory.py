@@ -3873,6 +3873,37 @@ class Queued(Base):
         self.assertEqual(factory._state(self.gh.issues[8]), "queued")
 
 
+    def test_a_kind_ticket_whose_brief_lacks_a_required_section_gets_no_lane(self):
+        # A kind ticket held by the kind rule: the factory parks it with
+        # needs-brain and a note naming the kind's missing sections.
+        self.queued(7, body="Kind: memo\nDifficulty: medium\n\n## Why\nx\n")
+        self.assign(available=["codex"])
+        issue = self.gh.issues[7]
+        self.assertEqual((factory._state(issue), self.lane(7)), ("queued", ""))
+        names = factory._labels(issue)
+        self.assertIn("needs-brain", names)
+        self.assertIn("memo", self.gh.comments[7][-1]["body"])
+        self.assertIn("required sections", " ".join(
+            str(c.get("body") or "") for c in self.gh.comments[7]))
+
+    def test_a_kind_ticket_with_every_required_section_gets_a_lane(self):
+        self.queued(7, body="Kind: memo\nDifficulty: medium\n\n"
+                           "## Why\nx\n"
+                           "## Decision needed\nA\n"
+                           "## Options\nB\n"
+                           "## Criteria\nC\n"
+                           "## Evidence per option\nD\n"
+                           "## Recommendation\nE\n"
+                           "## Risks\nF\n"
+                           "## Disagreements\nG\n"
+                           "## Not verified\nH\n"
+                           "## Sources\nI\n"
+                           "## Owner decision\n\n")
+        self.assign(available=["codex"])
+        self.assertEqual((factory._state(self.gh.issues[7]), self.lane(7)),
+                         ("briefed", "codex"))
+
+
 class EveryLaneTriesEveryTicket(Base):
     """loom#3550: no difficulty tiers. Every lane may try every ticket, in one
     list ordered by cost; review, CI and the model ladder judge the work."""

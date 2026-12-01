@@ -85,6 +85,8 @@ DIFFICULTIES = ("easy", "medium", "hard")
 # Ticket priority, most urgent first; a ticket without the header is P2.
 PRIORITIES = ("P0", "P1", "P2", "P3")
 DEFAULT_PRIORITY = "P2"
+# Kind labels, in order of the BUSINESS-MODE.md table
+KINDS = ("research", "study", "memo", "outreach", "plan")
 # Labels whose tickets go ahead of every priority: a fault to fix now.
 FIRST_LABELS = ("loom:urgent", "loom:regression", "loom:revert")
 
@@ -172,7 +174,7 @@ def rewritten_source(body: Any) -> Optional[int]:
     return int(found.group(1)) if found else None
 
 
-HEADER_RE = re.compile(r"(Difficulty|Priority|Foundational|Model|Base|Not before|After|Deliverable|Repairs incident):[ \t]*(.*)")
+HEADER_RE = re.compile(r"(Difficulty|Priority|Foundational|Model|Base|Not before|After|Deliverable|Repairs incident|Kind):[ \t]*(.*)")
 _HEADER_KEYS_RE = re.compile(
     r"(?:^|(?<=[ \t]))(Difficulty|Priority|Foundational|Model|Base|Not before|After|Deliverable|Repairs incident):")
 
@@ -287,6 +289,8 @@ _HEADER_RULES = {
                      lambda v: "Foundational: must be yes"),
     "Deliverable": (lambda v: v == "answer",
                     lambda v: "Deliverable: must be answer"),
+    "Kind": (lambda v: v in ("research", "study", "memo", "outreach", "plan"),
+             lambda v: "Kind: must be one of research, study, memo, outreach, or plan"),
 }
 
 
@@ -326,6 +330,9 @@ def parse(body: Optional[str]) -> Tuple[Dict[str, str], str]:
             # A ticket written before the operator's rule (grug#1189 named
             # gemini-4-argon-high) runs the allowed model instead.
             value = allowed_model(value)
+        if key == "Kind" and value not in KINDS:
+            # Unknown kinds behave like a ticket with no kind header.
+            continue
         if key in headers:
             if headers[key] == value:
                 # The same line twice (a brief whose file repeated the header
@@ -392,6 +399,15 @@ def priority_of(issue: Dict[str, Any]) -> str:
         return parse(issue.get("body"))[0].get("Priority", DEFAULT_PRIORITY)
     except ValueError:
         return DEFAULT_PRIORITY
+
+
+def kind_of(body: str) -> Optional[str]:
+    """The recognized Kind: header, or None when absent or unsupported."""
+    try:
+        headers, _ = parse(body)
+        return headers.get("Kind")
+    except ValueError:
+        return None
 
 
 def _names(issue: Dict[str, Any]) -> set:

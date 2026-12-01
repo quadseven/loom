@@ -48,6 +48,7 @@ TARGETS = (
     ("bus/invariants.py", "brain_failing"),
     ("bus/station.py", "Station._verify_pool"),
     ("bus/station.py", "Station._invariant_facts"),
+    ("bus/factory.py", "Factory._queued_hold"),
 )
 
 

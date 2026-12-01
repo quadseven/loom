@@ -5844,6 +5844,20 @@ class ClaimTest(Base):
                 for _, text in status.parse(c["body"])]
         self.assertTrue(any("names no acceptance criteria" in text for text in said), said)
 
+    def test_a_ticket_whose_brief_lacks_a_kind_required_section_is_held_for_the_brain(self):
+        # loom#3069: the kind hold at the station's claim check: a memo
+        # ticket missing its required sections goes back to the queue with
+        # needs-brain instead of being claimed.
+        self.fake.add(12, body="Kind: memo\nDifficulty: medium\n\n## Why\nBecause.\n\n## Acceptance criteria\n- [ ] A test fails without the fix.\n")
+        self.run_pass()
+        self.assertEqual(self.listing(), [])
+        self.assertIn("loom:queued", self.fake.names(12))
+        self.assertIn("needs-brain", self.fake.names(12))
+        self.assertNotIn("loom:running", self.fake.names(12))
+        said = [text for c in self.fake.comments[12] if status.is_status(c["body"])
+                for _, text in status.parse(c["body"])]
+        self.assertTrue(any("required sections" in text for text in said), said)
+
     def test_a_two_platform_brief_at_claim_goes_back_to_the_queue_with_the_split_note(self):
         # loom#2929: the split hold (loom#1651) at the station's claim check.
         self.fake.add(12, body=("Difficulty: medium\n\n## Why\nThe tool is missing.\n\n"

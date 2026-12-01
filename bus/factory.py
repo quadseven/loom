@@ -750,6 +750,15 @@ NO_AREA_NOTE = (
     "play, and this ticket carries no `area:` label. Add the one `area:` label that "
     "names its area; no lane takes it until then.")
 
+# The note on a ticket of a kind whose brief lacks that kind's required sections
+# (Factory._no_kind_sections, brief_check.kind_required_sections).
+NO_KIND_NOTE = (
+    "Held for the brain (needs-brain): this ticket is of a kind (research, study, memo, "
+    "outreach or plan) and its brief lacks that kind's required sections. Add the missing "
+    "sections (docs/BUSINESS-MODE.md's Ticket kinds table); no lane takes it until then. "
+    "A memo's Owner decision section must be present and empty - the owner fills it in "
+    "after review.")
+
 REVIEW_FAILED_RUNG = "<!-- loom:review-failed-rung %d -->"
 REVIEW_FAILED_RUNG_RE = re.compile(r"<!-- loom:review-failed-rung (\d+) -->")
 REVIEW_SPLIT_NOTE = (
@@ -5960,12 +5969,14 @@ class Factory:
             # claimed over the cap, so it is not held here.
             self._waiting(repo, issue["number"], CAP_WAIT)
             return "waits: " + CAP_WAIT
-        held = (self._brief_wait(repo, issue) or self._no_criteria(repo, issue)
-                or self._live_only_wait(repo, issue) or self._no_test(repo, issue)
-                or self._no_split(repo, issue)
-                or self._no_area(repo, issue) or self._superseded_or_blocked(repo, issue))
-        if held:
-            return "waits: " + held
+        # AI-REVIEW 2026-12-01 [static analyzer] 0322d894 (PR #3813):
+        # Keep the hold order without adding a branch for each new rule.
+        for check in (self._brief_wait, self._no_criteria, self._no_kind_sections,
+                      self._live_only_wait, self._no_test, self._no_split,
+                      self._no_area, self._superseded_or_blocked):
+            held = check(repo, issue)
+            if held:
+                return "waits: " + held
         barred = labels.no_lane_runs(_labels(issue))
         if barred:
             # Placed on a lane it would hold that slot busy for hours: the
@@ -6038,6 +6049,25 @@ class Factory:
         reason = "names no test in an acceptance box"
         self._waiting(repo, number, reason)
         return reason
+
+    def _no_kind_sections(self, repo: str, issue: Dict[str, Any]) -> str:
+        """Why a queued kind ticket whose brief lacks required sections gets no lane,
+        or "" (brief_check.kind_required_sections, the station's claim refusal).
+        Like _no_criteria it gains needs-brain and one note naming the missing
+        sections, once."""
+        verdict = brief_check.kind_required_sections(str(issue.get("body") or ""))
+        if verdict is None:
+            return ""
+        number = int(issue["number"])
+        if "needs-brain" not in _labels(issue):
+            self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
+                         {"labels": ["needs-brain"]})
+            issue["labels"] = list(issue.get("labels") or []) + [{"name": "needs-brain"}]
+            notify.post(self.gh, repo, number, NO_KIND_NOTE, notify.HELD)
+            self.actions += 1
+            _say("held queued %s#%d for the brain: %s" % (repo, number, verdict.reason))
+        self._waiting(repo, number, verdict.reason)
+        return verdict.reason
 
     def _live_only_wait(self, repo: str, issue: Dict[str, Any]) -> str:
         """Keep a live-only brief in the queue and record its hold once."""
