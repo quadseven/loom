@@ -188,6 +188,12 @@ class BusinessProseCheckTest(unittest.TestCase):
             "## Owner decision\n\n", "## Owner decision\n\n| Option | Evidence |\n| --- | --- |\n| A |  |\n\n")
         self.assert_rule("memo", text, "empty-table-cell")
 
+    def test_empty_trailing_table_cell_without_outer_pipes_is_rejected(self):
+        text = valid_document("memo").replace(
+            "## Options\n\nThis section records the relevant evidence [S1] [S2] [S3].",
+            "## Options\n\nOption | Evidence\n--- | ---\nOption A [S1] |")
+        self.assert_rule("memo", text, "empty-table-cell")
+
     def test_literal_na_in_required_section_is_rejected(self):
         text = valid_document("research").replace(
             "The next review date is not verified.", "The next review date is N/A.")
@@ -200,6 +206,12 @@ class BusinessProseCheckTest(unittest.TestCase):
     def test_each_table_row_requires_a_source_tag(self):
         text = valid_document("memo").replace(
             "## Owner decision\n\n", "## Owner decision\n\n| Option | Evidence |\n| --- | --- |\n| A | Evidence without a tag |\n")
+        self.assert_rule("memo", text, "table-row-citation")
+
+    def test_table_rows_without_outer_pipes_require_a_source_tag(self):
+        text = valid_document("memo").replace(
+            "## Options\n\nThis section records the relevant evidence [S1] [S2] [S3].",
+            "## Options\n\nOption | Evidence\n--- | ---\nA | Evidence without a tag")
         self.assert_rule("memo", text, "table-row-citation")
 
     def test_currency_percent_unit_and_year_numbers_need_a_same_sentence_tag(self):
@@ -220,6 +232,14 @@ class BusinessProseCheckTest(unittest.TestCase):
         text = valid_document("research").replace("| id | url | publisher | kind | accessed date | verbatim quote |",
                                                   "| id | url | kind | accessed date | verbatim quote |")
         self.assert_rule("research", text, "sources-schema")
+
+    def test_sources_table_without_outer_pipes_passes(self):
+        text = valid_document("research")
+        text = "\n".join(line.strip("| ") if line.lstrip().startswith("|") else line
+                          for line in text.splitlines()) + "\n"
+        self.write_doc("research", text)
+        result = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_source_kind_and_accessed_date_are_validated(self):
         for old, new in (("| primary | 2026-11-30 |", "| invalid | 2026-11-30 |"),

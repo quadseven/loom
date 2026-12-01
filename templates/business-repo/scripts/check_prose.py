@@ -271,12 +271,10 @@ def strip_comments(text):
     return re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
 
 
-def table_cells(line):
+def table_cells(line, expected_columns=None):
     text = line.strip()
-    if text.startswith("|"):
-        text = text[1:]
-    if text.endswith("|"):
-        text = text[:-1]
+    leading_border = text.startswith("|")
+    trailing_border = text.endswith("|")
     cells = []
     current = []
     escaped = False
@@ -290,11 +288,19 @@ def table_cells(line):
         if char != "\\":
             escaped = False
     cells.append("".join(current).strip())
+    if leading_border and cells and not cells[0]:
+        cells.pop(0)
+    if trailing_border and cells and not cells[-1]:
+        if expected_columns is None or len(cells) - 1 >= expected_columns:
+            cells.pop()
     return cells
 
 
 def is_table_line(line):
-    return "|" in line and line.lstrip().startswith("|")
+    if "|" not in line:
+        return False
+    return (line.lstrip().startswith("|") or line.rstrip().endswith("|")
+            or len(table_cells(line)) > 1)
 
 
 def is_separator_row(line):
@@ -302,12 +308,30 @@ def is_separator_row(line):
     return bool(cells) and all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells)
 
 
+def table_row_columns(lines):
+    columns = {}
+    index = 0
+    while index + 1 < len(lines):
+        if not is_table_line(lines[index]) or not is_separator_row(lines[index + 1]):
+            index += 1
+            continue
+        column_count = len(table_cells(lines[index]))
+        columns[index] = column_count
+        columns[index + 1] = column_count
+        index += 2
+        while index < len(lines) and lines[index].strip() and is_table_line(lines[index]):
+            columns[index] = column_count
+            index += 1
+    return columns
+
+
 def check_placeholders(lines, sections, path, issues):
+    table_rows = table_row_columns(lines)
     for index, line in enumerate(lines, start=1):
         if PLACEHOLDER.search(line):
             add_issue(issues, path, index, "placeholder", "placeholder text is not allowed")
-        if is_table_line(line) and not is_separator_row(line):
-            cells = table_cells(line)
+        if index - 1 in table_rows and not is_separator_row(line):
+            cells = table_cells(line, table_rows[index - 1])
             if any(not cell.strip() for cell in cells):
                 add_issue(issues, path, index, "empty-table-cell", "table cells must not be empty")
     for section, data in sections.items():
@@ -319,9 +343,10 @@ def check_placeholders(lines, sections, path, issues):
 
 
 def content_blocks(lines):
+    table_rows = table_row_columns([line for _, line in lines])
     block = []
-    for line_no, line in lines:
-        if not line.strip() or is_table_line(line) or line.lstrip().startswith("```"):
+    for index, (line_no, line) in enumerate(lines):
+        if not line.strip() or index in table_rows or line.lstrip().startswith("```"):
             if block:
                 yield block
                 block = []
@@ -342,10 +367,13 @@ def check_citation_tags(sections, path, issues):
     for name, data in sections.items():
         if name == "Sources":
             continue
-        for index, (line_no, line) in enumerate(data["lines"]):
-            if not is_table_line(line) or is_separator_row(line):
+        lines = data["lines"]
+        table_rows = table_row_columns([line for _, line in lines])
+        for index in sorted(table_rows):
+            line_no, line = lines[index]
+            if is_separator_row(line):
                 continue
-            if index + 1 < len(data["lines"]) and is_separator_row(data["lines"][index + 1][1]):
+            if index + 1 < len(lines) and is_separator_row(lines[index + 1][1]):
                 continue
             if not SOURCE_TAG.search(line):
                 add_issue(issues, path, line_no, "table-row-citation",
@@ -410,7 +438,9 @@ def parse_sources(sections, kind, path, issues):
             add_issue(issues, path, line, "source-id-unknown", "citation %s has no Sources table" % citation)
         return
     data = sections["Sources"]
-    table = [(line_no, line) for line_no, line in data["lines"] if is_table_line(line)]
+    source_lines = data["lines"]
+    table_rows = table_row_columns([line for _, line in source_lines])
+    table = [source_lines[index] for index in sorted(table_rows)]
     if len(table) < 2 or not is_separator_row(table[1][1]):
         add_issue(issues, path, data["line"], "sources-schema", "Sources needs a headed Markdown table")
         return
@@ -432,7 +462,7 @@ def parse_sources(sections, kind, path, issues):
     for line_no, line in table[2:]:
         if is_separator_row(line):
             continue
-        cells = table_cells(line)
+        cells = table_cells(line, len(columns))
         rows += 1
         if len(cells) < len(columns):
             add_issue(issues, path, line_no, "sources-schema", "source row has fewer cells than the header")
