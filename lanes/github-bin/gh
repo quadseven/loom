@@ -2,11 +2,11 @@
 # The gh every Loom process finds first on PATH (lanes/github_auth.sh,
 # loom#3083). It runs the real gh only with this process's App token and an
 # empty config directory, so gh has no stored login to fall back to, and it
-# refuses the commands that would store, switch or print a login. A write onto
-# a pull request (gh pr edit|merge|close|ready|update-branch|review, gh api)
-# first passes claim_guard.py beside it, which refuses one another agent has
-# claimed; FLEET_CLAIM_IDENTITY (lanes/github_auth.sh) names whose claims are
-# this process's own.
+# refuses the commands that would store, switch or print a login. gh pr
+# edit|merge|close|ready|update-branch|review, gh issue edit|close|reopen and
+# gh api run through claim_guard.py beside it, which refuses a write onto a
+# pull request another agent has claimed; FLEET_CLAIM_IDENTITY
+# (lanes/github_auth.sh) names whose claims are this process's own.
 set -uo pipefail
 die() { printf 'gh (Loom): %s\n' "$*" >&2; exit 1; }
 
@@ -24,9 +24,12 @@ done
 [ -z "$(ls -A "$GH_CONFIG_DIR")" ] || die "GH_CONFIG_DIR holds a stored login; refusing to run gh"
 [ -n "${LOOM_REAL_GH:-}" ] && [ -x "$LOOM_REAL_GH" ] || die "the real gh is not installed"
 unset GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+guard="$(dirname "${BASH_SOURCE[0]}")/claim_guard.py"
 case "${1:-}:${2:-}" in
-  pr:edit|pr:merge|pr:close|pr:ready|pr:update-branch|pr:review|api:*)
-    CLAIM_GUARD_GH="$LOOM_REAL_GH" python3 -I -B "$(dirname "${BASH_SOURCE[0]}")/claim_guard.py" gh "$@" ||
-      die "the claim guard refused gh $1 ${2:-}; the real gh did not run" ;;
+  pr:edit|pr:merge|pr:close|pr:ready|pr:update-branch|pr:review|issue:edit|issue:close|issue:reopen|api:*)
+    # The guard checks the command, then execs the real gh itself (it reads a
+    # `--input -` body first); a refusal exits 1 and gh never runs.
+    [ -f "$guard" ] || die "the claim guard ($guard) is missing; refusing gh $1 ${2:-}"
+    CLAIM_GUARD_GH="$LOOM_REAL_GH" exec python3 -I -B "$guard" exec-gh "$LOOM_REAL_GH" "$@" ;;
 esac
 exec "$LOOM_REAL_GH" "$@"

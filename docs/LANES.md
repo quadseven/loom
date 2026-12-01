@@ -908,13 +908,16 @@ sent over https. That helper answers with the process's own App token, or
 tells git to quit without one. `lanes/github-bin/gh` runs the real `gh` only
 with an App installation token (`ghs_...`) in `GH_TOKEN` and an empty config
 directory. It refuses `gh auth login`, `refresh`, `setup-git`, `switch` and
-`token`. Before `gh pr edit`, `merge`, `close`, `ready`, `update-branch`,
-`review` and `gh api`, it runs `lanes/github-bin/claim_guard.py`, a
-byte-identical copy of the fleet's claim guard (its header names the
-canonical copy; change that one and copy it here). The guard refuses a write
-onto an open pull request that carries another agent's `claim:<name>` label,
-unless the pull request has been idle 24 hours, and it refuses when it cannot
-read the claims; the real `gh` then does not run. A lane runs the same guard
+`token`. It hands `gh pr edit`, `merge`, `close`, `ready`, `update-branch`,
+`review`, `gh issue edit`, `close`, `reopen` and every `gh api` call to
+`lanes/github-bin/claim_guard.py exec-gh`, a byte-identical copy of the
+fleet's claim guard (its header names the canonical copy; change that one and
+copy it here), which checks the command and then runs the real `gh` itself.
+The guard refuses a write onto an open pull request that carries another
+agent's `claim:<name>` label, unless the pull request has been idle 24 hours.
+It also refuses a write it cannot read the claims for, a repository write or
+GraphQL mutation it does not know, and any guarded command when the guard
+file is missing; the real `gh` then does not run. A lane runs the same guard
 on its branch before its push and parks the brief, unpushed, when it refuses.
 Loom's identity is `FLEET_CLAIM_IDENTITY=loom:<operator login>`, which owns
 `claim:<operator login>`: `github_auth_init` sets it from the first person

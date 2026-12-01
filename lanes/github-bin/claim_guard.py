@@ -10,11 +10,19 @@ Every agent marks the pull request it works with its own `claim:<name>` label
 (docs/agents/working-alongside-loom.md in quadseven/infra). The gh and git wrappers
 each agent runs call this guard before a write. It refuses:
 
-- a `git push` to a branch, or a branch ref update or delete through `gh api`, when
-  an open pull request from that branch carries a claim that is not the caller's;
-- `gh pr edit|merge|close|ready|update-branch`, `gh pr review` with a verdict
-  (`--approve`, `--request-changes`), and the REST forms of merge, update-branch,
-  edit and review through `gh api`, on such a pull request.
+- a `git push` to a branch when an open pull request from that branch carries a
+  claim that is not the caller's;
+- `gh pr edit|merge|close|ready|update-branch` and `gh pr review` with a verdict
+  (`--approve`, `--request-changes`) on such a pull request, and any of them whose
+  selector resolves to no open pull request (a fork head `owner:branch` is looked up
+  under its own owner);
+- `gh issue edit|close|reopen` on a number that is such a pull request;
+- a `gh api` write onto one: REST writes on `pulls/N` or `issues/N` (edit, merge,
+  update-branch, reviews, reviewers, labels, assignees, lock), branch refs, `git/refs`,
+  `merges` and `contents` on a branch, and GraphQL `createCommitOnBranch`. Any other
+  GraphQL mutation outside a short list of comment and thread mutations, and any
+  repository write the guard does not know, is refused. Flags are read as gh reads
+  them (`-XPATCH`, `-fkey=v`), and a call with body fields and no method is a POST.
 
 A claim is the caller's when it matches one of the labels IDENTITIES gives the
 caller's identity (FLEET_CLAIM_IDENTITY, set by each wrapper). A claim on a pull
@@ -31,7 +39,8 @@ most likely refuse the write too.
 Usage (exit 0 admits, 1 refuses, 2 usage):
   claim_guard.py pre-push REMOTE URL       refs on stdin, as git gives a pre-push hook
   claim_guard.py git ARG...                a git command line (global options, then push)
-  claim_guard.py gh ARG...                 a gh command line
+  claim_guard.py gh ARG...                 a gh command line (a `--input -` body refuses)
+  claim_guard.py exec-gh REAL ARG...       check, then exec REAL gh; reads a `--input -` body
   claim_guard.py check --repo O/R (--pr N | --branch B) [--action TEXT]
 """
 
@@ -154,21 +163,26 @@ def _slim(pr: dict) -> dict:
     }
 
 
-def pull_requests(repo: str, *, number=None, branch=None, now=None) -> list:
-    """Open pull requests for NUMBER, or from BRANCH of REPO: one read, cached."""
+def pull_requests(repo: str, *, number=None, branch=None, head_owner=None, now=None) -> list:
+    """Open pull requests for NUMBER, or from HEAD_OWNER:BRANCH into REPO: one read, cached.
+
+    A number is read as an issue (`issues/N` carries a pull request's labels and
+    activity too), so an issue that is not a pull request reads back as no pull
+    request. HEAD_OWNER defaults to REPO's owner; a fork's branch names its own.
+    """
     now = time.time() if now is None else now
+    owner = (head_owner or repo.split("/")[0]).lower()
     key = "%s|%s|%s" % (repo.lower(), "pr" if number is not None else "branch",
-                        number if number is not None else branch)
+                        number if number is not None else "%s:%s" % (owner, branch))
     hit = _cached(key, now)
     if hit is not None:
         return hit
     if number is not None:
-        pr = _gh_get("repos/%s/pulls/%d" % (repo, int(number)))
-        if not isinstance(pr, dict) or "number" not in pr:
-            raise GuardError("pull request %s#%s read back no pull request" % (repo, number))
-        prs = [_slim(pr)] if pr.get("state") == "open" else []
+        item = _gh_get("repos/%s/issues/%d" % (repo, int(number)))
+        if not isinstance(item, dict) or "number" not in item:
+            raise GuardError("%s#%s read back no issue or pull request" % (repo, number))
+        prs = [_slim(item)] if "pull_request" in item and item.get("state") == "open" else []
     else:
-        owner = repo.split("/")[0]
         got = _gh_get("repos/%s/pulls?state=open&per_page=10&head=%s" % (
             repo, quote("%s:%s" % (owner, branch), safe="")))
         if not isinstance(got, list):
@@ -222,12 +236,19 @@ def decide(repo: str, prs: list, identity: str, action: str, now=None):
     return True, "\n".join(notes)
 
 
-def check(repo: str, identity: str, action: str, *, number=None, branch=None, now=None):
+def check(repo: str, identity: str, action: str, *, number=None, branch=None, head_owner=None,
+          require_pr=False, now=None):
+    """(admitted, message). REQUIRE_PR refuses when the branch has no open pull request:
+    a gh pr write by branch acts on a pull request the guard must be able to see."""
     try:
-        prs = pull_requests(repo, number=number, branch=branch, now=now)
+        prs = pull_requests(repo, number=number, branch=branch, head_owner=head_owner, now=now)
     except GuardError as e:
         return False, ("claim guard: %s refused: the claims on %s could not be read (%s). "
                        "The guard fails closed; try again once GitHub answers." % (action, repo, e))
+    if require_pr and branch is not None and not prs:
+        return False, ("claim guard: %s refused: no open pull request from %s:%s into %s, so its "
+                       "claim cannot be checked. Name the pull request by number." % (
+                           action, head_owner or repo.split("/")[0], branch, repo))
     return decide(repo, prs, identity, action, now=now)
 
 
@@ -291,74 +312,102 @@ GIT_GLOBAL_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--co
 PUSH_VALUE = {"-o", "--push-option", "--receive-pack", "--exec", "--repo"}
 
 
-def run_git(argv: list, identity: str) -> int:
+PUSH_ALL = ("--all", "--branches", "--mirror")
+
+
+def _split_git_globals(argv: list):
+    """(global options, the rest) of a git command line."""
     globals_, i = [], 0
     while i < len(argv) and argv[i].startswith("-"):
-        if argv[i] in GIT_GLOBAL_VALUE:
-            globals_ += argv[i:i + 2]
-            i += 2
-        else:
-            globals_.append(argv[i])
-            i += 1
-    if i >= len(argv) or argv[i] != "push":
-        return 0
-    words, positional, delete, j = argv[i + 1:], [], False, 0
-    repo_opt = None
+        step = 2 if argv[i] in GIT_GLOBAL_VALUE else 1
+        globals_ += argv[i:i + step]
+        i += step
+    return globals_, argv[i:]
+
+
+def _is_delete(word: str) -> bool:
+    if word in ("-d", "--delete"):
+        return True
+    return word.startswith("-") and not word.startswith("--") and "d" in word[1:]
+
+
+def _parse_push(words: list) -> dict:
+    """The remote, refspecs and flags of `git push WORDS`."""
+    out = {"positional": [], "delete": False, "repo": None, "all": None}
+    j = 0
     while j < len(words):
         w = words[j]
         if w == "--":
-            positional += words[j + 1:]
+            out["positional"] += words[j + 1:]
             break
         if w in PUSH_VALUE:
             if w == "--repo" and j + 1 < len(words):
-                repo_opt = words[j + 1]
+                out["repo"] = words[j + 1]
             j += 2
             continue
         if w.startswith("--repo="):
-            repo_opt = w.split("=", 1)[1]
-        elif w in ("--all", "--branches", "--mirror"):
-            print("claim guard: git push %s refused: name the branches to push, so each one's "
-                  "claim can be checked." % w, file=sys.stderr)
-            return 1
-        elif w in ("-d", "--delete") or (w.startswith("-") and not w.startswith("--") and "d" in w[1:]):
-            delete = True
+            out["repo"] = w.split("=", 1)[1]
+        elif w in PUSH_ALL:
+            out["all"] = w
+        elif _is_delete(w):
+            out["delete"] = True
         elif not w.startswith("-"):
-            positional.append(w)
+            out["positional"].append(w)
         j += 1
-    remote = positional[0] if positional else repo_opt
-    refspecs = positional[1:]
-    branches = []
-    if not refspecs:
-        push = _run_git(globals_, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{push}")
-        if push and "/" in push:
-            r, b = push.split("/", 1)
-            remote = remote or r
-            branches.append(b)
-        else:
-            cur = _run_git(globals_, "branch", "--show-current")
-            if cur:
-                branches.append(cur)
-    for spec in refspecs:
-        spec = spec.lstrip("+")
-        if delete:
-            dst = spec
-        elif spec.startswith(":"):
-            dst = spec[1:]
-        elif ":" in spec:
-            dst = spec.split(":", 1)[1]
-        elif spec == "HEAD" or spec.startswith("HEAD"):
-            dst = _run_git(globals_, "branch", "--show-current") or ""
-        else:
-            dst = spec
-        b = branch_of_ref(dst)
-        if b:
-            branches.append(b)
-    remote = remote or "origin"
+    return out
+
+
+def _refspec_branch(globals_: list, spec: str, delete: bool):
+    """The branch one refspec writes or deletes, or None for a tag or other ref."""
+    spec = spec.lstrip("+")
+    if delete:
+        dst = spec
+    elif ":" in spec:
+        dst = spec.split(":", 1)[1]
+    elif spec.startswith("HEAD"):
+        dst = _run_git(globals_, "branch", "--show-current") or ""
+    else:
+        dst = spec
+    return branch_of_ref(dst)
+
+
+def _default_push(globals_: list, remote):
+    """(remote, [branch]) for a push that names no refspec: @{push}, else the current branch."""
+    push = _run_git(globals_, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{push}")
+    if push and "/" in push:
+        r, b = push.split("/", 1)
+        return remote or r, [b]
+    cur = _run_git(globals_, "branch", "--show-current")
+    return remote, [cur] if cur else []
+
+
+def run_git(argv: list, identity: str) -> int:
+    globals_, rest = _split_git_globals(argv)
+    if not rest or rest[0] != "push":
+        return 0
+    push = _parse_push(rest[1:])
+    if push["all"]:
+        print("claim guard: git push %s refused: name the branches to push, so each one's "
+              "claim can be checked." % push["all"], file=sys.stderr)
+        return 1
+    remote, branches = _push_targets(globals_, push)
     url = remote if ("/" in remote or ":" in remote) else _run_git(globals_, "remote", "get-url", "--push", remote)
     repo = repo_of_url(url or "")
     if not repo:
         return 0
     return _verdict([check(repo, identity, "push to %s" % b, branch=b) for b in branches])
+
+
+def _push_targets(globals_: list, push: dict):
+    """(remote, [branch]) a parsed push writes to."""
+    positional = push["positional"]
+    remote = positional[0] if positional else push["repo"]
+    refspecs = positional[1:]
+    if refspecs:
+        branches = [b for b in (_refspec_branch(globals_, s, push["delete"]) for s in refspecs) if b]
+    else:
+        remote, branches = _default_push(globals_, remote)
+    return remote or "origin", branches
 
 
 GH_VALUE = {"-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--title", "-B", "--base",
@@ -367,19 +416,37 @@ GH_VALUE = {"-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--title"
             "-m", "--milestone", "--match-head-commit", "--subject", "-A", "--author-email",
             "-c", "--comment", "-q", "--jq", "-T", "--template", "-X", "--method", "-f",
             "--raw-field", "--field", "-H", "--header", "--input", "--hostname", "-p", "--preview",
-            "--cache"}
+            "--cache", "-a", "--assignee", "-l", "--label", "-r", "--reason", "--duplicate-of"}
 PR_WRITES = {"edit", "merge", "close", "ready", "update-branch", "review"}
-PULL_URL = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)(?:[/?#].*)?")
+ISSUE_WRITES = {"edit", "close", "reopen"}
+PULL_URL = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:pull|issues)/(\d+)(?:[/?#].*)?")
 
 
 # Flags that take no value in one subcommand though they take one elsewhere:
-# `gh pr merge -m` is --merge, `gh pr review -c` is --comment.
-GH_BOOLEAN = {"merge": {"-m"}, "review": {"-c", "--comment"}}
+# `gh pr merge -m` is --merge, `gh pr review -c` is --comment, `-a`/`-r` are
+# review verdicts, and `gh pr merge -r` is --rebase.
+GH_BOOLEAN = {"merge": {"-m", "-r"}, "review": {"-c", "--comment", "-a", "-r"}}
+BODY_FLAGS = ("-f", "-F", "--field", "--raw-field", "--input")
+
+
+def _gh_words(words: list, value_flags: set) -> list:
+    """WORDS with attached short values split off, as pflag reads them: `-XPATCH` is
+    `-X PATCH` and `-fkey=v` is `-f key=v`."""
+    out = []
+    for i, w in enumerate(words):
+        if w == "--":
+            return out + words[i:]
+        if len(w) > 2 and w[0] == "-" and w[1] != "-" and w[:2] in value_flags:
+            out += [w[:2], w[2:].lstrip("=")]
+        else:
+            out.append(w)
+    return out
 
 
 def _split_gh(words: list, sub: str = ""):
     """(positional words, {flag: [values]}) for a gh argument list."""
     value_flags = GH_VALUE - GH_BOOLEAN.get(sub, set())
+    words = _gh_words(words, value_flags)
     positional, flags, j = [], {}, 0
     while j < len(words):
         w = words[j]
@@ -403,13 +470,20 @@ def _split_gh(words: list, sub: str = ""):
 def _default_repo():
     env = os.environ.get("GH_REPO", "").strip()
     if env:
-        return env.split("github.com/")[-1]
+        return env.split("github.com/")[-1].strip("/")
     return repo_of_url(_run_git([], "remote", "get-url", "origin") or "")
+
+
+def _flag_repo(flags: dict):
+    repo = (flags.get("-R") or flags.get("--repo") or [None])[-1]
+    return repo.split("github.com/")[-1].strip("/") if repo else None
 
 
 def run_gh(argv: list, identity: str) -> int:
     if len(argv) >= 2 and argv[0] == "pr" and argv[1] in PR_WRITES:
         return _gh_pr(argv[1], argv[2:], identity)
+    if len(argv) >= 2 and argv[0] == "issue" and argv[1] in ISSUE_WRITES:
+        return _gh_issue(argv[1], argv[2:], identity)
     if argv and argv[0] == "api":
         return _gh_api(argv[1:], identity)
     return 0
@@ -419,60 +493,255 @@ def _gh_pr(sub: str, words: list, identity: str) -> int:
     positional, flags = _split_gh(words, sub)
     if sub == "review" and not any(f in flags for f in ("-a", "--approve", "-r", "--request-changes")):
         return 0  # a comment review takes no verdict and moves nothing
-    repo = (flags.get("-R") or flags.get("--repo") or [None])[-1]
-    repo = repo.split("github.com/")[-1].strip("/") if repo else None
-    sel = positional[0] if positional else None
     action = "gh pr %s" % sub
-    if sel:
-        m = PULL_URL.fullmatch(sel)
-        if m:
-            return _verdict([check(m.group(1), identity, action, number=int(m.group(2)))])
-        repo = repo or _default_repo()
-        if not repo:
-            return 0
-        if re.fullmatch(r"#?\d+", sel):
-            return _verdict([check(repo, identity, action, number=int(sel.lstrip("#")))])
-        return _verdict([check(repo, identity, action, branch=sel.split(":")[-1])])
+    target = _pr_target(positional[0] if positional else None, _flag_repo(flags))
+    if not target:
+        print("claim guard: %s refused: no pull request could be resolved, so its claim cannot "
+              "be checked. Name it by number or URL." % action, file=sys.stderr)
+        return 1
+    repo, where = target
+    return _verdict([check(repo, identity, action, require_pr=True, **where)])
+
+
+def _gh_issue(sub: str, words: list, identity: str) -> int:
+    """gh issue edit|close|reopen on a number that is a pull request is a pull request write."""
+    positional, flags = _split_gh(words, sub)
+    sel = positional[0] if positional else ""
+    m = PULL_URL.fullmatch(sel)
+    if m:
+        repo, number = m.group(1), int(m.group(2))
+    elif re.fullmatch(r"#?\d+", sel):
+        repo, number = _flag_repo(flags) or _default_repo(), int(sel.lstrip("#"))
+    else:
+        return 0  # gh refuses an issue command with no number
+    if not repo:
+        return 0
+    return _verdict([check(repo, identity, "gh issue %s" % sub, number=number)])
+
+
+def _pr_target(sel, repo):
+    """(repo, where) for a gh pr selector: a number, a URL, a branch or [owner:]branch (a
+    fork's head names its own owner), or the current branch; None when none resolves."""
+    m = PULL_URL.fullmatch(sel or "")
+    if m:
+        return m.group(1), {"number": int(m.group(2))}
     repo = repo or _default_repo()
-    cur = _run_git([], "branch", "--show-current")
-    if not repo or not cur:
-        return 0  # gh itself cannot tell which pull request is meant
-    return _verdict([check(repo, identity, action, branch=cur)])
+    if not repo:
+        return None
+    if not sel:
+        cur = _run_git([], "branch", "--show-current")
+        return (repo, {"branch": cur}) if cur else None
+    if re.fullmatch(r"#?\d+", sel):
+        return repo, {"number": int(sel.lstrip("#"))}
+    owner, _, branch = sel.rpartition(":")
+    return repo, {"branch": branch, "head_owner": owner or None}
 
 
-API_PULL = re.compile(r"repos/([^/]+/[^/]+)/pulls/(\d+)(/merge|/update-branch|/reviews)?")
-API_REF = re.compile(r"repos/([^/]+/[^/]+)/git/refs/heads/(.+)")
+# -- gh api --------------------------------------------------------------------
+
+REPO_PATH = re.compile(r"repos/([^/]+/[^/]+)(?:/(.*))?")
+# Writes inside a repository that touch no pull request or branch: comments and
+# reactions, new issues and pull requests, repository labels, git objects (which
+# move no ref), tags, releases, statuses, checks, Actions and dispatches.
+SAFE_REPO_WRITES = [re.compile(p) for p in (
+    r"issues", r"pulls", r"issues/\d+/comments", r"issues/comments/\d+(?:/reactions(?:/\d+)?)?",
+    r"pulls/\d+/comments", r"pulls/\d+/comments/\d+/replies", r"pulls/comments/\d+(?:/reactions(?:/\d+)?)?",
+    r"issues/\d+/reactions(?:/\d+)?", r"labels(?:/.+)?", r"git/(?:blobs|trees|commits|tags)",
+    r"git/refs/tags/.+", r"releases(?:/.*)?", r"statuses/[0-9a-f]+", r"check-runs(?:/.*)?",
+    r"check-suites(?:/.*)?", r"actions/.+", r"dispatches", r"deployments(?:/.*)?",
+)]
+# Writes on one pull request or issue by number (an issue that is no pull request
+# reads back as none and is admitted).
+NUMBERED_WRITES = re.compile(r"(?:pulls|issues)/(\d+)(?:/(?:merge|update-branch|reviews(?:/\d+(?:/events)?)?"
+                             r"|requested_reviewers|labels(?:/.+)?|assignees|lock))?")
+REF_WRITE = re.compile(r"git/refs/heads/(.+)")
+# GraphQL mutations that move nothing a claim guards.
+SAFE_MUTATIONS = {"addComment", "updateIssueComment", "deleteIssueComment", "addReaction",
+                  "removeReaction", "addPullRequestReviewThreadReply", "resolveReviewThread",
+                  "unresolveReviewThread", "minimizeComment", "unminimizeComment", "createIssue"}
 
 
-def _gh_api(words: list, identity: str) -> int:
-    positional, flags = _split_gh(words)
-    if not positional:
-        return 0
+class Unplaced(Exception):
+    """A write the guard cannot place, which it refuses."""
+
+
+def _api_method(flags: dict) -> str:
     method = ((flags.get("-X") or flags.get("--method") or [""])[-1]).upper()
-    if not method:
-        has_body = any(f in flags for f in ("-f", "-F", "--field", "--raw-field", "--input"))
-        method = "POST" if has_body else "GET"
-    if method == "GET":
-        return 0
-    path = positional[0].lstrip("/").split("?")[0]
+    if method:
+        return method
+    return "POST" if any(f in flags for f in BODY_FLAGS) else "GET"
+
+
+def _api_path(endpoint: str):
+    """The endpoint as a bare path: no scheme, host, query or edge slashes, with
+    {owner}/{repo} filled from the current repo."""
+    path = re.sub(r"^[a-z]+://[^/]+", "", endpoint.strip()).split("?")[0].split("#")[0].strip("/")
     if "{owner}" in path or "{repo}" in path:
         repo = _default_repo()
         if not repo:
-            return 0
+            raise Unplaced("%s names {owner}/{repo} outside a repository" % endpoint)
         owner, name = repo.split("/", 1)
         path = path.replace("{owner}", owner).replace("{repo}", name)
-    m = API_PULL.fullmatch(path)
+    return path
+
+
+def _fields(flags: dict, stdin_body=None) -> dict:
+    """The request body: -f/-F/--field/--raw-field key=value pairs, or --input JSON.
+    `-F key=@file` reads the file. A body the guard cannot read raises Unplaced."""
+    body = {}
+    for flag in ("-f", "-F", "--field", "--raw-field"):
+        for kv in flags.get(flag, []):
+            k, _, v = kv.partition("=")
+            if flag in ("-F", "--field") and v.startswith("@"):
+                v = _read_input(v[1:], stdin_body)
+            body[k] = v
+    for src in flags.get("--input", []):
+        text = _read_input(src, stdin_body)
+        try:
+            parsed = json.loads(text)
+        except ValueError as e:
+            raise Unplaced("the --input body is not JSON") from e
+        if isinstance(parsed, dict):
+            body.update(parsed)
+    return body
+
+
+def _read_input(src: str, stdin_body) -> str:
+    if src == "-":
+        if stdin_body is None:
+            raise Unplaced("the body comes from stdin, which only exec-gh can read")
+        return stdin_body
+    try:
+        with open(src, encoding="utf-8") as f:
+            return f.read()
+    except OSError as e:
+        raise Unplaced("the body file %s cannot be read" % src) from e
+
+
+def _repo_target(repo: str, rest: str, method: str, body: dict):
+    """(repo, where) a repository write must be checked against, None for a safe one."""
+    m = NUMBERED_WRITES.fullmatch(rest)
     if m:
-        tail = m.group(3) or ""
-        if (tail in ("/merge", "/update-branch") and method == "PUT") or (
-                tail == "" and method == "PATCH") or (tail == "/reviews" and method == "POST"):
-            return _verdict([check(m.group(1), identity, "gh api %s %s" % (method, path),
-                                   number=int(m.group(2)))])
-        return 0
-    m = API_REF.fullmatch(path)
-    if m and method in ("PATCH", "DELETE"):
-        return _verdict([check(m.group(1), identity, "gh api %s %s" % (method, path), branch=m.group(2))])
-    return 0
+        return repo, {"number": int(m.group(1))}
+    m = REF_WRITE.fullmatch(rest)
+    if m:
+        return repo, {"branch": m.group(1)}
+    if rest == "git/refs":
+        ref = str(body.get("ref", ""))
+        if ref.startswith("refs/tags/"):
+            return None
+        if not ref.startswith("refs/heads/"):
+            raise Unplaced("git/refs %s names no branch" % method)
+        return repo, {"branch": ref[len("refs/heads/"):]}
+    if rest == "merges":
+        if not body.get("base"):
+            raise Unplaced("merges names no base branch")
+        return repo, {"branch": str(body["base"])}
+    if rest.startswith("contents/"):
+        return (repo, {"branch": str(body["branch"])}) if body.get("branch") else None
+    if any(p.fullmatch(rest) for p in SAFE_REPO_WRITES):
+        return None
+    raise Unplaced("%s repos/%s/%s is not a write the guard knows" % (method, repo, rest))
+
+
+GRAPHQL_TOKENS = re.compile(r'"""(?:\\"""|(?!""").)*"""|"(?:\\.|[^"\\\n])*"|#[^\n\r]*', re.S)
+
+
+def _graphql_code(query: str) -> str:
+    """QUERY with comments dropped and every string emptied, so neither can hide or fake
+    an operation: `# x` before `mutation`, or a `"#"` that would end a line early."""
+    return GRAPHQL_TOKENS.sub(lambda m: "" if m.group(0).startswith("#") else '""', query)
+
+
+def _graphql_targets(body: dict) -> list:
+    """(repo, where) targets of a GraphQL request; [] for a document with no mutation or
+    only safe ones. Any operation in the document counts, whatever operationName picks."""
+    query = str(body.get("query", ""))
+    code = _graphql_code(query)
+    if not re.search(r"\bmutation\b", code):
+        return []
+    names = set(re.findall(r"\b([a-z][A-Za-z]+)\s*\(\s*input\s*:", code))
+    if not names:
+        raise Unplaced("a GraphQL mutation the guard cannot read")
+    targets = []
+    for name in sorted(names - SAFE_MUTATIONS):
+        if name != "createCommitOnBranch":
+            raise Unplaced("GraphQL mutation %s; use the gh or REST form, which the guard can check" % name)
+        targets.append(_commit_on_branch(query, body.get("variables")))
+    return targets
+
+
+def _commit_on_branch(query: str, variables) -> tuple:
+    text = json.dumps(variables) if variables is not None else ""
+    repo = re.search(r'"?repositoryNameWithOwner"?\s*:\s*"([^"]+)"', text + query)
+    branch = re.search(r'"?branchName"?\s*:\s*"([^"]+)"', text + query)
+    if not repo or not branch:
+        raise Unplaced("createCommitOnBranch names no repository and branch the guard can read")
+    return repo.group(1), {"branch": branch.group(1)}
+
+
+def api_targets(words: list, stdin_body=None):
+    """(method, path, [(repo, where)]) for a gh api command line. A non-GET write, or any
+    call with a body, that the guard cannot place raises Unplaced."""
+    positional, flags = _split_gh(words)
+    method = _api_method(flags)
+    if not positional:
+        return method, "", []  # gh refuses an api call with no endpoint
+    path = _api_path(positional[0])
+    if method == "GET" and path != "graphql":
+        return method, path, []  # a read; any fields are its query string
+    body = _fields(flags, stdin_body) if any(f in flags for f in BODY_FLAGS) else {}
+    if path == "graphql":
+        return method, path, _graphql_targets(body)
+    m = REPO_PATH.fullmatch(path)
+    if not m:
+        return method, path, []  # outside any repository: users, orgs, gists, search, markdown
+    target = _repo_target(m.group(1), m.group(2) or "", method, body)
+    return method, path, [target] if target else []
+
+
+def _gh_api(words: list, identity: str, stdin_body=None) -> int:
+    try:
+        method, path, targets = api_targets(words, stdin_body)
+    except Unplaced as e:
+        print("claim guard: gh api refused: %s. The guard refuses a write it cannot place." % e,
+              file=sys.stderr)
+        return 1
+    action = "gh api %s %s" % (method, path)
+    return _verdict([check(repo, identity, action, **where) for repo, where in targets])
+
+
+def _body_file():
+    """A private file for a stdin body gh reads after the exec; bodies over an hour old
+    are swept first, since the exec leaves no step to remove this one."""
+    d = os.path.join(_cache_dir(), "bodies")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    for name in os.listdir(d):
+        p = os.path.join(d, name)
+        try:
+            if time.time() - os.path.getmtime(p) > 3600:
+                os.remove(p)
+        except OSError:
+            pass
+    return tempfile.mkstemp(dir=d)
+
+
+def exec_gh(real: str, argv: list, identity: str) -> int:
+    """Check a gh command line, then run REAL with it. A `--input -` body is read here,
+    checked, and handed to gh as a file, since the check consumes stdin."""
+    args, stdin_body = list(argv), None
+    if args[:1] == ["api"] and "-" in args and "--input" in args:
+        stdin_body = sys.stdin.read()
+        fd, path = _body_file()
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(stdin_body)
+        args = [path if (a == "-" and i and args[i - 1] == "--input") else a for i, a in enumerate(args)]
+    rc = _gh_api(argv[1:], identity, stdin_body) if args[:1] == ["api"] else run_gh(argv, identity)
+    if rc:
+        return rc
+    # The wrapper's own gh, by absolute path, with the caller's argv: exec, not a shell.
+    os.execv(real, [real, *args])  # noqa: S606
+    return 0  # not reached
 
 
 def main(argv: list) -> int:
@@ -487,8 +756,10 @@ def main(argv: list) -> int:
         return run_git(rest, identity)
     if cmd == "gh":
         return run_gh(rest, identity)
+    if cmd == "exec-gh" and rest:
+        return exec_gh(rest[0], rest[1:], identity)
     if cmd == "check":
-        p =argparse.ArgumentParser(prog="claim_guard.py check")
+        p = argparse.ArgumentParser(prog="claim_guard.py check")
         p.add_argument("--repo", required=True)
         g = p.add_mutually_exclusive_group(required=True)
         g.add_argument("--pr", type=int)

@@ -148,15 +148,13 @@ if [ "$1" = api ]; then
         "${FAKE_THREAD_PATH:-fix.txt}" "$number" "$name" "${FAKE_THREAD_REPLY:-a finding}"
       exit 0 ;;
   esac
-  # The claim guard (lanes/github-bin/claim_guard.py) reads one pull request,
-  # or the open ones from a branch: each is open and carries the one label
-  # $FAKE_GH_CLAIM when it is set, and a branch has a pull request only then.
+  # The claim guard (lanes/github-bin/claim_guard.py) reads the open pull
+  # requests from a branch: there is one only when $FAKE_GH_CLAIM is set, and
+  # it carries that one label. A number it reads as an issue, below.
   claim='' pulls=''
   [ -z "${FAKE_GH_CLAIM:-}" ] || claim="{\\"name\\":\\"$FAKE_GH_CLAIM\\"}"
   pull='{"number":%s,"state":"open","updated_at":"%s","labels":[%s]}'
   case "$#:$2" in
-    "2:repos/"*"/pulls/"[0-9]*)
-      printf "$pull\\n" "${2##*/}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$claim"; exit 0 ;;
     "2:repos/"*"/pulls?state=open"*)
       [ -z "$claim" ] || pulls="$(printf "$pull" 7 "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$claim")"
       printf '[%s]\\n' "$pulls"; exit 0 ;;

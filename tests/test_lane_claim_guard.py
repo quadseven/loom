@@ -31,7 +31,7 @@ printf 'gh %s\\n' "$*" >> "$FAKE_LOG"
 if [ "$1" = api ]; then
   [ -z "${FAKE_API_FAIL:-}" ] || { echo "HTTP 502: Bad Gateway" >&2; exit 1; }
   case "$2" in
-    repos/*/pulls/[0-9]*) cat "$FAKE_PULL"; exit 0 ;;
+    repos/*/issues/[0-9]*) cat "$FAKE_PULL"; exit 0 ;;
     repos/*/pulls\\?*) cat "$FAKE_PULLS"; exit 0 ;;
   esac
 fi
@@ -59,7 +59,7 @@ class LaneClaimGuardTest(unittest.TestCase):
 
     def pull(self, labels, seconds_ago=60, state="open"):
         (self.tmp / "pull.json").write_text(json.dumps({
-            "number": 7, "state": state, "updated_at": stamp(seconds_ago),
+            "number": 7, "state": state, "updated_at": stamp(seconds_ago), "pull_request": {},
             "labels": [{"name": name} for name in labels]}))
 
     def calls(self):
@@ -87,8 +87,39 @@ class LaneClaimGuardTest(unittest.TestCase):
         run = self.wrapped("pr", "merge", "7", "-R", "example/repo", "--squash")
         self.assertEqual(run.returncode, 1, run.stderr)
         self.assertIn("is claimed by claim:claude", run.stderr)
-        self.assertIn("the claim guard refused gh pr merge; the real gh did not run", run.stderr)
-        self.assertEqual(self.calls(), ["gh api repos/example/repo/pulls/7"])
+        self.assertIn("gh pr merge refused", run.stderr)
+        self.assertEqual(self.calls(), ["gh api repos/example/repo/issues/7"])
+
+    def test_a_missing_guard_refuses_every_guarded_command(self):
+        bare = self.tmp / "bare-bin"
+        bare.mkdir()
+        shutil.copy(WRAPPER, bare / "gh")
+        for args in (("pr", "merge", "7"), ("issue", "close", "7"), ("api", "user")):
+            with self.subTest(args=args):
+                run = subprocess.run([str(bare / "gh"), *args], env=self.env(), capture_output=True,
+                                     text=True, timeout=60)
+                self.assertEqual(run.returncode, 1, run.stderr)
+                self.assertIn("the claim guard", run.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_stdin_body_is_checked_and_handed_on(self):
+        run = subprocess.run([str(WRAPPER), "api", "-X", "PATCH", "repos/example/repo/pulls/7",
+                              "--input", "-"], env=self.env(), input='{"state": "closed"}',
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertEqual(self.calls(), ["gh api repos/example/repo/issues/7"])
+        self.pull(["claim:operator"])
+        run = subprocess.run([str(WRAPPER), "api", "-X", "PATCH", "repos/example/repo/pulls/7",
+                              "--input", "-"], env=self.env(CLAIM_GUARD_CACHE=str(self.tmp / "c2")),
+                             input='{"state": "closed"}', capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertTrue(self.calls()[-1].startswith("gh api -X PATCH repos/example/repo/pulls/7 --input "),
+                        self.calls())
+
+    def test_issue_close_on_a_claimed_pull_request_is_refused(self):
+        run = self.wrapped("issue", "close", "7", "-R", "example/repo")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertEqual(self.calls(), ["gh api repos/example/repo/issues/7"])
 
     def test_every_guarded_write_is_refused_on_a_foreign_claim(self):
         for n, args in enumerate((("pr", "edit", "7", "-R", "example/repo", "--add-label", "x"),
@@ -101,13 +132,13 @@ class LaneClaimGuardTest(unittest.TestCase):
                 self.log.unlink(missing_ok=True)
                 run = self.wrapped(*args, CLAIM_GUARD_CACHE=str(self.tmp / ("cache%d" % n)))
                 self.assertEqual(run.returncode, 1, run.stderr)
-                self.assertEqual(self.calls(), ["gh api repos/example/repo/pulls/7"])
+                self.assertEqual(self.calls(), ["gh api repos/example/repo/issues/7"])
 
     def test_the_stations_own_claim_is_admitted(self):
         self.pull(["claim:Operator"])
         run = self.wrapped("pr", "merge", "7", "-R", "example/repo")
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(self.calls(), ["gh api repos/example/repo/pulls/7",
+        self.assertEqual(self.calls(), ["gh api repos/example/repo/issues/7",
                                         "gh pr merge 7 -R example/repo"])
 
     def test_a_claim_idle_for_a_day_is_stale_and_admitted(self):
@@ -138,7 +169,7 @@ class LaneClaimGuardTest(unittest.TestCase):
     def test_reads_and_other_commands_run_without_a_claim_read(self):
         for args in (("api", "repos/example/repo/pulls/7"), ("pr", "view", "7"),
                      ("pr", "review", "7", "-R", "example/repo", "--comment", "-b", "note"),
-                     ("issue", "close", "7")):
+                     ("issue", "view", "7")):
             with self.subTest(args=args):
                 self.log.unlink(missing_ok=True)
                 run = self.wrapped(*args)
