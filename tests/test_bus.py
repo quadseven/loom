@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from bus import __main__ as cli  # noqa: E402
 from bus import journal, labels, lock  # noqa: E402
 from bus.github import GitHub, GitHubError  # noqa: E402
+from unstamped import bare
 
 REPO = "example-owner/example-repo"
 NOW = datetime(2030, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
@@ -54,7 +55,7 @@ class FakeGit:
     def __call__(self, method, url, headers, body):
         path = url.split("api.github.com/repos/%s/" % REPO)[1]
         self.calls.append((method, path))
-        data = json.loads(body) if body else None
+        data = bare(json.loads(body)) if body else None
         if method == "GET" and path.startswith("git/ref/"):
             ref = path[len("git/ref/"):]
             if ref not in self.refs:
@@ -121,7 +122,7 @@ class ClientTests(unittest.TestCase):
         gh.rest("POST", "/repos/%s/issues" % REPO, {"title": "t", "body": "see @dataclass"})
         gh.rest("PATCH", "/repos/%s/pulls/2" % REPO, {"body": "`@kept` and @media"})
         gh.graphql("mutation { x }", {"id": "N", "body": "reply @property"})
-        sent = [json.loads(call[3]) for call in t.calls]
+        sent = [bare(json.loads(call[3])) for call in t.calls]
         self.assertEqual(sent[0]["body"], "uses `@property`")
         self.assertEqual(sent[1], {"title": "@media", "body": "`@types/node`"})
         self.assertEqual(sent[2]["body"], "see `@dataclass`")
@@ -844,7 +845,7 @@ class JournalTests(unittest.TestCase):
         gh = GitHub("tok", transport=t)
         journal.post(gh, REPO, 7, journal.REPORT_MARKER + "\nReport", trusted=["example-operator"], now=NOW)
         self.assertEqual([c[0] for c in t.calls], ["GET", "POST"])
-        self.assertEqual(json.loads(t.calls[1][3])["body"], journal.REPORT_MARKER + "\nReport")
+        self.assertEqual(bare(json.loads(t.calls[1][3]))["body"], journal.REPORT_MARKER + "\nReport")
 
     def test_a_journal_is_never_held_by_the_report_gap(self):
         # One comments read includes yesterday's tick for repeat-stall context

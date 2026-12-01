@@ -21,6 +21,7 @@ from bus.github import GitHub, GitHubError, RateLimited
 from shadow_env import setUpModule, tearDownModule  # noqa: E402,F401
 from head_approved import head_approved  # noqa: E402
 import sub_issue_graphql  # noqa: E402
+from unstamped import bare
 
 # The brain's own login in the escalation fixtures: TRUSTED trusts it.
 BRAIN = "example-brain"
@@ -81,7 +82,7 @@ class Fake:
                 return reply(200, [])
             if path.startswith("/repos/%s/issues?labels=epic&state=all" % REPO):
                 return reply(200, [])
-        self.calls.append((method, url, json.loads(body) if body else None))
+        self.calls.append((method, url, bare(json.loads(body)) if body else None))
         return self.replies.pop(0)
 
     def assert_all_used(self):
@@ -2586,7 +2587,7 @@ class SensitiveResumeTests(unittest.TestCase):
 
         def __call__(self, method, url, headers, body):
             if method == "POST" and url.endswith("/issues/9/comments"):
-                self.calls.append((method, url, json.loads(body) if body else None))
+                self.calls.append((method, url, bare(json.loads(body)) if body else None))
                 return reply(201, {"id": 555})
             return super().__call__(method, url, headers, body)
 
@@ -3103,7 +3104,7 @@ class DegradedReviewMergeTests(unittest.TestCase):
     def transport(self, method, url, headers, body):
         path = url.split("api.github.com")[-1]
         if method == "POST" and path == "/graphql":
-            sent = json.loads(body)
+            sent = bare(json.loads(body))
             if "pageInfo" in sent["query"]:
                 page = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}
                 return reply(200, {"data": {"repository": {"pullRequest": {"reviewThreads": page}}}})
@@ -3153,7 +3154,7 @@ class DegradedReviewMergeTests(unittest.TestCase):
         if method == "GET" and path.startswith("/search/code"):
             return reply(200, {"total_count": 0, "items": []})
         if method == "PUT" and path == "/repos/%s/pulls/8/merge" % REPO:
-            self.merges.append(json.loads(body))
+            self.merges.append(bare(json.loads(body)))
             return reply(200, {"merged": True})
         if method == "DELETE" and "/git/refs/heads/" in path:
             return reply(204)
@@ -3277,7 +3278,7 @@ class HeadApprovalMergeTests(unittest.TestCase):
         if method == "GET" and path.startswith("/search/code"):
             return reply(200, {"total_count": 0, "items": []})
         if method == "PUT" and path == "/repos/%s/pulls/8/merge" % REPO:
-            self.merges.append(json.loads(body))
+            self.merges.append(bare(json.loads(body)))
             return reply(200, {"merged": True})
         if method == "DELETE" and "/git/refs/heads/" in path:
             return reply(204)
@@ -4041,7 +4042,7 @@ class Routed:
 
     def __call__(self, method, url, headers, body):
         path = url.split("api.github.com")[1]
-        self.calls.append((method, path, json.loads(body) if body else None))
+        self.calls.append((method, path, bare(json.loads(body)) if body else None))
         for (m, suffix), answer in self.routes.items():
             if m == method and path.split("?")[0].endswith(suffix):
                 return answer
@@ -5259,7 +5260,7 @@ class Routes:
         self.calls = []
 
     def __call__(self, method, url, headers, body):
-        payload = json.loads(body) if body else None
+        payload = bare(json.loads(body)) if body else None
         path = url.split("api.github.com")[1]
         self.calls.append((method, path, payload))
         answer = self._read(path) if method == "GET" else self._write(method, path, payload)
@@ -5844,7 +5845,7 @@ class FakeRepo:
         self.subs = {}
 
     def __call__(self, method, url, headers, body):
-        payload = json.loads(body) if body else None
+        payload = bare(json.loads(body)) if body else None
         path = url.split("api.github.com")[1]
         self.calls.append((method, path, payload))
         handler = {"GET": self.get, "POST": self.post}.get(method)
@@ -6127,7 +6128,7 @@ class GoalRepo:
             self.subs[1].append(t["number"])
 
     def __call__(self, method, url, headers, body):
-        payload = json.loads(body) if body else None
+        payload = bare(json.loads(body)) if body else None
         if method == "GET" and "labels=epic&state=open" in url:
             # The repo's open epics, which name a new intake epic's batch.
             self.calls.append((method, "?epics", None))
@@ -6948,7 +6949,7 @@ class EpicWalk:
         m = re.match(r"/repos/%s/issues/(\d+)/sub_issues" % re.escape(REPO), path)
         if method == "GET" and m:
             return reply(200, self.subs.get(int(m.group(1)), []))
-        query = json.loads(body or b"{}").get("query", "") if path == "/graphql" else ""
+        query = bare(json.loads(body or b"{}")).get("query", "") if path == "/graphql" else ""
         if method == "POST" and sub_issue_graphql.asks(query):
             return reply(200, sub_issue_graphql.answer(query, lambda n: self.subs.get(n, [])))
         if method == "GET" and path.startswith("/repos/%s/issues?labels=loom:ticket&state=open"
@@ -7499,7 +7500,7 @@ class OutsideEpicRepo:
         self.calls = []
 
     def __call__(self, method, url, headers, body):
-        payload = json.loads(body) if body else None
+        payload = bare(json.loads(body)) if body else None
         path = url.split("api.github.com")[1]
         self.calls.append((method, path, payload))
         return self._read(path) if method == "GET" else self._write(path, payload)
