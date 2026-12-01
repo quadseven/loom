@@ -1455,7 +1455,11 @@ instead of filing a second one.
 
 The station leaves a past-ladder pull request open when another actor has
 reopened it after the last close. A ticket's claim also keeps the ladder from
-closing its pull request or moving the ticket to failed. The `Claimed ticket
+closing its pull request or moving the ticket to failed. A past-ladder pull
+request kept open that is later approved on its head (the review check
+succeeded with no partial result, every other check green, no conflict and no
+open thread) takes its unclaimed ticket back to `loom:pr`, off the hand-off
+label, and lands through the ordinary merge rules (loom#3534). The `Claimed ticket
 pull requests` section in `bus.brain status` lists the claim holders.
 
 The station applies the retry labels with its own login, so that login must
