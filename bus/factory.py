@@ -5188,6 +5188,8 @@ class Factory:
             self._requeue(repo, issue, "its brief cannot be written while %s is at its open "
                           "pull request cap" % repo, counted=False)
             return
+        if self._off_lane(repo, issue):
+            return
         waiting = self.held_by(repo, issue)
         if waiting:
             # Waiting for another ticket is not this one's fault: it is not
@@ -5205,6 +5207,27 @@ class Factory:
             return
         if not self._spread(repo, issue):
             self._unclaimed(repo, issue)
+
+    def _off_lane(self, repo: str, issue: Dict[str, Any]) -> bool:
+        """True for a briefed ticket no lane may run (labels.NO_LANE_RUNS: a
+        runaway, or held for the brain): it is placed on no lane and moved to
+        none, so no slot idles holding it. One on a lane goes back to the queue
+        with no lane, once, and stays there until the hold is lifted; the
+        queued hold (_queued_hold) keeps assign_queued from placing it. One
+        whose brief is in a lane inbox or whose fix round is pending is left
+        for that run or round to end."""
+        held = labels.no_lane_runs(_labels(issue))
+        if not held:
+            return False
+        number = int(issue["number"])
+        if not _lane(issue) or "%s#%d" % (repo, number) in self.in_inbox:
+            return True
+        if self.pending_fix_at is not None \
+                and self.pending_fix_at(repo, self._comments(repo, number)) is not None:
+            return True
+        self._requeue(repo, issue, "it is held (%s), and no lane runs a held ticket; it "
+                      "stays off every lane until the hold is lifted" % held, counted=False)
+        return True
 
     def running(self, repo: str, issue: Dict[str, Any]) -> None:
         """A running ticket whose lane has sent no heartbeat for SILENT_MAX
@@ -5638,6 +5661,8 @@ class Factory:
             key = "%s#%s" % (repo, issue["number"])
             if key in self.held or key in self.cap_held:
                 continue
+            if labels.no_lane_runs(_labels(issue)):
+                continue  # no lane may run it, so its slot is free
             if (_state(issue) in ("briefed", "running")
                     or (_state(issue) == "queued" and _lane(issue) in REMOTE_LANES
                         and self._takes_work(_lane(issue)))):
@@ -5900,8 +5925,11 @@ class Factory:
                 or self._no_area(repo, issue) or self._superseded_or_blocked(repo, issue))
         if held:
             return "waits: " + held
-        if "needs-brain" in _labels(issue):
-            reason = "waits for the brain (needs-brain)"
+        barred = labels.no_lane_runs(_labels(issue))
+        if barred:
+            # Placed on a lane it would hold that slot busy for hours: the
+            # station never claims it (labels.NO_LANE_RUNS).
+            reason = "waits for the brain (%s)" % barred
             self._waiting(repo, issue["number"], reason)
             return "waits: " + reason
         # A ticket held by After: is never briefed: the station refuses the

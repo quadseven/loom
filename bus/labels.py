@@ -19,6 +19,18 @@ HANDOFF = "handoff:claude"
 
 RUN_OUTCOME_HOLDS = frozenset(("wait:incident", "wait:no-change"))
 
+# Labels that mean no lane may run a ticket: the run kept failing and was
+# stopped (loom:runaway), or the ticket waits for the brain (needs-brain). One
+# rule for the station's claim, the factory's placement and its lane load: such
+# a ticket is never claimed for a lane, never placed on or moved to one, and
+# never makes a slot busy.
+NO_LANE_RUNS = frozenset(("loom:runaway", "needs-brain"))
+
+
+def no_lane_runs(names) -> str:
+    """The first label in `names` that bars every lane from the ticket, else ''."""
+    return next((name for name in ("loom:runaway", "needs-brain") if name in set(names)), "")
+
 # The readiness pass's markers (bus/readiness.py). loom:ready is taken: it
 # marks a pull request ready to merge. They live here, not in readiness, so a
 # lane process that reads the label set never imports the readiness gates.
