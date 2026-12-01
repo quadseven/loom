@@ -1054,7 +1054,8 @@ is left out of the brief too: by the time a lane reads it, it is settled
 Factory: at most every 5 minutes the station runs `bus/factory.py` over
 `LOOM_REPOS`, with no model. A lane pull request (a `loom/` branch whose
 ticket is `loom:pr`) whose checks have all finished, whose review check
-(`LOOM_REVIEW_CHECK`, default `Grug - Elder`) has run on its head commit,
+(the repo's entry in `LOOM_REVIEW_CHECKS`, else `LOOM_REVIEW_CHECK`, default
+`Grug - Elder`) has run on its head commit,
 and that is mergeable, green and free of open threads is squash-merged
 through `bus.brain merge`. One with a failing check, an open thread or a
 conflict goes back to a lane as a fix brief. It stays on its lane while the
