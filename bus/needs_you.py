@@ -331,15 +331,39 @@ def _lines(item: Item) -> List[str]:
 
 BRAIN_BATCH = 5  # items the brain's asks step reviews in one tick
 BRAIN_HEADING = "## Brain review this tick"
+# An ask a trusted login last wrote on comes back for review after this long.
+# Without it an ask whose newest comment was a brain's own journal line never
+# came back, while the digest went on sending its old block: one ask asked
+# for an OS update for 19 days after it was done (loom#3785).
+RECHECK_SECONDS = 2 * 86400
 
 
-def brain_batch(items: Sequence[Item], trusted: Sequence[str], size: int) -> List[Item]:
+def _epoch(stamp: str) -> Optional[float]:
+    try:
+        return datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def brain_batch(items: Sequence[Item], trusted: Sequence[str], size: int,
+                now: Optional[float] = None) -> List[Item]:
     """At most size items for the brain's asks step: the oldest ask first,
     leaving out an item whose newest comment is from a trusted login, so a
     reviewed item drops out until someone else writes on it and the batch
-    rotates (loom#644)."""
+    rotates (loom#644). That comment holds it out for RECHECK_SECONDS only:
+    after that the item is due again, so the brain re-reads the live facts
+    of every open ask at least that often (loom#3785)."""
     brains = {login.lower() for login in trusted}
-    fresh = [i for i in items if i.latest_by.lower() not in brains]
+    clock = time.time() if now is None else now
+
+    def due(i: Item) -> bool:
+        if i.latest_by.lower() not in brains:
+            return True
+        at = _epoch(i.latest_at)
+        return at is None or clock - at >= RECHECK_SECONDS
+
+    fresh = [i for i in items if due(i)]
     # An ask with an unreadable time sorts last.
     fresh.sort(key=lambda i: (not i.asked_at, i.asked_at, i.ref))
     return fresh[:max(size, 0)]

@@ -202,7 +202,10 @@ as before with one line saying which of those happened.
 In the station's environment, never in this repo:
 
 - `LOOM_HEALTH_URLS`: space separated `owner/name#goal=https://...` entries,
-  one per goal home. An entry that is not https is ignored with a log line.
+  one per goal home. An entry that is not https is ignored with a log line,
+  except plain http to an in-cluster Service (`http://<name>.<namespace>.svc.cluster.local[:port]/...`):
+  the station runs in the cluster with no route to the tailnet, and the read
+  sends no credential.
 - `LOOM_HEALTH_EVERY`: seconds between reads, at least 60; default 900.
 - `LOOM_HEALTH_DIAGNOSE_CMDS`: optional JSON object from goal home
   (`owner/name#goal`) to one read-only shell command (see Diagnosis below).

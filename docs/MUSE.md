@@ -787,7 +787,7 @@ oldest first, for the following tick, even if its status read is partial.
    lane using `python3 -m bus.brain move OWNER/NAME#N --to briefed --lane LANE`,
    or close it with
    `python3 -m bus.brain close OWNER/NAME#N --reason not_planned --note TEXT`.
-6. First run `python3 -m bus.brain step asks --holder muse`. Run `python3 -m bus.needs_you` and review only the items in its `## Brain review this tick` section (at most 5, oldest ask first, `--brain-batch N` sets the count; an item whose newest comment is from a `LOOM_BRIEF_AUTHORS` login is left out until someone else writes on it, so the batch rotates). A tick that acted on each of those items records no degraded asks step. For each of them, do yourself
+6. First run `python3 -m bus.brain step asks --holder muse`. Run `python3 -m bus.needs_you` and review only the items in its `## Brain review this tick` section (at most 5, oldest ask first, `--brain-batch N` sets the count; an item whose newest comment is from a `LOOM_BRIEF_AUTHORS` login is left out until someone else writes on it or 2 days pass, so the batch rotates and every open ask is re-read at least that often). For an ask that already has an ask block, re-run its live check first: a step already done gets a `Finished:` line with the reading, and a step still needed gets a fresh block (docs/ASK_BLOCK.md). A tick that acted on each of those items records no degraded asks step. For each of them, do yourself
    whatever does not need the operator's own hands, money, accounts or a
    decision the goal home reserves for the operator: fix it, ticket it, or
    record the decision the evidence supports. Then comment what was done and
@@ -1212,7 +1212,18 @@ head commit from its files and raises the label to match, never lowering it:
   medium and low findings are deferred, as for any class. A brain merges it with
   `python3 -m bus.brain merge`, which for this class also requires that the
   review check passed and no high or critical finding is open on the head
-  commit.
+  commit. Its needs-brain mark is on the pull request, not the ticket, so the
+  4-hour brain-stall ask never reached anyone (loom#3534): once a clean one
+  has been approved on its head for 2 hours (the review check concluded
+  success, not neutral or partial, and every other check is green), the
+  factory puts its ticket to `needs:human` with the operator hold's ask (merge
+  it yourself, or close it), once per head commit. The ask changes nothing
+  about who merges it.
+- The Needs-you page counts, a repo a row, the open lane pull requests
+  approved on their head for over 2 hours (`bus/ready_wait.py`): the ones Loom
+  should have landed itself, a fault that should stay at 0, and the ones held
+  for a person (sensitive, operator steps, or a ticket waiting on a person or
+  the brain).
 - A pull request with no class label keeps the `logic` rule.
 - A medium or low finding from a bad-work rule is never deferred (below).
 

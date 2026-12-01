@@ -256,6 +256,11 @@ printf 'agent-tmpdir=%s tmpdir-exists=%s tmpdir-islink=%s stale=%s targetfile=%s
 [ -z "${FAKE_AGENT_ENV:-}" ] || printf '%s\\n' "${GH_TOKEN:-none}" "${LOOM_GITHUB_APP_ID:-none}" "${GIT_CONFIG_COUNT:-none}" "${GH_CONFIG_DIR:-none}" "$(cat "${GH_CONFIG_DIR:-/nonexistent}/hosts.yml" 2>/dev/null | tr '\\n' ' ')" >> "$FAKE_AGENT_ENV"
 [ -z "${FAKE_AGENT_SAYS:-}" ] || printf '%s\\n' "$FAKE_AGENT_SAYS"
 cat > /dev/null
+# FAKE_HOG_MB: a child process of the agent holds that many MB resident for
+# FAKE_HOG_HOLD seconds before the agent goes on (the per-run memory cap).
+if [ -n "${FAKE_HOG_MB:-}" ]; then
+  python3 -c 'import sys, time; held = [b"x" * 1048576 for _ in range(int(sys.argv[1]))]; time.sleep(float(sys.argv[2]))' "$FAKE_HOG_MB" "${FAKE_HOG_HOLD:-0}"
+fi
 if [ "${FAKE_AGENT:-}" = decision ]; then
   case "$*" in
     *"## Agreed lane decision"*"Use stable ordering."*)
@@ -1245,6 +1250,8 @@ printf '{"items":[{"metadata":{"labels":{"tier":"web"}},"status":{"conditions":[
         for gone in ("-m bus.probe_drop", "-m bus.scope_check --scratch", "brief-size"):
             self.assertEqual([c for c in started if gone in c], [], gone)
         self.assertEqual(len([c for c in started if "-m bus.scope_check --drop" in c]), 1, started)
+        # The drop moved HEAD, so the scope check runs on the new commit.
+        self.assertEqual(len([c for c in started if "-m bus.scope_check /" in c]), 1, started)
         self.assertEqual(len([c for c in started if "-m bus.pr_repair body-parts" in c]), 1,
                          started)
         self.assertEqual(self.pushed_files(), ["fix.txt"])
@@ -1256,6 +1263,40 @@ printf '{"items":[{"metadata":{"labels":{"tier":"web"}},"status":{"conditions":[
         self.assertIn("Dropped sandbox probe files: .test_write", body)
         self.assertIn("test_debug.py", body)
         self.assertIn("\nSize: S\n", body)
+
+    def python_spawns(self):
+        """Wrap python3 on the lane's PATH so each start is logged; returns
+        the log file."""
+        real = shutil.which("python3", path="/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
+        spawns = Path(str(self.log) + ".python")
+        self.write_tool(self.bin / "python3", '#!/usr/bin/env bash\n'
+                        'printf "%%s\\n" "$*" >> %s\nexec %s "$@"\n'
+                        % (shlex.quote(str(spawns)), shlex.quote(real)))
+        return spawns
+
+    def test_a_run_that_drops_nothing_checks_its_scope_in_the_drop_process(self):
+        # The drop process also answers the scope check for the commit it
+        # read (#3662): with nothing dropped, HEAD is still that commit, so
+        # no second bus.scope_check starts.
+        spawns = self.python_spawns()
+        self.drop_brief()
+        result = self.run_lane()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        started = [c for c in spawns.read_text().splitlines() if "-m bus.scope_check" in c]
+        self.assertEqual(len(started), 1, started)
+        self.assertIn("--drop", started[0])
+        self.assertEqual(self.pushed_files(), ["fix.txt"])
+
+    def test_a_stray_file_is_still_refused_when_nothing_is_dropped(self):
+        spawns = self.python_spawns()
+        self.drop_brief()
+        result = self.run_lane(FAKE_AGENT="github-stray")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        started = [c for c in spawns.read_text().splitlines() if "-m bus.scope_check" in c]
+        self.assertEqual(len(started), 1, started)
+        self.assertIn("commit refused: it adds files outside the brief's paths: "
+                      ".github/workflows/extra.yml; nothing pushed", self.run_log())
+        self.assertFalse(any(c.startswith("gh pr create") for c in self.calls()))
 
     def test_no_lane_script_pipes_into_a_quiet_grep(self):
         # grep -q stops reading at its first match; under pipefail the writer's
@@ -2909,6 +2950,111 @@ printf '%s\\n' '{json.dumps(event)}'
         self.assertTrue((self.inbox / "done" / "T042-fix-the-thing.md").exists(), result.stderr)
         self.assertTrue(self.beat("codex")["available"])
         self.assertFalse((self.loom / "run" / "codex.lock" / "watchdog-limit").exists())
+
+    # The per-run memory cap (LOOM_AGENT_MEM_GB): a runaway agent fails its
+    # own run, not the whole lane container with every slot in it.
+    def test_an_agent_under_the_memory_cap_runs_as_before(self):
+        self.drop_brief()
+        result = self.run_lane(FAKE_HOG_MB="40", FAKE_HOG_HOLD="3",
+                               LOOM_AGENT_MEM_GB="1", LOOM_AGENT_MEM_POLL="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.inbox / "done" / "T042-fix-the-thing.md").exists(), self.run_log())
+        self.assertNotIn("memory cap", self.run_log())
+        self.assertFalse((self.loom / "run" / "codex.lock" / "mem-over").exists())
+
+    @unittest.skipUnless(sandbox_caps.PROCESS_TABLE, sandbox_caps.NO_PROCESS_TABLE)
+    def test_an_agent_over_the_memory_cap_is_stopped_with_the_reason_and_other_processes_live_on(self):
+        # Another slot's agent: a process outside this run's tree holding
+        # more than the cap. It is neither counted nor stopped.
+        other = subprocess.Popen(
+            [sys.executable, "-c", "import time; held = b'x' * (300 * 1048576); time.sleep(120)"])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        self.drop_brief()
+        start = time.time()
+        result = self.run_lane(FAKE_HOG_MB="400", FAKE_HOG_HOLD="90",
+                               LOOM_AGENT_MEM_GB="0.15", LOOM_AGENT_MEM_POLL="1", timeout=80)
+        self.assertLess(time.time() - start, 75)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = self.run_log()
+        self.assertTrue((self.inbox / "failed" / "T042-fix-the-thing.md").exists(), log)
+        self.assertIn("[transient]", log)
+        self.assertIn("over the 153 MB per-run memory cap (LOOM_AGENT_MEM_GB)", log)
+        self.assertIsNone(other.poll(), "a process outside the run was stopped")
+        # The reason reaches the ticket's outcome note.
+        self.assertTrue(any("per-run memory cap" in b for b in self.tail_bodies()), self.tail_bodies())
+
+    def test_the_memory_cap_defaults_to_a_share_of_the_container_limit(self):
+        # The function moved to lanes/agent_mem.sh, shared with the station's rewrite agent.
+        function = re.search(r"^agent_mem_cap_kb\(\) \{\n.*?^\}\n",
+                             (RUNNER.parent / "agent_mem.sh").read_text(), re.S | re.M).group(0)
+        limit = Path(self._tmp.name) / "memory.max"
+
+        def cap(**env):
+            run = subprocess.run(["bash", "-c", function + "agent_mem_cap_kb"], capture_output=True,
+                                 text=True, check=True,
+                                 env={"PATH": "/usr/bin:/bin", "LOOM_CGROUP_MEMORY_MAX": str(limit), **env})
+            return int(run.stdout.strip())
+
+        limit.write_text("%d\n" % (6 * 1024 ** 3))
+        # One slot in a 6 GiB container: 85 percent of it.
+        self.assertEqual(cap(LOOM_POD_SLOTS="tinker"), 6 * 1024 * 1024 * 85 // 100)
+        # Two slots in 32 GiB: each half of 85 percent.
+        limit.write_text("%d\n" % (32 * 1024 ** 3))
+        self.assertEqual(cap(LOOM_POD_SLOTS="spark spark-2"), 32 * 1024 * 1024 * 85 // 100 // 2)
+        # Four slots in 16 GiB: a quarter would be 3.4 GB, under the 4 GB
+        # floor an agent running a repo's suite needs.
+        limit.write_text("%d\n" % (16 * 1024 ** 3))
+        self.assertEqual(cap(LOOM_POD_SLOTS="spark spark-2 spark-3 spark-4"), 4 * 1024 * 1024)
+        # A container smaller than the floor: 85 percent of it.
+        limit.write_text("%d\n" % (2 * 1024 ** 3))
+        self.assertEqual(cap(LOOM_POD_SLOTS="a b"), 2 * 1024 * 1024 * 85 // 100)
+        # No container limit (a Mac lane, "max"): 4 GB.
+        limit.write_text("max\n")
+        self.assertEqual(cap(), 4 * 1024 * 1024)
+        # The setting wins; 0 turns the cap off; a word that is not a number is ignored.
+        self.assertEqual(cap(LOOM_AGENT_MEM_GB="2.5"), int(2.5 * 1024 * 1024))
+        self.assertEqual(cap(LOOM_AGENT_MEM_GB="0"), 0)
+        self.assertEqual(cap(LOOM_AGENT_MEM_GB="lots"), 4 * 1024 * 1024)
+
+    # A runner killed mid-run without its EXIT trap (an out-of-memory kill of
+    # the lane container takes every process at once) leaves the brief in the
+    # inbox; the next start resumed it, and it died again, every time.
+    def test_a_clean_run_leaves_no_mid_run_marker(self):
+        self.drop_brief()
+        result = self.run_lane()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.inbox / "done" / "T042-fix-the-thing.md").exists())
+        self.assertEqual(sorted(p.name for p in (self.loom / "logs" / "codex").glob("T042-fix-the-thing.*")
+                                if p.suffix in (".running", ".deaths")), [])
+
+    def test_a_run_that_died_mid_run_is_counted_and_run_again(self):
+        self.drop_brief()
+        logs = self.loom / "logs" / "codex"
+        logs.mkdir(parents=True, exist_ok=True)
+        (logs / "T042-fix-the-thing.running").touch()
+        result = self.run_lane()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("died mid-run", self.run_log())
+        self.assertIn("death 1 of 3", self.run_log())
+        self.assertTrue((self.inbox / "done" / "T042-fix-the-thing.md").exists(), self.run_log())
+        # The brief left the inbox, so its count went with it.
+        self.assertFalse((logs / "T042-fix-the-thing.deaths").exists())
+        self.assertFalse((logs / "T042-fix-the-thing.running").exists())
+
+    def test_the_third_death_of_the_same_run_parks_it_unrun(self):
+        self.drop_brief()
+        logs = self.loom / "logs" / "codex"
+        logs.mkdir(parents=True, exist_ok=True)
+        (logs / "T042-fix-the-thing.running").touch()
+        (logs / "T042-fix-the-thing.deaths").write_text("2\n")
+        result = self.run_lane()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = self.run_log()
+        self.assertTrue((self.inbox / "failed" / "T042-fix-the-thing.md").exists(), log)
+        self.assertIn("[transient] the run died mid-run 3 times", log)
+        self.assertNotIn("codex exec", self.log.read_text(), "the agent ran a fourth time")
+        self.assertTrue(any("died mid-run 3 times" in b for b in self.tail_bodies()), self.tail_bodies())
 
     def watchdog_tails(self):
         """Pids of tail readers on this test's lane logs."""
@@ -9030,6 +9176,34 @@ exit %d
         agent_at = next(i for i, c in enumerate(calls) if c.startswith("codex exec"))
         self.assertIn("uv cache prune cache=%s" % cache, calls[agent_at:])
         self.assertEqual(list((self.loom / "run" / "uv-shared" / "repos").iterdir()), [cache.parent])
+
+    @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
+    def test_a_claude_agents_uv_writes_land_in_its_repos_bounded_cache(self):
+        # The claude agent is unsandboxed with the lane's real home, so its
+        # installs filled ~/.cache. It now writes the repo's shared cache,
+        # which the bound after the final check prunes, and its other caches
+        # go to the per-run agent home, never to HOME.
+        _, contract = self.uv_check()
+        self.contract_repo(contract)
+        inbox = self.loom / "briefs" / "claude"
+        inbox.mkdir(parents=True)
+        (inbox / "T042-fix-the-thing.md").write_text(BRIEF.replace("Lane: codex", "Lane: claude"))
+        self.write_tool(self.bin / "uv", '#!/bin/sh\nprintf "uv %s cache=%s\\n" "$*" "$UV_CACHE_DIR" >> "$FAKE_LOG"\n')
+        self.write_tool(self.bin / "claude", FAKE_AGENT.replace("cat > /dev/null\n", (
+            "cat > /dev/null\n"
+            'printf "claude-env cache=%s python=%s xdg=%s home=%s\\n" "${UV_CACHE_DIR:-unset}" '
+            '"${UV_PYTHON_INSTALL_DIR:-unset}" "${XDG_CACHE_HOME:-unset}" "$HOME" >> "$FAKE_LOG"\n'
+            ': "${UV_CACHE_DIR:?missing uv cache}"\n'
+            'echo built > "$UV_CACHE_DIR/agent-wheel"\n'), 1))
+        result = self.run_contract_lane(lane="claude", LOOM_CHECK_UV_CACHE_MB="0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cache = self.loom / "run" / "uv-shared" / "repos" / "example_repo" / "cache"
+        calls = self.calls()
+        self.assertIn("claude-env cache=%s python=unset xdg=%s home=%s"
+                      % (cache, self.loom / "run" / "claude-home" / "cache", self.home), calls)
+        self.assertEqual((cache / "agent-wheel").read_text(), "built\n")
+        agent_at = next(i for i, c in enumerate(calls) if c.startswith("claude "))
+        self.assertIn("uv cache prune cache=%s" % cache, calls[agent_at:])
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_codex_agent_runs_uv_offline_from_its_repos_check_cache(self):

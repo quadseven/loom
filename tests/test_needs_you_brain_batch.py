@@ -68,5 +68,30 @@ class BrainBatchTest(unittest.TestCase):
             needs_you.main(["--brain-batch", "-1"])
 
 
+class RecheckTest(unittest.TestCase):
+    """An ask a brain last wrote on comes back once RECHECK_SECONDS pass, so
+    an ask whose facts moved is re-read instead of resent (loom#3785)."""
+
+    def at(self, stamp):
+        return needs_you._epoch(stamp)
+
+    def test_brain_comment_holds_an_item_out_only_for_a_while(self):
+        items = [item(1, day(1), latest_by=BRAIN)]  # brain wrote at 2030-01-09
+        soon = self.at("2030-01-10T00:00:00Z")
+        later = self.at("2030-01-11T00:00:00Z")
+        self.assertEqual([], needs_you.brain_batch(items, TRUSTED, 5, now=soon))
+        got = needs_you.brain_batch(items, TRUSTED, 5, now=later)
+        self.assertEqual(["%s#1" % REPO], [i.ref for i in got])
+
+    def test_unreadable_brain_comment_time_is_due(self):
+        stuck = item(1, day(1), latest_by=BRAIN)._replace(latest_at="")
+        got = needs_you.brain_batch([stuck], TRUSTED, 5, now=self.at(day(9)))
+        self.assertEqual(1, len(got))
+
+    def test_recheck_is_shorter_than_a_block_going_stale(self):
+        from bus import ask_block
+        self.assertLess(needs_you.RECHECK_SECONDS, ask_block.STALE_SECONDS)
+
+
 if __name__ == "__main__":
     unittest.main()

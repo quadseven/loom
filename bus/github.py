@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
-from . import fixrounds, notify, proof, shadow, status, text as _text
+from . import fixrounds, notify, proof, provenance, shadow, status, text as _text
 from .github_lite import GitHubError, rest_login  # noqa: F401 - re-exported: callers import them from here
 
 DEFAULT_API = "https://api.github.com"
@@ -70,6 +70,17 @@ _COMMENTS_OF = re.compile(r"/repos/([^/]+/[^/]+)/issues/([0-9]+)/comments(?:\?|$
 # request, a review thread, or a reply to one.
 _NEW_COMMENT = re.compile(r"^/repos/[^/]+/[^/]+/(?:issues|pulls)/[0-9]+/comments"
                           r"(?:/[0-9]+/replies)?$")
+
+# A POST that makes a new issue, pull request, comment, review or reply: the
+# posts that carry the provenance block (bus/provenance.py).
+_NEW_POST = re.compile(r"^/repos/[^/]+/[^/]+/(?:issues|pulls"
+                       r"|(?:issues|pulls)/[0-9]+/comments(?:/[0-9]+/replies)?"
+                       r"|pulls/[0-9]+/reviews)$")
+
+# A PATCH that rewrites a comment keeps the block too, so an edited post still
+# names who wrote it. An issue or pull request body is left as the caller wrote
+# it: its lines (Model:, Priority:, the status section) are read back by field.
+_EDIT_POST = re.compile(r"^/repos/[^/]+/[^/]+/(?:issues|pulls)/comments/[0-9]+$")
 
 # Labels that let an issue close as completed with unchecked boxes, mirroring
 # the close-completeness guard's escape hatches.
@@ -674,6 +685,10 @@ class GitHub:
         # What the budget lines name: an App installation or a personal token.
         self.auth = "app" if self.app is not None else "token"
         self._app_login: Optional[str] = None
+        # What this client's posts say about who wrote them (bus/provenance.py):
+        # engine, model, lane, run; a field left out reads from the
+        # environment, else `unknown`.
+        self.provenance: Dict[str, str] = {}
         # Logins whose status comments read as events (bus/status.py): this
         # client's own App bot login is added on first use; a caller adds its
         # trusted writers (the station its LOOM_BRIEF_AUTHORS).
@@ -751,7 +766,9 @@ class GitHub:
         body = self._keep_status_section(method, path, body)
         body = self._guard_public_write(method, path, body)
         self._refuse_empty_comment(method, path, body)
+        body = self._with_provenance(method, path, body)
         resp = self._rest(method, path, body, etag, ok)
+        resp = self._without_provenance(method, path, resp)
         if method == "POST" and self.unsubscribe and self.app is None:
             self._leave_thread(path, resp.data)
         if method == "GET" and status.COMMENTS_RE.search(path):
@@ -769,6 +786,44 @@ class GitHub:
             if expanded is not resp.data:
                 resp = Response(resp.status, expanded, resp.etag, resp.headers)
         return resp
+
+    @staticmethod
+    def _without_provenance(method: str, path: str, resp: Response) -> Response:
+        """An answer without the provenance blocks in its bodies
+        (provenance.unstamped), a write's echo of what it posted included, so
+        every comparison of posted text with new text reads as it did before
+        the block existed."""
+        data = provenance.unstamped(resp.data)
+        return resp if data is resp.data else Response(resp.status, data, resp.etag, resp.headers)
+
+    def _with_provenance(self, method: str, path: str, body: Any) -> Any:
+        """A new post's text, or an edit's, with the provenance block last
+        (loom#3525). Every issue, pull request, comment, review and review
+        reply the bus writes funnels through rest(), so this is the one place
+        that makes forgetting the block impossible. The status writer's own
+        body edit (status.OwnBody) is left alone. The emptiness check runs
+        first, on the text without the block; reads see the text without it
+        (_without_provenance)."""
+        if not isinstance(body, dict) or isinstance(body, status.OwnBody):
+            return body
+        known = dict(self.provenance)
+        known.setdefault("identity", self._app_login or "")
+        clean = path.split("?", 1)[0]
+        method = method.upper()
+        if ((method == "POST" and _NEW_POST.match(clean))
+                or (method == "PATCH" and _EDIT_POST.match(clean))):
+            if isinstance(body.get("body"), str) and body["body"].strip():
+                return dict(body, body=provenance.stamp(body["body"], known))
+            return body
+        if method != "POST":
+            return body
+        variables = body.get("variables")
+        if (clean == "/graphql" and isinstance(variables, dict)
+                and isinstance(variables.get("body"), str) and variables["body"].strip()
+                and re.search(r"\b(?:addComment|addPullRequestReviewThreadReply|addPullRequestReview)\b",
+                              str(body.get("query") or ""))):
+            return dict(body, variables=dict(variables, body=provenance.stamp(variables["body"], known)))
+        return body
 
     @staticmethod
     def _refuse_empty_comment(method: str, path: str, body: Any) -> None:

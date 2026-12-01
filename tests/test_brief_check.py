@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from bus import brief_check, factory, operator_hold, station  # noqa: E402
 from bus.github import GitHub  # noqa: E402
+from unstamped import bare
 
 REPO = "example-owner/example-app"
 OTHER = "example-owner/example-infra"
@@ -104,7 +105,7 @@ class Route:
             data = {"repository": {"issue": {"lastEditedAt": self.last_edited_at}}}
             return 200, {}, json.dumps({"data": data}).encode()
         if method != "GET":
-            self.writes.append((method, path, json.loads(body) if body else None))
+            self.writes.append((method, path, bare(json.loads(body)) if body else None))
             return 200, {}, b"{}"
         self.reads.append(path)
         for prefix in sorted(self.routes, key=len, reverse=True):

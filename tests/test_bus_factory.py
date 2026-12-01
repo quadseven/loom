@@ -3437,6 +3437,49 @@ class Queued(Base):
             "%s#8" % REPO: factory.NO_FREE_LANE,
             "%s#10" % REPO: "no free lane takes model (its Model: line names no model id)"})
 
+    def test_a_held_queued_ticket_is_placed_on_no_lane(self):
+        for label in (factory.RUNAWAY, "needs-brain"):
+            with self.subTest(label=label):
+                self.setUp()
+                self.queued(7)
+                self.gh.issues[7]["labels"].append({"name": label})
+                worker = self.assign(available=["codex"])
+                self.assertEqual((factory._state(self.gh.issues[7]), self.lane(7)), ("queued", ""))
+                self.assertEqual(worker.waits["%s#7" % REPO], "waits for the brain (%s)" % label)
+
+    def test_a_held_hand_off_ticket_is_not_handed_back_to_a_lane(self):
+        for label in (factory.RUNAWAY, "needs-brain"):
+            with self.subTest(label=label):
+                self.setUp()
+                self.queued(7)
+                self.gh.issues[7]["labels"] += [{"name": factory.HANDOFF_LABEL}, {"name": label}]
+                self.assign(available=["codex"])
+                self.assertEqual((factory._state(self.gh.issues[7]), self.lane(7)), ("queued", ""))
+                self.assertIn(factory.HANDOFF_LABEL, factory._labels(self.gh.issues[7]))
+                self.assertEqual(self.gh.comments.get(7, []), [])
+
+    def test_a_slot_holding_only_a_held_ticket_is_free_for_the_next_real_one(self):
+        for label in (factory.RUNAWAY, "needs-brain"):
+            with self.subTest(label=label):
+                self.setUp()
+                self.gh.ticket(7, "briefed", lane="codex", body="Difficulty: medium\n\n## Why\nx\n")
+                self.gh.issues[7]["labels"].append({"name": label})
+                self.queued(8)
+                worker = self.assign(available=["codex"])
+                self.assertEqual(worker.load.get("codex", 0), 1)
+                self.assertEqual((factory._state(self.gh.issues[8]), self.lane(8)),
+                                 ("briefed", "codex"))
+
+    def test_a_ticket_is_placeable_again_when_its_hold_is_lifted(self):
+        self.queued(7)
+        self.gh.issues[7]["labels"].append({"name": factory.RUNAWAY})
+        self.assign(available=["codex"])
+        self.assertEqual(self.lane(7), "")
+        self.gh.issues[7]["labels"] = [x for x in self.gh.issues[7]["labels"]
+                                       if x["name"] != factory.RUNAWAY]
+        self.assign(available=["codex"])
+        self.assertEqual((factory._state(self.gh.issues[7]), self.lane(7)), ("briefed", "codex"))
+
     def test_an_unclaimed_hand_off_ticket_returns_when_a_lane_of_its_tier_is_free(self):
         # 128 of 200 queued tickets sat in the hand-off pool, 120 of them
         # unclaimed, while lanes of their tiers beat available and idle: the
@@ -4254,6 +4297,145 @@ class Tickets(Base):
                     self.gh.events[70] = events
                     self.assertFalse(f._past_ladder_pr_reopened(REPO, 70))
 
+    # loom#3778: a past-ladder pull request is reconciled against its own
+    # state before it closes. An approval on its head, checks that pass or
+    # still run, or a head that moved in PAST_LADDER_PROGRESS_WINDOW keep it
+    # open, handed off with its ticket.
+    def review(self, number, state="APPROVED", login=factory.DEFAULT_REVIEW_BOT,
+               kind="Bot", oid=None, ago=600):
+        """A review in the pull request's GraphQL read, on its head unless `oid` says otherwise."""
+        nodes = self.gh.details[number].setdefault("reviews", {"nodes": []})["nodes"]
+        nodes.append({"author": {"__typename": kind, "login": login}, "state": state,
+                      "submittedAt": iso(ago),
+                      "commit": {"oid": oid or self.gh.pulls[number]["head"]["sha"]}})
+
+    def rollup(self, number, state):
+        self.gh.details[number]["commits"]["nodes"][-1]["commit"]["statusCheckRollup"] = {
+            "state": state}
+
+    def handed_off_past_ladder(self, number=7):
+        self.gh.ticket(number, "failed")
+        self.gh.issues[number]["labels"].append({"name": factory.HANDOFF_LABEL})
+        self.gh.comments[number] += ALL_RUNGS + [
+            {"body": factory.GAVE_UP + " (x; ran on none).", "user": ME}]
+
+    def kept_notes(self, number):
+        return [c["body"] for c in self.gh.comments.get(number, [])
+                if c["body"].startswith(factory.KEPT_PAST_LADDER)]
+
+    def test_a_handed_off_past_ladder_pull_request_approved_on_its_head_stays_open(self):
+        # The review bot approved the head; one check had not run yet, so the
+        # rollup read PENDING, and the station closed the finished work.
+        self.handed_off_past_ladder()
+        self.gh.pull(70, 7, resolved=False)
+        self.rollup(70, "PENDING")
+        self.review(70)
+        self.go()
+        self.assertEqual(self.closed, [])
+        self.assertEqual(self.gh.pulls[70]["state"], "open")
+        self.assertIn({"name": "loom:failed"}, self.gh.issues[7]["labels"])
+        self.assertIn({"name": factory.HANDOFF_LABEL}, self.gh.issues[7]["labels"])
+        (note,) = self.kept_notes(70)
+        self.assertIn("approved", note)
+        self.go()  # once: the next pass says nothing more
+        self.assertEqual(self.closed, [])
+        self.assertEqual(len(self.kept_notes(70)), 1)
+        self.assertFalse(any(m == "DELETE" and "/git/refs/" in p for m, p, _ in self.gh.writes))
+
+    def test_an_approval_on_the_head_keeps_a_red_past_ladder_pull_request_open(self):
+        self.handed_off_past_ladder()
+        self.gh.pull(70, 7, green=False, resolved=False)
+        self.review(70, ago=3 * 86400)
+        self.go()
+        self.assertEqual(self.closed, [])
+        self.assertEqual(len(self.kept_notes(70)), 1)
+
+    def test_a_past_ladder_pull_request_whose_checks_still_run_stays_open(self):
+        for state in ("PENDING", "EXPECTED"):
+            with self.subTest(state=state):
+                self.setUp()
+                self.gh.ticket(7, "failed")
+                self.gh.comments[7] += ALL_RUNGS
+                self.gh.pull(70, 7, resolved=False)
+                self.rollup(70, state)
+                self.go()
+                self.assertEqual(self.closed, [])
+                self.assertEqual(self.gh.pulls[70]["state"], "open")
+                (note,) = self.kept_notes(70)
+                self.assertIn("checks", note)
+
+    def test_a_pending_rollup_with_a_failed_run_still_closes(self):
+        self.gh.ticket(7, "failed")
+        self.gh.comments[7] += ALL_RUNGS
+        self.gh.pull(70, 7, resolved=False)
+        self.rollup(70, "PENDING")
+        self.gh.runs["sha70"] = [{"name": "unittest", "status": "completed", "conclusion": "failure"},
+                                 {"name": "lint", "status": "queued"}]
+        self.go()
+        self.assertEqual([c[0] for c in self.closed], [70])
+        self.assertEqual(self.kept_notes(70), [])
+
+    def test_an_approval_that_does_not_count_leaves_a_red_past_ladder_pull_request_to_close(self):
+        cases = {
+            "older commit": dict(oid="shaold"),
+            "stranger": dict(login=STRANGER["login"], kind="User"),
+            "a person with the bot's login": dict(kind="User"),
+            "change request after it": None,
+        }
+        for name, review in cases.items():
+            with self.subTest(name=name):
+                self.setUp()
+                self.handed_off_past_ladder()
+                self.gh.pull(70, 7, green=False, resolved=False)
+                if review is None:
+                    self.review(70, ago=3 * 86400)
+                    self.review(70, state="CHANGES_REQUESTED", ago=2 * 86400)
+                else:
+                    self.review(70, ago=3 * 86400, **review)
+                self.go()
+                self.assertEqual([c[0] for c in self.closed], [70])
+
+    def test_a_trusted_login_approving_the_head_keeps_the_pull_request_open(self):
+        self.handed_off_past_ladder()
+        self.gh.pull(70, 7, green=False, resolved=False)
+        self.review(70, login=ME["login"], kind="User", ago=3 * 86400)
+        self.go()
+        self.assertEqual(self.closed, [])
+
+    def test_a_head_that_moved_recently_keeps_a_red_past_ladder_pull_request_open(self):
+        self.handed_off_past_ladder()
+        self.gh.pull(70, 7, green=False, resolved=False)
+        head = self.gh.details[70]["commits"]["nodes"][-1]["commit"]
+        head["committedDate"] = iso(600)
+        self.go()
+        self.assertEqual(self.closed, [])
+        (note,) = self.kept_notes(70)
+        self.assertIn("6 hours", note)
+        # Past the window with nothing new, it closes as before.
+        head["committedDate"] = iso(factory.PAST_LADDER_PROGRESS_WINDOW + 60)
+        self.go()
+        self.assertEqual([c[0] for c in self.closed], [70])
+
+    def test_a_recent_trusted_review_on_the_head_counts_as_progress(self):
+        self.handed_off_past_ladder()
+        self.gh.pull(70, 7, green=False, resolved=False)
+        self.review(70, state="COMMENTED", login=ME["login"], kind="User", ago=600)
+        self.go()
+        self.assertEqual(self.closed, [])
+        self.assertEqual(len(self.kept_notes(70)), 1)
+
+    def test_a_stuck_ticket_past_the_ladder_approved_on_its_head_keeps_its_pull_request(self):
+        # The climb-or-stop path.
+        self.gh.ticket(5, "pr")
+        self.gh.comments[5] += ALL_RUNGS + [{"body": FIX_ASKED, "user": ME}]
+        self.gh.pull(50, 5, green=False, resolved=False)
+        self.review(50, ago=3 * 86400)
+        self.go()
+        self.assertEqual(self.closed, [])
+        self.assertEqual(self.gh.pulls[50]["state"], "open")
+        self.assertEqual(self.moved, [(5, "failed", None)])
+        self.assertEqual(len(self.kept_notes(50)), 1)
+
     def test_a_claim_keeps_a_failed_tickets_pull_requests_open(self):
         self.gh.ticket(7, "failed")
         self.gh.issues[7]["labels"].append({"name": "claim:example-maintainer"})
@@ -4367,6 +4549,39 @@ class Tickets(Base):
         self.assertEqual(f.load.get("claude", 0), 0)
         self.assertIn("back to the queue", self.gh.comments[7][0]["body"])
         self.assertNotIn("loom:rung", "".join(c["body"] for c in self.gh.comments[7]))
+
+    def test_a_held_ticket_on_a_lane_goes_off_every_lane_with_one_note(self):
+        # A runaway or a ticket held for the brain is claimed by no lane, yet
+        # it was moved lane to lane every few hours, each slot idling while it
+        # held the ticket: one went 23 places in two days. It stays on none.
+        for label in (factory.RUNAWAY, "needs-brain"):
+            with self.subTest(label=label):
+                self.setUp()
+                self.stalled(7)
+                self.gh.issues[7]["labels"].append({"name": label})
+                f = self.go()
+                names = [x["name"] for x in self.gh.issues[7]["labels"]]
+                self.assertIn("loom:queued", names)
+                self.assertNotIn("loom:briefed", names)
+                self.assertIn(label, names)
+                self.assertFalse([n for n in names if n.startswith("lane:")], names)
+                self.assertEqual(f.load.get("codex", 0), 0)
+                self.assertEqual(len(self.gh.comments[7]), 1)
+                self.assertIn(label, self.gh.comments[7][0]["body"])
+                self.go()
+                self.assertEqual(len(self.gh.comments[7]), 1)
+
+    def test_a_held_ticket_that_is_not_stalled_still_goes_off_its_lane(self):
+        self.gh.ticket(7, "briefed", lane="codex", body="Difficulty: medium\n\n## Why\nx\n")
+        self.gh.issues[7]["labels"].append({"name": factory.RUNAWAY})
+        self.go()
+        self.assertEqual(self.lane(7), "")
+
+    def test_a_held_ticket_whose_brief_is_in_the_inbox_is_left_alone(self):
+        self.stalled(7)
+        self.gh.issues[7]["labels"].append({"name": factory.RUNAWAY})
+        self.go(in_inbox=["%s#7" % REPO])
+        self.assertEqual((self.lane(7), self.gh.comments.get(7, [])), ("codex", []))
 
     def test_a_stall_whose_brief_is_in_the_inbox_is_not_requeued(self):
         # The station wrote the brief and has yet to move the label: a run
@@ -4502,13 +4717,15 @@ class Tickets(Base):
         self.assertIn("Held 48 hours by After: waiting for #5", said[0])
         self.assertIn("needs-brain", [x["name"] for x in self.gh.issues[7]["labels"]])
         self.go()
-        self.assertEqual(len(self.gh.comments[7]), 1)
+        # The next pass reports nothing more to the brain; the held ticket
+        # only leaves its lane (one status note, the held-ticket rule).
+        self.assertEqual(len([c for c in self.gh.comments[7] if "Held 48 hours" in c["body"]]), 1)
 
     def test_a_hold_the_brain_already_heard_about_is_left_alone(self):
         self.waiting(age=factory.HOLD_STUCK + 600)
         self.gh.issues[7]["labels"].append({"name": "needs-brain"})
         self.go()
-        self.assertEqual(self.gh.comments[7], [])
+        self.assertEqual([c for c in self.gh.comments[7] if "Held 48 hours" in c["body"]], [])
 
     def test_a_merged_dependency_is_no_hold_and_the_ticket_stalls_as_usual(self):
         self.waiting(dependency="merged")
@@ -4631,12 +4848,15 @@ class Tickets(Base):
         self.assertIn("loom:queued", {x["name"] for x in self.gh.issues[7]["labels"]})
 
     def test_a_ticket_held_for_the_brain_or_a_runaway_is_not_moved(self):
+        # Never moved to another lane, even a free one; it leaves the lane for
+        # the queue, where nothing places it while the hold stands.
         for label in ("needs-brain", factory.RUNAWAY):
             with self.subTest(label=label):
                 self.setUp()
                 self.all_limited(5 * 86400, labels=(label,), up=("claude",))
-                self.assertEqual(self.lane(7), "codex")
-                self.assertEqual(self.gh.comments.get(7, []), [])
+                self.assertEqual(self.lane(7), "")
+                self.assertIn("loom:queued", {x["name"] for x in self.gh.issues[7]["labels"]})
+                self.assertEqual(len(self.gh.comments.get(7, [])), 1)
                 self.setUp()
                 self.gh.ticket(7, "briefed", lane="opencode-go-2",
                                body="Difficulty: medium\n\n## Why\nx\n")
@@ -4646,8 +4866,7 @@ class Tickets(Base):
                     self.gh.ticket(n, "briefed", lane=other)
                 self.go(limited=["opencode-go-2"], available=busy,
                         limit_until={"opencode-go-2": NOW + 11 * 86400})
-                self.assertEqual(self.lane(7), "opencode-go-2")
-                self.assertNotIn("loom:queued", {x["name"] for x in self.gh.issues[7]["labels"]})
+                self.assertNotIn(self.lane(7), busy)
 
     def test_a_ticket_whose_lane_frees_up_soon_keeps_waiting_for_it(self):
         self.others_busy_on("opencode-go-2", 30 * 60)

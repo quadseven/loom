@@ -421,6 +421,15 @@ unset variables.
   `LOOM_CHECK_UV_CACHE_MB` (default 8192) gets `uv cache prune`, then
   `uv cache clean` if it is still over; with no uv on the runner it is
   removed without following links. The managed Pythons are not counted.
+- A claude lane agent runs unsandboxed with the lane's real home, so its
+  caches are kept in two places. Its uv gets the repo's `cache` directory
+  above (`UV_CACHE_DIR`), which the same bound prunes; it gets no
+  `UV_PYTHON_INSTALL_DIR`, because it could write the managed Pythons that
+  agents must only read, and it keeps network access (no `UV_OFFLINE`). Its
+  other caches go to `XDG_CACHE_HOME=<agent home>/cache`, made fresh each
+  run inside the per-run agent home that `LOOM_DROP_TREES=1` removes. `HOME`
+  and `~/.claude` are not moved, so the lane's sign-in is unaffected. A repo
+  with no contract has no shared cache to give, so only the XDG cache applies.
 - Before claiming a ticket for a local lane, the station checks the same
   host load limits as lane checks. A high reading leaves the ticket for
   the next station pass. The local runner checks before preparing a brief
@@ -3088,6 +3097,46 @@ What changes in a pod:
   lane log, and parks the brief as an `egress-opened` factory incident
   without pushing. A failed allow probe is logged once per run and the
   agent keeps running.
+- A per-run memory cap, on every lane: while the agent runs, the runner
+  sums the resident memory of the agent's whole process tree (the agent CLI
+  and every command it starts) every `LOOM_AGENT_MEM_POLL` seconds (default
+  1). Over the cap, it stops every process group in that tree and parks the
+  brief as `transient`, with the reason ("the agent's processes held N MB,
+  over the M MB per-run memory cap") in the lane log, the outcome note and
+  the ticket's status. The other slots' agents are not in the tree and run
+  on. The cap is `LOOM_AGENT_MEM_GB` (0 turns it off); unset, it is 85
+  percent of the container's memory limit (cgroup v2 `memory.max`) shared by
+  the slots in `LOOM_POD_SLOTS`, but at least 4 GB (an agent running a repo's
+  own suite holds 3.5 to 4.1 GB) unless the 85 percent is less, and 4 GB
+  where there is no limit. It samples resident memory instead of
+  limiting address space: the opencode CLI (a Bun binary) reserves 75 to 90
+  GB of address space while resident in under 1 GB. On 2026-12-01 one
+  opencode agent grew about 100 MB a second to its container's limit, and
+  the kill took every slot in the container with it.
+- The same cap on the station's triage rewrite agent (`lanes/rewrite_agent.sh`),
+  which runs outside the lane runner, up to five at once beside the station
+  process. It reuses the watchdog above (`lanes/agent_mem.sh`) on each agent
+  call, in the plain and the sandboxed path alike (the host's process table
+  lists an agent in bwrap's PID namespace below the bwrap process). Over the
+  cap it stops that one agent's process tree and the run fails with "the
+  rewrite agent's processes held N MB, over the M MB cap
+  (LOOM_REWRITE_MEM_GB)" as the last line of its stderr, so the station logs
+  it with the failed rewrite and the issue backs off like any failed
+  command; no further model is tried, and the other rewrite jobs and the
+  station are untouched. The cap is `LOOM_REWRITE_MEM_GB` (0 turns it off);
+  unset, it is 85 percent of the container's memory limit, less
+  `LOOM_REWRITE_MEM_RESERVE_GB` (default 2) for the station process, divided
+  by `LOOM_REWRITE_JOBS` (default 5, the station's `REWRITE_PER_PASS`), but
+  at least 1 GB unless the 85 percent is less, and 2 GB where there is no
+  limit. In an 8 GiB container that is the 1 GB floor (the share is 983 MB):
+  five agents at the floor plus the reserve stay under the limit.
+- Mid-run deaths: a run leaves `logs/<slot>/<ticket>.running` until its
+  runner moves on or exits. A runner killed without its cleanup (an
+  out-of-memory kill of the container takes every process at once) leaves
+  the marker and the brief, and the next runner counts a death in
+  `<ticket>.deaths` before it starts the brief again. At the
+  `LOOM_RUN_DEATHS`-th death (default 3) it parks the brief as `transient`
+  ("the run died mid-run N times") instead of starting it again.
 - `LOOM_DROP_TREES=1`: each run's tree, the runner's files beside it and the
   scratch homes are removed when the run ends, whatever its outcome
   (`drop_run_scratch`). Logs and the brief stay under `LOOM_HOME`.

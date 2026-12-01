@@ -5813,12 +5813,14 @@ def _post_proof(gh: GitHub, repo: str, number: int, issue: Dict[str, Any],
 def _pr_graphql(gh: GitHub, repo: str, number: int) -> Dict[str, Any]:
     # The newest 20 commits, with their parent counts: a review finding is
     # fixed only by a later commit that is not a base merge
-    # (merge_tier.fix_committed, loom#2285).
+    # (merge_tier.fix_committed, loom#2285). Each review names its commit, so
+    # the factory keeps a past-ladder pull request approved on its head open
+    # (loom#3778).
     owner, name = repo.split("/", 1)
     query = ('query { repository(owner:%s,name:%s) { pullRequest(number:%d) {'
              ' isDraft mergeable headRefName headRefOid headRepository { nameWithOwner } '
              ' reviews(last:100) { nodes { author { __typename login }'
-             ' authorCanPushToRepository state submittedAt } } '
+             ' authorCanPushToRepository state submittedAt commit { oid } } } '
              ' commits(last:20) { nodes { commit { committedDate parents { totalCount }'
              ' statusCheckRollup { state } } } } '
              ' reviewThreads(first:100) { totalCount nodes { id isResolved resolvedBy { login } path comments(first:1) { nodes {'
@@ -10182,6 +10184,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args = parser().parse_args(argv)
         gh = GitHub(auth_from_env(), unsubscribe=True)
         gh.status_in_body = True  # read the events in the issue body (loom#1341)
+        gh.provenance["lane"] = "brain"
         # Status comments by the trusted writers read as events (bus/status.py).
         gh.status_authors |= {a.lower() for a in trusted_authors()}
         # The station's fix-rounds comments read as their rounds (loom#1640).

@@ -79,7 +79,9 @@ Neither needs a model:
   (bus/change_class.py; docs/MUSE.md, Merge by change class). docs and tests
   defer a minor finding at once; logic is the rule above; a sensitive change
   is never merged here: it is marked needs-brain for the brain's merge, and
-  its conflicts, failing checks and high findings go back to its lane.
+  its conflicts, failing checks and high findings go back to its lane. A
+  clean one approved on its head for 2 hours puts its ticket to needs:human
+  with one ask a head to merge it by hand (_ask_sensitive, loom#3534).
 - A pull request whose only fault is a failed Actions job gets that job run
   once more before it is sent back, since one flaky run should not cost a
   lane round.
@@ -183,6 +185,10 @@ Neither needs a model:
   loom:failed past the last rung of the model ladder (hand-off pool or not),
   is closed with one comment naming the ticket and where the work went
   (loom#2027). A ticket in a fix round, or failed with a rung left, keeps it.
+  A past-ladder pull request approved on its head, whose checks pass or still
+  run, or whose head moved in the last PAST_LADDER_PROGRESS_WINDOW is not
+  closed: it is handed off with its ticket, with one note saying why
+  (loom#3778).
 
 Each climb is recorded on the ticket as a RUNG_MARKER comment, so the ladder
 survives restarts and any brain can read where a ticket stands.
@@ -208,7 +214,7 @@ from . import bug_refs, human_claims, no_change
 from . import already_done, answer, bench, brain, brain_hold, brief_check, change_class, claimed, closing, comment_findings, converge, criteria_gate, flake, history, hold_boxes, hunk_overlap, hunt_plan, labels, landing, merge_tier, merge_verdict, naming, notify, operator_hold, pr_repair, scope_fit, split, stale_claims, status, tickets, vacuous
 from .github import GitHub, GitHubError, GitHubOutage, RateLimited, ShadowHeld, rest_login
 from .labels import HUMAN_LABELS, NEEDS_HUMAN, REMOTE_LANES, needs_human
-from . import runners
+from . import ready_wait, runners
 from .tickets import FIX_MARKER, PRIORITIES, priority_of
 
 FACTORY_CHECK = 300
@@ -694,6 +700,12 @@ EPIC_REPAIR_MARKER = "<!-- loom:epic-repaired %s -->"
 # On the ticket's status comment: the factory rebuilt the pull request body
 # from the ticket for this head commit after a body-only plan check failure.
 PLAN_REPAIR_MARKER = "<!-- loom:plan-repaired %s -->"
+# On the ticket's status comment: a person was asked to merge this sensitive
+# pull request on this head (Factory._ask_sensitive, loom#3534).
+SENSITIVE_ASK_MARKER = "<!-- loom:sensitive-ask #%d %s -->"
+# The reason that ask gives (operator_hold.ask quotes it).
+SENSITIVE_WHY = ("it is a sensitive change (class:sensitive), which only a person merges, and "
+                 "it has been approved and green on its head for over 2 hours")
 # The plan check's summary table names this row for a ticket under no epic.
 EPIC_ROW = "which epic"
 _ORPHAN_NUMBER_RE = re.compile(r"#(\d+)")
@@ -1300,6 +1312,19 @@ def _is_brief(body: str) -> bool:
 
 # The head of the note _give_up leaves when a ticket is past the last rung.
 GAVE_UP = "The factory tried every rung of the model ladder"
+# A lane pull request past the model ladder stays open while its head moved
+# this recently: a commit, or a review by the review bot or a trusted login
+# (loom#3778). The station closed six finished pull requests, each approved
+# by the review bot on its head minutes earlier, because a check had not run
+# yet; six hours covers a slow check run and a hand-off session picking it up.
+PAST_LADDER_PROGRESS_WINDOW = 6 * 3600
+# The head of the one note on a past-ladder pull request the station keeps
+# open and hands off with its ticket instead of closing it (loom#3778).
+KEPT_PAST_LADDER = "Kept open by the station past the model ladder:"
+# Why it stays open, the end of that note's first sentence.
+KEPT_APPROVED = "the review bot or a trusted reviewer approved its head commit"
+KEPT_CHECKS = "its checks pass or are still running, with none failed"
+KEPT_PROGRESS = "its head moved in the last %d hours" % (PAST_LADDER_PROGRESS_WINDOW // 3600)
 # The class bus/station.py's CLASS_RE reads off a reported reason.
 ENDING_CLASS_RE = re.compile(r"^\[(size|limit|transient|work|factory|auth)\] ")
 
@@ -2785,20 +2810,66 @@ class Factory:
                      {"labels": kept})
         issue["labels"] = [{"name": x} for x in kept]
 
-    def _past_ladder_pr_green(self, repo: str, pr: Dict[str, Any]) -> bool:
-        """True when a past-ladder pull request's head has green checks and no
-        conflict, so it stays open for the brain's ruling."""
+    def _past_ladder_keep(self, repo: str, pr: Dict[str, Any]) -> str:
+        """Why a lane pull request past the model ladder stays open, or "" when
+        it closes (loom#3778): the review bot or a trusted login approved its
+        head commit (KEPT_APPROVED); its checks pass, or still run with no
+        failed run, and it has no conflict (KEPT_CHECKS); or its head moved in
+        the last PAST_LADDER_PROGRESS_WINDOW (KEPT_PROGRESS). A check still
+        running never counts against it. One GraphQL read, plus the head's
+        check runs when no approval decides and the rollup passes or runs."""
         number = int(pr["number"])
         details = brain._pr_graphql(self.gh, repo, number)
-        sha = str((pr.get("head") or {}).get("sha") or details.get("headRefOid") or "")
+        sha = str(details.get("headRefOid") or (pr.get("head") or {}).get("sha") or "")
         if not sha:
-            return False
+            return ""
+        reviews = [r for r in (details.get("reviews") or {}).get("nodes") or []
+                   if isinstance(r, dict) and self._trusted_reviewer(r)
+                   and str((r.get("commit") or {}).get("oid") or "") == sha]
+        if self._approved(reviews):
+            return KEPT_APPROVED
+        if self._checks_pass_or_run(repo, pr, details, sha):
+            return KEPT_CHECKS
+        since = self.now - PAST_LADDER_PROGRESS_WINDOW
+        if (_ts(merge_verdict.head_commit(details).get("committedDate")) >= since
+                or any(_ts(r.get("submittedAt")) >= since for r in reviews)):
+            return KEPT_PROGRESS
+        return ""
+
+    def _trusted_reviewer(self, review: Dict[str, Any]) -> bool:
+        """A review by the review bot's app, or by a trusted login (an App in
+        the trusted list by its login with or without "[bot]")."""
+        if merge_verdict.by_bot(review, self.review_bot):
+            return True
+        author = review.get("author") or {}
+        login = str(author.get("login") or "").lower()
+        names = {login, login + "[bot]"} if author.get("__typename") == "Bot" else {login}
+        return bool(login) and bool(names & self.trusted)
+
+    @staticmethod
+    def _approved(reviews: Sequence[Dict[str, Any]]) -> bool:
+        """Some reviewer's newest verdict on the head is an approval, and no
+        reviewer's is a change request."""
+        newest: Dict[str, Dict[str, Any]] = {}
+        for r in reviews:
+            if r.get("state") not in brain.REVIEW_DECIDES:
+                continue
+            login = str((r.get("author") or {}).get("login") or "").lower()
+            if str(r.get("submittedAt") or "") >= str((newest.get(login) or {}).get("submittedAt") or ""):
+                newest[login] = r
+        states = {str(r.get("state")) for r in newest.values()}
+        return "APPROVED" in states and "CHANGES_REQUESTED" not in states
+
+    def _checks_pass_or_run(self, repo: str, pr: Dict[str, Any],
+                            details: Dict[str, Any], sha: str) -> bool:
+        """The head's rollup is SUCCESS, PENDING or EXPECTED, no check run on
+        it failed, and it has no conflict."""
         if pr.get("mergeable") is False or details.get("mergeable") == "CONFLICTING":
             return False
-        if not brain._checks_green(details):
+        if brain._rollup_state(details) not in ("SUCCESS", "PENDING", "EXPECTED"):
             return False
         runs = self._runs.get(sha)
-        if runs is None and sha:
+        if runs is None:
             runs = self._runs[sha] = self._check_runs(repo, sha)
         return not any(r.get("conclusion") in brain.FAILED_CONCLUSIONS for r in (runs or ()))
 
@@ -2832,11 +2903,14 @@ class Factory:
                               comment: str = "") -> bool:
         """Close an open lane pull request whose ticket is past the last rung of
         the model ladder, naming why, so the lane does not stall on it
-        indefinitely. Leaves it open when its head has green checks and no
-        conflict, or a different actor reopened it. Return whether it closed."""
+        indefinitely. Leaves it open, handed off with its ticket, when
+        _past_ladder_keep gives a reason (loom#3778), or when a different
+        actor reopened it. Never deletes its branch. Return whether it closed."""
         number = int(pr["number"])
-        if self._past_ladder_pr_green(repo, pr):
-            _say("%s#%d kept open past the model ladder: its head has green checks" % (repo, number))
+        kept = self._past_ladder_keep(repo, pr)
+        if kept:
+            self._note_kept_past_ladder(repo, number, kept)
+            _say("%s#%d kept open past the model ladder: %s" % (repo, number, kept))
             return False
         if self._past_ladder_pr_reopened(repo, number):
             _say("%s#%d kept open past the model ladder: another actor reopened it" % (repo, number))
@@ -2848,6 +2922,22 @@ class Factory:
         self.actions += 1
         _say("closed %s#%d: its ticket is past the model ladder" % (repo, number))
         return True
+
+    def _note_kept_past_ladder(self, repo: str, number: int, why: str) -> None:
+        """Say once on a past-ladder pull request the station keeps open why
+        it stays open and who takes it from here (loom#3778)."""
+        if any(str(c.get("body") or "").startswith(KEPT_PAST_LADDER)
+               for c in self._comments(repo, number)):
+            return
+        notify.post(self.gh, repo, number, (
+            "%s %s. Its ticket is past the last rung of the model ladder and stays "
+            "loom:failed, and this pull request is handed off with it instead of closed, "
+            "so the hand-off session or the brain can finish and merge it. The station "
+            "closes it only once none of that holds: no approval on its head, no checks "
+            "passing or running, and no new commit or review for %d hours." % (
+                KEPT_PAST_LADDER, why, PAST_LADDER_PROGRESS_WINDOW // 3600)),
+            notify.HELD)
+        self.actions += 1
 
     def _send_back(self, repo: str, pr: Dict[str, Any], issue: Dict[str, Any],
                    comments: List[Dict[str, Any]], why: str,
@@ -3870,12 +3960,48 @@ class Factory:
             # behind it, so keep it current while it waits (2026-10-27: green
             # sensitive pull requests sat 4 to 66 commits behind).
             self._keep_current(repo, number, full)
+            self._ask_sensitive(repo, number, full, issue, comments)
         elif (self._operator_holds(repo, number, full, issue, comments)
               or self._risk_holds(repo, number, full, issue, comments)):
             self._keep_current(repo, number, full)
         else:
             self._file_criterion_follow_up(repo, number, issue, full)
             self._land(repo, number, full, issue, comments)
+
+    def _ask_sensitive(self, repo: str, number: int, full: Dict[str, Any],
+                       issue: Dict[str, Any], comments: Sequence[Dict[str, Any]]) -> None:
+        """Ask a person, once per head commit, to merge a clean sensitive pull
+        request approved on its head for ready_wait.WAIT_AGE (loom#3534). The
+        factory never merges one (docs/MUSE.md, Merge by change class), and
+        its needs-brain mark sits on the pull request, not the ticket, so
+        _escalate_brain_stall never asked anyone: on 2026-11-28 one sat
+        approved and current for three hours until a session happened to run
+        the merge gate. The ask is the operator hold's (operator_hold.hold:
+        needs:human on the ticket, merge it yourself or close it). It only
+        asks: no answer to it makes this factory merge the pull request."""
+        sha = str((full.get("head") or {}).get("sha") or "")
+        if not sha:
+            return
+        runs = self._runs.get(sha)
+        if runs is None:
+            runs = self._runs[sha] = self._check_runs(repo, sha)
+        since = ready_wait.approved_at(runs, self.review_check)
+        if not since or self.now - since < ready_wait.WAIT_AGE:
+            return
+        ticket = int(issue["number"])
+        marker = SENSITIVE_ASK_MARKER % (number, sha)
+        if any(marker in str(c.get("body") or "") for c in comments):
+            return
+        outcome = operator_hold.hold(self.gh, repo, ticket, number, [SENSITIVE_WHY], self.human)
+        if outcome not in ("asked", "already"):
+            _say("%s#%d is sensitive and approved, but the ask failed: %s" % (repo, number, outcome))
+            return
+        self._status_note(repo, ticket, "%s\nPull request #%d is a sensitive change approved on "
+                          "its head %s for %.0f hours; a person was asked to merge it."
+                          % (marker, number, sha[:12], (self.now - since) / 3600))
+        self.actions += 1
+        _say("asked a person to merge sensitive %s#%d, approved %.0f hours ago"
+             % (repo, number, (self.now - since) / 3600))
 
     def _keep_current(self, repo: str, number: int, full: Dict[str, Any]) -> None:
         """Bring a ready pull request held for the operator or the brain up
@@ -5053,6 +5179,8 @@ class Factory:
             self._requeue(repo, issue, "its brief cannot be written while %s is at its open "
                           "pull request cap" % repo, counted=False)
             return
+        if self._off_lane(repo, issue):
+            return
         waiting = self.held_by(repo, issue)
         if waiting:
             # Waiting for another ticket is not this one's fault: it is not
@@ -5070,6 +5198,27 @@ class Factory:
             return
         if not self._spread(repo, issue):
             self._unclaimed(repo, issue)
+
+    def _off_lane(self, repo: str, issue: Dict[str, Any]) -> bool:
+        """True for a briefed ticket no lane may run (labels.NO_LANE_RUNS: a
+        runaway, or held for the brain): it is placed on no lane and moved to
+        none, so no slot idles holding it. One on a lane goes back to the queue
+        with no lane, once, and stays there until the hold is lifted; the
+        queued hold (_queued_hold) keeps assign_queued from placing it. One
+        whose brief is in a lane inbox or whose fix round is pending is left
+        for that run or round to end."""
+        held = labels.no_lane_runs(_labels(issue))
+        if not held:
+            return False
+        number = int(issue["number"])
+        if not _lane(issue) or "%s#%d" % (repo, number) in self.in_inbox:
+            return True
+        if self.pending_fix_at is not None \
+                and self.pending_fix_at(repo, self._comments(repo, number)) is not None:
+            return True
+        self._requeue(repo, issue, "it is held (%s), and no lane runs a held ticket; it "
+                      "stays off every lane until the hold is lifted" % held, counted=False)
+        return True
 
     def running(self, repo: str, issue: Dict[str, Any]) -> None:
         """A running ticket whose lane has sent no heartbeat for SILENT_MAX
@@ -5503,6 +5652,8 @@ class Factory:
             key = "%s#%s" % (repo, issue["number"])
             if key in self.held or key in self.cap_held:
                 continue
+            if labels.no_lane_runs(_labels(issue)):
+                continue  # no lane may run it, so its slot is free
             if (_state(issue) in ("briefed", "running")
                     or (_state(issue) == "queued" and _lane(issue) in REMOTE_LANES
                         and self._takes_work(_lane(issue)))):
@@ -5764,8 +5915,11 @@ class Factory:
                 or self._no_area(repo, issue) or self._superseded_or_blocked(repo, issue))
         if held:
             return "waits: " + held
-        if "needs-brain" in _labels(issue):
-            reason = "waits for the brain (needs-brain)"
+        barred = labels.no_lane_runs(_labels(issue))
+        if barred:
+            # Placed on a lane it would hold that slot busy for hours: the
+            # station never claims it (labels.NO_LANE_RUNS).
+            reason = "waits for the brain (%s)" % barred
             self._waiting(repo, issue["number"], reason)
             return "waits: " + reason
         # A ticket held by After: is never briefed: the station refuses the
@@ -6284,6 +6438,7 @@ class Factory:
                     continue
                 if found.kind == brain_hold.LOOM:
                     due.append((age, repo, issue, found, triage))
+            self._guarded(self._ready_waits, repo, by_number, counts)
         for age, repo, issue, found, triage in sorted(due, key=lambda d: -d[0]):
             if not write or limit <= 0:
                 break
@@ -6295,6 +6450,28 @@ class Factory:
             if not ok or done[:1] == [True]:
                 limit -= 1
         return report
+
+    def _ready_waits(self, repo: str, tickets: Dict[int, Dict[str, Any]],
+                     counts: Dict[str, int]) -> None:
+        """Count the repo's open lane pull requests approved on their head
+        for ready_wait.WAIT_AGE or longer into `counts`: the ones the factory
+        should have landed (brain_hold.READY_LAND, the dashboard's fault count,
+        which should stay 0) and the ones held for a person or the brain
+        (brain_hold.READY_PERSON); bus/ready_wait.py, loom#3534. It reads
+        only and merges nothing: a held one waits for its person by design,
+        and _escalate_brain_stall asks that person once per head."""
+        items = []
+        for pr in self._open_pull_requests(repo):
+            if not self._is_lane_pr(pr):
+                continue
+            association = self._association(repo, pr)
+            sha = str((pr.get("head") or {}).get("sha") or "")
+            if association is None or not sha:
+                continue
+            items.append((pr, tickets.get(association[1]), self._check_runs(repo, sha)))
+        found = ready_wait.tally(items, self.review_check, self.now)
+        counts[brain_hold.READY_LAND] = found[ready_wait.LAND]
+        counts[brain_hold.READY_PERSON] = found[ready_wait.PERSON]
 
     def _lift_triage_hold(self, repo: str, issue: Dict[str, Any], found: brain_hold.Setter,
                           _age: float, done: List[bool]) -> None:
