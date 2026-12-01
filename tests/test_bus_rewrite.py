@@ -899,6 +899,36 @@ class ValidateStrayFieldLineTest(unittest.TestCase):
         self.assertIn("the cache misses on the first page", fields["body"])
 
 
+class FailedCommandLogTest(unittest.TestCase):
+    def test_a_failed_command_logs_every_stderr_line_scrubbed(self):
+        # The station logged only the last line, "all models failed", and lost
+        # each model's "passed over" line with its own reason.
+        secret = "x" * 40
+        stderr = ("rewrite_agent: passed over claude/m1: claude exited 1 with no text: "
+                  "Error: refused %s\n\nrewrite_agent: passed over codex/m2: timed out\n"
+                  "rewrite_agent: all models failed: claude/m1: refused; codex/m2: timed out\n"
+                  % secret)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(rewrite.CommandFailure) as caught:
+            rewrite.answer_of({"rc": 1, "stdout": "", "stderr": stderr}, 600)
+        log = err.getvalue()
+        self.assertIn("rewrite: agent stderr: rewrite_agent: passed over claude/m1: claude exited 1 "
+                      "with no text: Error: refused [redacted]", log)
+        self.assertIn("rewrite: agent stderr: rewrite_agent: passed over codex/m2: timed out", log)
+        self.assertIn("all models failed", log)
+        self.assertEqual(log.count("rewrite: agent stderr:"), 3)
+        self.assertNotIn(secret, log)
+        self.assertIn("all models failed", str(caught.exception))
+
+    def test_a_long_failure_logs_a_bounded_number_of_lines(self):
+        stderr = "".join("line %d\n" % n for n in range(100))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(rewrite.CommandFailure):
+            rewrite.answer_of({"rc": 2, "stdout": "", "stderr": stderr}, 600)
+        self.assertEqual(err.getvalue().count("rewrite: agent stderr:"), rewrite.STDERR_LINES_LOGGED)
+        self.assertIn("line 99", err.getvalue())
+
+
 class AnswerShapeTest(unittest.TestCase):
     """An unusable answer is described by its shape, never its words: all
     eight Live restates and 113 rewrites failed with one message on
