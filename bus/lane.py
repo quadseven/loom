@@ -250,6 +250,9 @@ def _rejection_reason(item: Any, lane: str) -> Optional[str]:
     # ticket they hold is not one this lane takes.
     if brief_check.hand_filed_verdict(item) is not None:
         return "no acceptance box names a test"
+    kind = brief_check.kind_required_sections(str(item.get("body") or ""))
+    if kind is not None:
+        return kind.reason
     split = brief_check.split_verdict(str(item.get("body") or ""))
     if split is not None:
         return split.reason

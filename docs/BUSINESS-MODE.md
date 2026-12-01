@@ -183,7 +183,15 @@ Rules:
 A kind is a label (`kind:research`, `kind:study`, `kind:memo`, `kind:outreach`,
 `kind:plan`) plus a `Kind:` brief header (#3069). A ticket of a kind must carry
 its question, its output path and the kind's criteria before the brief check
-lets it run. A ticket with no kind behaves as today.
+lets it run. A ticket with no `Kind:` header (or an unknown one) behaves as
+today. The brief check (`bus/brief_check.py`) enforces the required sections per
+the table below: the factory parks a kind ticket whose brief lacks a required
+section with `needs-brain`, the station refuses the claim, and the lane refuses
+to take it. A ticket held for this reason goes back to the queue with the
+section named, and goes on once its body carries the missing sections. The one
+exception is a memo's `Owner decision` section, which must be present and
+empty: the brain files the brief with the section present and left blank, the
+owner fills it in after review.
 
 Front matter every document carries:
 
