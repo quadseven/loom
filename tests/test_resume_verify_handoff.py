@@ -7,6 +7,8 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import timedelta
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -181,6 +183,44 @@ class VerifyHandoffTest(unittest.TestCase):
             [(REPO, self.source), (REPO, handoff)], {}, T0, check_live=False)
         self.assertEqual([issue["number"] for _, issue in station_due],
                          [self.source["number"]])
+
+    def test_resume_hands_log_window_verifies_only_to_a_brain_with_evidence_access(self):
+        self.source["body"] = ("## Acceptance criteria\n"
+                                "- [ ] Live: step check_invariants in every 2-hour window.\n")
+        now = brain._stamp(stamp(T0))
+        due = [(now - timedelta(hours=24), REPO, self.source)]
+        read = {REPO: {"sensitive": [], "epics": [], "verify": due, "audit": []}}
+
+        unavailable = "\n".join(brain._resume_tail(self.gh, [REPO], read, now, {}))
+        self.assertIn("skip verify %s#100" % REPO, unavailable)
+        self.assertIn("no evidence endpoint", unavailable)
+        self.assertNotIn("resume verify %s#100" % REPO, unavailable)
+
+        available = "\n".join(brain._resume_tail(
+            self.gh, [REPO], read, now,
+            {"LOOM_EVIDENCE_URL": "http://evidence.example.com:7341",
+             "LOOM_EVIDENCE_TOKEN": "read-only-test-token"}))
+        self.assertIn("resume verify %s#100" % REPO, available)
+        self.assertNotIn("skip verify %s#100" % REPO, available)
+
+    def test_resume_cli_passes_evidence_configuration(self):
+        args = brain.parser().parse_args(
+            ["resume", REPO, "--holder", "lane-machine", "--lock-repo", REPO])
+        captured = {}
+
+        def capture_resume(*_args, **kwargs):
+            captured.update(kwargs)
+
+        evidence = {"LOOM_EVIDENCE_URL": "http://evidence.example.com:7341",
+                    "LOOM_EVIDENCE_TOKEN": "read-only-test-token"}
+        with mock.patch.dict(os.environ, evidence), \
+                mock.patch.object(brain, "_print_clock"), \
+                mock.patch.object(brain, "_repos", return_value=[REPO]), \
+                mock.patch.object(brain, "_repo", side_effect=lambda value: value), \
+                mock.patch.object(brain, "resume", side_effect=capture_resume):
+            self.assertEqual(brain._cmd_resume(self.gh, args), 0)
+
+        self.assertEqual({key: captured["env"][key] for key in evidence}, evidence)
 
     def test_station_verify_pool_dispatches_the_child_and_not_its_source(self):
         self.station._create_verify_handoff_ticket(REPO, self.source, self.shipped_at)
