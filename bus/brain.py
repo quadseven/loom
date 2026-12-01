@@ -7430,12 +7430,14 @@ def rewritten_as(comments: Any, authors: Optional[Sequence[str]] = None) -> int:
 
 
 def has_open_rewrite(gh: GitHub, repo: str, issue: Dict[str, Any],
-                     authors: Optional[Sequence[str]] = None) -> bool:
+                     authors: Optional[Sequence[str]] = None, *,
+                     paginate: Optional[Callable[[str], List[Any]]] = None) -> bool:
     """Whether a rewritten source's work is on a replacement still open."""
     if "loom:rewritten" not in _labels(issue):
         return False
     number = int(issue["number"])
-    ticket = rewritten_as(gh.paginate("/repos/%s/issues/%d/comments" % (repo, number)), authors)
+    ticket = rewritten_as((paginate or gh.paginate)(
+        "/repos/%s/issues/%d/comments" % (repo, number)), authors)
     if not ticket or ticket == number:
         return False
     replacement = gh.rest("GET", "/repos/%s/issues/%d" % (repo, ticket), ok=(404,)).data

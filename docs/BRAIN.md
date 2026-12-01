@@ -1080,9 +1080,9 @@ runner shell scripts does not pass through here.
 
 The station holds one lock on the lane machine, so it never races itself.
 For each lane whose heartbeat is fresh and available and whose inbox is
-empty, it takes the first trusted briefed ticket for that lane: a `loom:revert`
-ticket, then a `loom:regression` ticket, then by `Priority:` (P0 first),
-then the oldest:
+empty and whose runner is idle, it takes the first trusted briefed ticket for
+that lane: a `loom:revert` ticket, then a `loom:regression` ticket, then by
+`Priority:` (P0 first), then the oldest:
 
 1. Re-read the issue. It must still be open, `loom:briefed` and that lane's.
    It must also be past its `Not before:` time, and every ticket its
@@ -1691,6 +1691,12 @@ the account, the brain included.
   commit from the head back to the last green one.
 - Each pass logs one line with requests by endpoint kind, counted requests
   against a target of 500, answers that were 304, and the remaining budget.
+- The claim pass gives idle lanes a share of its request budget and checks
+  ticket gates as each lane considers its own briefs. Overdue verification
+  can spend up to a quarter of that budget before those claims. A ticket
+  can spend up to four counted comment page reads on its turn. A longer,
+  unchanged history resumes on a later pass. The claim summary logs the
+  number of tickets claimed and the number deferred for budget.
 - Writes happen only on claims, outcomes, status changes and asks.
 - `LOOM_STATION_INTERVAL` (seconds, default 60, at least 60) sets the pass
   interval at install.

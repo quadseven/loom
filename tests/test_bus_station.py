@@ -3446,7 +3446,7 @@ class BudgetTest(Base):
         self.assertIn("carried over", err1)
         # The claim pass gives each free lane its own slice (loom#3210): the
         # first lane's events read stops at its slice and the second lane's
-        # ticket still gets its comments read, so only events carry over.
+        # ticket still gets its comment page allowance before it also defers.
         self.assertRegex(err1, r"carried over.*events")
         ticket_reads_path = os.path.join(self.home, "state", "station", "ticket_reads.json")
         st_reads1 = station._read_json(ticket_reads_path, {}, strict=False)
@@ -3455,7 +3455,7 @@ class BudgetTest(Base):
         gh2 = GitHub("token", transport=self.fake, target=100000)
         gh2, err2 = self.passes(gh=gh2)
         self.assertNotIn("carried over", err2)
-        self.assertGreater(gh1.kinds.get("comments", 0), 50)
+        self.assertEqual(gh1.kinds.get("comments", 0), station.CLAIM_COMMENT_READS)
         self.assertGreater(gh2.kinds.get("events", 0), 50)
 
     def test_a_pass_log_line_names_the_reads_carried_over_when_target_reached(self):
@@ -3465,9 +3465,9 @@ class BudgetTest(Base):
             {"id": i, "body": "c%d" % i, "user": {"login": "alice-example"}}
             for i in range(1500)
         ]
-        gh = GitHub("token", transport=self.fake, target=10)
+        gh = GitHub("token", transport=self.fake, target=28)
         gh, err = self.passes(gh=gh)
-        self.assertIn("target 10 counted", err)
+        self.assertIn("target 28 counted", err)
         self.assertIn("carried over", err)
         self.assertRegex(err, r"carried over.*(comments|events)")
 
