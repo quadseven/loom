@@ -94,6 +94,10 @@ LOOM_HOME="${LOOM_HOME:-$HOME/loom}"
 export LOOM_HOME
 # This checkout, for its python helpers (bus/spend.py).
 LOOM_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# The per-run memory cap and its watchdog, shared with the station's rewrite
+# agent, and agent_groups, the process groups of a tree.
+# shellcheck source=lanes/agent_mem.sh
+. "$LOOM_ROOT/lanes/agent_mem.sh"
 # The fail-closed GitHub identity (loom#3083): github_auth_init,
 # github_auth_mint, github_auth_cleanup.
 # shellcheck source=lanes/github_auth.sh
@@ -185,15 +189,6 @@ LOCK="$LOOM_HOME/run/$SLOT.lock"
 
 mkdir -p "$INBOX/done" "$INBOX/failed" "$LOOM_HOME/run"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-
-# The process groups in the tree under pid $1: the agent's job-control
-# subshell and everything below it. `timeout` puts itself in a group of its
-# own, so killing one group is not enough.
-agent_groups() {
-  local c
-  ps -o pgid= -p "$1" 2>/dev/null | tr -d ' '
-  for c in $(pgrep -P "$1" 2>/dev/null); do agent_groups "$c"; done
-}
 
 # A live PID is not enough to prove that this lane owns its lock: the PID may
 # have been recycled. Return 2 when the process command cannot be inspected so
@@ -5286,87 +5281,6 @@ agent_egress_watchdog() {
       echo "[$(date -u +%FT%TZ)] $TICKET: egress allow probe failed during the run" >> "$LOG"
       warned=1
     fi
-  done
-}
-
-# The per-run memory cap, in KB, for the agent's whole process tree: the
-# agent CLI and every command it starts. LOOM_AGENT_MEM_GB when set (a number
-# of GB; 0 turns the cap off). Else this container's share: 85 percent of its
-# memory limit (cgroup v2 memory.max, or the file LOOM_CGROUP_MEMORY_MAX
-# names) divided by the slots in LOOM_POD_SLOTS, but never under 4 GB unless
-# the 85 percent itself is: an agent that runs a repo's own test suite holds
-# 3.5 to 4.1 GB (one large Python suite, measured 2026-12-01), and a runaway
-# stopped at 4 GB still leaves the container's other slots their room. With
-# no limit (a Mac) 4 GB.
-agent_mem_cap_kb() {
-  local gb="${LOOM_AGENT_MEM_GB:-}" max slots share floor=$((4 * 1048576))
-  if [ -n "$gb" ] && ! [[ "$gb" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
-    echo "LOOM_AGENT_MEM_GB=$gb is not a number of GB; using the default cap" >&2
-    gb=""
-  fi
-  if [ -n "$gb" ]; then
-    awk -v g="$gb" 'BEGIN { printf "%d\n", g * 1048576 }'
-    return 0
-  fi
-  max="$(cat "${LOOM_CGROUP_MEMORY_MAX:-/sys/fs/cgroup/memory.max}" 2> /dev/null)"
-  slots="$(printf '%s\n' "${LOOM_POD_SLOTS:-}" | wc -w | tr -d ' ')"
-  [[ "$slots" =~ ^[1-9][0-9]*$ ]] || slots=1
-  if ! [[ "$max" =~ ^[0-9]+$ ]]; then
-    echo "$floor"
-    return 0
-  fi
-  max=$(( max * 85 / 102400 ))
-  share=$(( max / slots ))
-  [ "$share" -ge "$floor" ] || share="$floor"
-  [ "$share" -le "$max" ] || share="$max"
-  echo "$share"
-}
-
-# The resident memory, in KB, of pid $1 and every process below it.
-agent_tree_rss_kb() {
-  ps -A -o pid=,ppid=,rss= 2> /dev/null | awk -v root="$1" '
-    { parent[$1] = $2; rss[$1] = $3 }
-    END {
-      total = 0
-      for (p in rss) {
-        q = p
-        for (i = 0; i < 128 && q > 1; i++) {
-          if (q == root) { total += rss[p]; break }
-          q = parent[q]
-        }
-      }
-      print total
-    }'
-}
-
-# Run outside the sandbox, beside the agent, while the cap is on: samples the
-# agent tree's resident memory every LOOM_AGENT_MEM_POLL seconds (default 1:
-# a runaway grew about 100 MB a second, and the cap leaves the container
-# 15 percent)
-# and, over the cap, records why in LOCK/mem-over and kills every process
-# group in the tree. Only this run's tree is read and stopped; the other
-# slots' agents in the same container are not its descendants. An address-
-# space limit (ulimit -v) cannot do this: the opencode CLI is a Bun binary
-# that reserves 75 to 90 GB of address space while resident in a few hundred
-# MB, and Node and Go CLIs reserve large ranges too.
-agent_mem_watchdog() {
-  local agent="$1" cap="$2" poll="${LOOM_AGENT_MEM_POLL:-1}" rss group groups
-  [[ "$poll" =~ ^[1-9][0-9]{0,3}$ ]] || poll=1
-  set +m
-  while kill -0 "$agent" 2> /dev/null; do
-    rss="$(agent_tree_rss_kb "$agent")"
-    if [[ "$rss" =~ ^[0-9]+$ ]] && [ "$rss" -gt "$cap" ]; then
-      printf "the agent's processes held %s MB, over the %s MB per-run memory cap (LOOM_AGENT_MEM_GB)\n" \
-        "$((rss / 1024))" "$((cap / 1024))" > "$LOCK/mem-over"
-      groups="$(agent_groups "$agent" | sort -u)"
-      for group in $groups; do
-        case "$group" in "$agent"|0|1) continue ;; esac
-        kill -KILL -- "-$group" 2> /dev/null || true
-      done
-      kill -KILL -- "-$agent" 2> /dev/null || true
-      return
-    fi
-    sleep "$poll"
   done
 }
 
