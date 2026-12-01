@@ -17,6 +17,11 @@
 # LOOM_REWRITE_CLAUDE_TOKEN_SSM for a Claude subscription entry, and the
 # shared sandbox's LOOM_SANDBOX (seatbelt, the default, or bwrap) with its
 # LOOM_EGRESS_DENY_PROBES and LOOM_EGRESS_ALLOW_PROBE (lanes/agent_sandbox.sh).
+# Memory: the agent and every process it starts are watched, and stopped over
+# LOOM_REWRITE_MEM_GB (a number of GB; 0 is off; unset, the station
+# container's limit less LOOM_REWRITE_MEM_RESERVE_GB shared by
+# LOOM_REWRITE_JOBS, lanes/agent_mem.sh), sampled every LOOM_AGENT_MEM_POLL
+# seconds (default 1). The run then fails with the cap named.
 set -uo pipefail
 
 fail() { echo "rewrite_agent: $1" >&2; exit "${2:-1}"; }
@@ -44,6 +49,8 @@ LOOM_HOME="${LOOM_HOME:-$HOME/loom}"
 LOOM_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=lanes/agent_sandbox.sh
 . "$LOOM_ROOT/lanes/agent_sandbox.sh"
+# shellcheck source=lanes/agent_mem.sh
+. "$LOOM_ROOT/lanes/agent_mem.sh"
 
 # What agent_sandbox.sh reads. No lane is agy or spark here, and the
 # rewriter gets no skill snapshot.
@@ -58,6 +65,38 @@ BIN="${LOOM_REWRITE_OPENCODE:-opencode}"
 # connect, LOOM_EGRESS_ALLOW_PROBE must connect). Fails closed either way.
 sandbox_ready || fail "$SANDBOX_WHY"
 
+# Runs the command $@ (an agent call, with its redirects) as a process group of
+# its own, beside the memory watchdog of lanes/agent_mem.sh, which sums the
+# resident memory of the command's whole process tree: the agent, the sandbox
+# around it (under bwrap the agent sits in a PID namespace of its own, but the
+# host's process table still lists it below bwrap) and everything it starts.
+# Over the cap the watchdog kills that tree and records why in MEM_OVER; only
+# this run's tree is touched, never the station or another rewrite. Returns
+# the command's status.
+capped() {
+  local cap pid watchdog status
+  cap="$(rewrite_mem_cap_kb)"
+  if ! [[ "$cap" =~ ^[0-9]+$ ]] || [ "$cap" -eq 0 ]; then
+    "$@"
+    return $?
+  fi
+  rm -f "$MEM_OVER"
+  # Job control only while the command starts, so it leads a group of its own
+  # (the watchdog never signals this script's group).
+  set -m
+  "$@" &
+  pid=$!
+  set +m
+  ( AGENT_MEM_OVER="$MEM_OVER" AGENT_MEM_WHO="the rewrite agent's" \
+      AGENT_MEM_LABEL="cap (LOOM_REWRITE_MEM_GB)" agent_mem_watchdog "$pid" "$cap" ) &
+  watchdog=$!
+  { wait "$pid"; } 2> /dev/null
+  status=$?
+  [ -s "$MEM_OVER" ] || kill "$watchdog" 2> /dev/null || true
+  { wait "$watchdog"; } 2> /dev/null || true
+  return "$status"
+}
+
 # The run's own files (prompt, output, answer) sit beside the scratch home,
 # where the sandbox denies the agent: the wrapper is not sandboxed, and
 # writes nothing where the agent could have left a link.
@@ -68,6 +107,8 @@ trap 'rm -rf "$RUN_DIR"' EXIT
 # A SIGKILL skips the trap: the station's disk sweep removes a stale folder
 # whose recorded pid is not running (loom#2966).
 echo "$$" > "$RUN_DIR/pid" || fail "cannot record the run's pid"
+# Written by the memory watchdog, beside the files the agent cannot reach.
+MEM_OVER="$RUN_DIR/mem-over"
 AGENT_HOME="$RUN_DIR/home"
 mkdir -p "$AGENT_HOME/tmp" "$AGENT_HOME/work" || fail "cannot create the scratch home"
 AGENT_STDIN="$RUN_DIR/prompt"
@@ -155,7 +196,7 @@ for i in "${!MODELS[@]}"; do
       # Codex's TLS check asks for, so every request failed with "workspace
       # routing discovery failed". The system bundle verifies without it.
       AGENT_EXTRA_ENV="SSL_CERT_FILE=/etc/ssl/cert.pem"
-      api_agent - codex exec --sandbox read-only --skip-git-repo-check --json \
+      capped api_agent - codex exec --sandbox read-only --skip-git-repo-check --json \
         --model "$MODEL_ID" - > "$OUT" ;;
     claude)
       if [ -n "${LOOM_REWRITE_CLAUDE_TOKEN_SSM:-}" ]; then
@@ -164,7 +205,7 @@ for i in "${!MODELS[@]}"; do
       fi
       CLAUDE_KEY_VAR=-
       [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || CLAUDE_KEY_VAR=CLAUDE_CODE_OAUTH_TOKEN
-      API_KEY="${CLAUDE_CODE_OAUTH_TOKEN:-}" api_agent "$CLAUDE_KEY_VAR" claude -p --model "$MODEL_ID" --output-format stream-json \
+      API_KEY="${CLAUDE_CODE_OAUTH_TOKEN:-}" capped api_agent "$CLAUDE_KEY_VAR" claude -p --model "$MODEL_ID" --output-format stream-json \
         --verbose --tools "" --strict-mcp-config --disable-slash-commands \
         --setting-sources "" < "$AGENT_STDIN" > "$OUT" ;;
     free)
@@ -193,7 +234,7 @@ for i in "${!MODELS[@]}"; do
         [[ "$FREE_TIMEOUT" =~ ^[1-9][0-9]*$ ]] && [ "$FREE_TIMEOUT" -lt "$AGENT_TIMEOUT" ] || FREE_TIMEOUT="$AGENT_TIMEOUT"
         BASE_TIMEOUT="$AGENT_TIMEOUT"
         LANE=free SPARK_URL="$LOOM_REWRITE_FREE_URL" AGENT_TIMEOUT="$FREE_TIMEOUT"
-        opencode_run - "$BIN" --format json > "$OUT"
+        capped opencode_run - "$BIN" --format json > "$OUT"
         # shellcheck disable=SC2034 # read by the sourced agent_sandbox.sh
         LANE=rewrite SPARK_URL="" AGENT_TIMEOUT="$BASE_TIMEOUT"
       else
@@ -202,9 +243,16 @@ for i in "${!MODELS[@]}"; do
       fi ;;
     *)
       command -v "$BIN" > /dev/null || fail "$BIN not on PATH"
-      opencode_run "$KEY_VAR" "$BIN" --format json > "$OUT" ;;
+      capped opencode_run "$KEY_VAR" "$BIN" --format json > "$OUT" ;;
   esac
   status=$?
+  # The memory watchdog stopped it: a normal failure of this run, naming the
+  # cap, and the next model is not tried (the station backs the issue off).
+  if [ -s "$MEM_OVER" ]; then
+    why="$(head -n 1 "$MEM_OVER")"
+    echo "rewrite_agent: stopped $MODEL: $why" >&2
+    fail "$why"
+  fi
   if [ "$PROVIDER" = free ] && [ -n "${COOL_UNTIL:-}" ] && [ "$COOL_UNTIL" -gt "$(date +%s)" ]; then
     reason="$(head -c 200 "$OUT")"
     REASONS="${REASONS:+$REASONS; }$MODEL: $reason"
