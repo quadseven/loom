@@ -5918,13 +5918,14 @@ class Factory:
             # claimed over the cap, so it is not held here.
             self._waiting(repo, issue["number"], CAP_WAIT)
             return "waits: " + CAP_WAIT
-        held = (self._brief_wait(repo, issue) or self._no_criteria(repo, issue)
-                or self._no_kind_sections(repo, issue)
-                or self._live_only_wait(repo, issue) or self._no_test(repo, issue)
-                or self._no_split(repo, issue)
-                or self._no_area(repo, issue) or self._superseded_or_blocked(repo, issue))
-        if held:
-            return "waits: " + held
+        # AI-REVIEW 2026-12-01 [static analyzer] 0322d894 (PR #3813):
+        # Keep the hold order without adding a branch for each new rule.
+        for check in (self._brief_wait, self._no_criteria, self._no_kind_sections,
+                      self._live_only_wait, self._no_test, self._no_split,
+                      self._no_area, self._superseded_or_blocked):
+            held = check(repo, issue)
+            if held:
+                return "waits: " + held
         barred = labels.no_lane_runs(_labels(issue))
         if barred:
             # Placed on a lane it would hold that slot busy for hours: the
