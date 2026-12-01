@@ -95,9 +95,11 @@ claude_lane_print() {
     # after it, the CLI read the brief as a tool name and exited with no
     # prompt on every run.
     printf '%s' "$brief" | CLAUDE_CODE_OAUTH_TOKEN="$(cat "$auth")" timeout "$AGENT_TIMEOUT" \
+      env ${CLAUDE_LANE_ENV[@]+"${CLAUDE_LANE_ENV[@]}"} \
       claude -p --model "$MODEL" --permission-mode acceptEdits --allowedTools Bash "$@"
   else
-    timeout "$AGENT_TIMEOUT" claude -p --model "$MODEL" "$@" "$brief" < /dev/null
+    timeout "$AGENT_TIMEOUT" env ${CLAUDE_LANE_ENV[@]+"${CLAUDE_LANE_ENV[@]}"} \
+      claude -p --model "$MODEL" "$@" "$brief" < /dev/null
   fi
 }
 
@@ -130,6 +132,22 @@ agent_cli() {
     uv_env=("UV_CACHE_DIR=$AGENT_UV_DIR/cache" "UV_PYTHON_INSTALL_DIR=$AGENT_UV_PYTHON"
             UV_OFFLINE=1 UV_MANAGED_PYTHON=1 UV_PYTHON_DOWNLOADS=never PIP_NO_INDEX=1)
     uv_dir=(--add-dir "$AGENT_UV_DIR/cache")
+  fi
+  CLAUDE_LANE_ENV=()
+  if [ "$1:$2" = claude:lane ]; then
+    # The Claude agent runs unsandboxed with the lane's real home, so its
+    # package installs and tool downloads grew ~/.cache and ~/.local without
+    # bound. Give its uv this repo's size-capped shared cache (the one
+    # bound_check_uv_cache prunes, as for codex) and send every other cache
+    # to a folder in the per-run agent home, which drop_run_scratch removes.
+    # Never the managed Pythons: this agent can write wherever it likes, and
+    # the runner relies on that directory being read-only to agents. HOME and
+    # ~/.claude are left alone, so the lane's sign-in keeps working.
+    [ -z "${AGENT_UV_DIR:-}" ] || CLAUDE_LANE_ENV+=("UV_CACHE_DIR=$AGENT_UV_DIR/cache")
+    if [ -n "${AGENT_HOME:-}" ]; then
+      rm -rf "$AGENT_HOME/cache" && mkdir -p "$AGENT_HOME/cache" &&
+        CLAUDE_LANE_ENV+=("XDG_CACHE_HOME=$AGENT_HOME/cache")
+    fi
   fi
   case "$1:$2" in
     claude:lane) claude_lane_cli "$3" ;;
