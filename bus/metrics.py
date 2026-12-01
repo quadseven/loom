@@ -308,6 +308,30 @@ GENERIC_TERMS = re.compile(r"\b(wow|warcraft|guild|raid|realm|dungeon|playerbot)
 REPAIR_REF = re.compile(r"\b(?:Refs|Fixes) ([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#(\d+)")
 
 
+def source_files(root: str) -> List[str]:
+    """The files under `root`, as paths relative to it: git's tracked list in
+    a work tree, else every file found by walking it. The station runs from a
+    source tarball with no .git, where `git ls-files` fails; the walk skips
+    dot-paths, __pycache__ and *.pyc, which git never tracks there."""
+    if os.path.exists(os.path.join(root, ".git")):
+        try:
+            result = subprocess.run(["git", "ls-files", "-z"], cwd=root,
+                                    capture_output=True, check=False, timeout=60)
+        except subprocess.TimeoutExpired:
+            raise OSError("git ls-files timed out for the generic metric") from None
+        if result.returncode:
+            raise OSError("could not list tracked files for the generic metric")
+        return [rel for rel in result.stdout.decode().split("\0") if rel]
+    out = []
+    for folder, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__")
+        for name in sorted(files):
+            if name.startswith(".") or name.endswith(".pyc"):
+                continue
+            out.append(os.path.relpath(os.path.join(folder, name), root).replace(os.sep, "/"))
+    return out
+
+
 def stamp(value: Any) -> float:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
@@ -552,18 +576,11 @@ class Collector:
                     samples.append(record)
         return sum(bool(s.get("idle")) for s in samples), len(samples)
 
-    def generic_files(self) -> List[str]:
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        try:
-            result = subprocess.run(["git", "ls-files", "-z"], cwd=root,
-                                    capture_output=True, check=False, timeout=60)
-        except subprocess.TimeoutExpired:
-            raise OSError("git ls-files timed out for the generic metric") from None
-        if result.returncode:
-            raise OSError("could not list tracked files for the generic metric")
+    def generic_files(self, root: str = "") -> List[str]:
+        root = root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         found = []
-        for rel in result.stdout.decode().split("\0"):
-            if not rel or rel == "bus/metrics.py" or rel.startswith(("tests/", "docs/", ".")):
+        for rel in source_files(root):
+            if rel == "bus/metrics.py" or rel.startswith(("tests/", "docs/", ".")):
                 continue
             path = os.path.join(root, rel)
             if not os.path.isfile(path):
