@@ -5814,8 +5814,11 @@ class ClaimTest(Base):
         self.assertEqual(self.listing(), [name + ".md"])
         with open(self.inbox("codex", name + ".md")) as fh:
             text = fh.read()
-        self.assertEqual(text, tickets.render_brief(REPO, self.fake.issues[12], "codex", 1))
+        self.assertEqual(text, tickets.render_brief(REPO, self.fake.issues[12], "codex", 1,
+                                                    claim="claim:alice-example"))
         self.assertIn("Issue: %s#12" % REPO, text)
+        # The lane's claim identity for the claim guard (lanes/github_auth.sh).
+        self.assertIn("\nClaim: claim:alice-example\n", text)
         # The brief names the claim label it adds as the run's own (loom#2507).
         self.assertIn("## This run", text)
         self.assertIn("The `claim:alice-example` label", text)

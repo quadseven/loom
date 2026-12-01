@@ -999,8 +999,12 @@ def render_brief(repo: str, issue: Dict[str, Any], lane: str, attempt: int = 1,
             out.append("Finding-%s: %s" % (f.id, summary))
     if demoted_models:
         out.append("Demoted-Models: %s" % demoted_models)
+    if claim:
+        # The runner's claim identity (lanes/github_auth.sh github_auth_claim):
+        # its push and gh writes are refused on a pull request another agent claimed.
+        out.append("Claim: %s" % claim)
     out += ["%s: %s" % (k, v) for k, v in headers.items()
-            if k not in ("Not before", "After", "Priority", "Foundational")]
+            if k not in ("Not before", "After", "Priority", "Foundational", "Claim")]
     if "Model" not in headers and headers.get("Difficulty") == "hard":
         # A hard ticket runs the lane's strongest model, not its default.
         from .factory import HARD_MODELS  # factory imports this module
