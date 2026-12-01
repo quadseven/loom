@@ -9068,6 +9068,34 @@ exit %d
         self.assertEqual(list((self.loom / "run" / "uv-shared" / "repos").iterdir()), [cache.parent])
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
+    def test_a_claude_agents_uv_writes_land_in_its_repos_bounded_cache(self):
+        # The claude agent is unsandboxed with the lane's real home, so its
+        # installs filled ~/.cache. It now writes the repo's shared cache,
+        # which the bound after the final check prunes, and its other caches
+        # go to the per-run agent home, never to HOME.
+        _, contract = self.uv_check()
+        self.contract_repo(contract)
+        inbox = self.loom / "briefs" / "claude"
+        inbox.mkdir(parents=True)
+        (inbox / "T042-fix-the-thing.md").write_text(BRIEF.replace("Lane: codex", "Lane: claude"))
+        self.write_tool(self.bin / "uv", '#!/bin/sh\nprintf "uv %s cache=%s\\n" "$*" "$UV_CACHE_DIR" >> "$FAKE_LOG"\n')
+        self.write_tool(self.bin / "claude", FAKE_AGENT.replace("cat > /dev/null\n", (
+            "cat > /dev/null\n"
+            'printf "claude-env cache=%s python=%s xdg=%s home=%s\\n" "${UV_CACHE_DIR:-unset}" '
+            '"${UV_PYTHON_INSTALL_DIR:-unset}" "${XDG_CACHE_HOME:-unset}" "$HOME" >> "$FAKE_LOG"\n'
+            ': "${UV_CACHE_DIR:?missing uv cache}"\n'
+            'echo built > "$UV_CACHE_DIR/agent-wheel"\n'), 1))
+        result = self.run_contract_lane(lane="claude", LOOM_CHECK_UV_CACHE_MB="0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cache = self.loom / "run" / "uv-shared" / "repos" / "example_repo" / "cache"
+        calls = self.calls()
+        self.assertIn("claude-env cache=%s python=unset xdg=%s home=%s"
+                      % (cache, self.loom / "run" / "claude-home" / "cache", self.home), calls)
+        self.assertEqual((cache / "agent-wheel").read_text(), "built\n")
+        agent_at = next(i for i, c in enumerate(calls) if c.startswith("claude "))
+        self.assertIn("uv cache prune cache=%s" % cache, calls[agent_at:])
+
+    @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_codex_agent_runs_uv_offline_from_its_repos_check_cache(self):
         # loom#1665: a codex agent has no network, so uv could not fetch the
         # packages its tests need ("dns error" from the package index) while
