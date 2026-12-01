@@ -830,7 +830,7 @@ oldest first, for the following tick, even if its status read is partial.
    incomplete: say so, and never report nothing from it. It prints within
    40 seconds (`--deadline SECONDS`); a repo or ticket not read by then is
    listed as unread, and it exits 1.
-7. First run `python3 -m bus.brain step brief --holder muse`. Fill every free lane slot with the highest-ranked work (The brain's job),
+7. First run `python3 -m bus.brain step brief --holder muse`. Compare the free lane slots with the assignable count under `### Tickets` in the latest `status` or `resume`; each queued ticket carries its saved station refusal reason when one is fresh. Fill every free lane slot with the highest-ranked assignable work (The brain's job),
    skipping any ticket whose `Not before:` line names a later UTC time (the
    operator asked for it later; the station will not claim it before then,
    and `brief --not-before` writes the line), and any ticket that builds on

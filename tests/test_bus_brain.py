@@ -8519,6 +8519,22 @@ class TicketAreaTest(unittest.TestCase):
         ticket = {"title": "Stability alert is stuck", "body": "", "labels": []}
         self.assertEqual(brain._ticket_area(self.AREAS, ticket), "stability")
 
+    def test_ticket_lines_mark_queued_tickets_the_factory_refuses(self):
+        now = datetime.now(timezone.utc)
+        lines = brain._ticket_lines([
+            {"number": 12, "title": "held", "labels": [{"name": "loom:ticket"}, {"name": "loom:queued"}], "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ")},
+            {"number": 13, "title": "free", "labels": [{"name": "loom:ticket"}, {"name": "loom:queued"}], "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ")},
+        ], now, waits={"loom#12": "no capable lane"}, repo="loom")
+        self.assertIn("- 1 of 2 queued tickets can be taken now", lines)
+        self.assertTrue(any("station refuses: no capable lane" in line for line in lines))
+
+    def test_ticket_lines_without_saved_waits_are_unchanged(self):
+        now = datetime.now(timezone.utc)
+        ticket = {"number": 12, "title": "free", "labels": [{"name": "loom:ticket"}, {"name": "loom:queued"}], "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ")}
+        lines = brain._ticket_lines([ticket], now, repo="loom")
+        self.assertIn("- 1 of 1 queued tickets can be taken now", lines)
+        self.assertFalse(any("station refuses" in line for line in lines))
+
 
 class RemoteLaneRepoReadTest(unittest.TestCase):
     def test_a_repo_read_that_does_not_say_public_refuses_the_public_only_lane(self):

@@ -569,18 +569,41 @@ def _goal_lines(goals: List[Dict[str, Any]], data: Dict[str, Any], now: datetime
 
 
 def _ticket_lines(tickets: List[Dict[str, Any]], now: datetime,
-                  marks: Optional[Dict[int, str]] = None) -> List[str]:
+                  marks: Optional[Dict[int, str]] = None,
+                  waits: Optional[Dict[str, Any]] = None, repo: str = "") -> List[str]:
     lines = ["### Tickets"]
     for state in STATES:
         lines.append("#### %s" % state)
+        queued = [i for i in tickets if "loom:" + state in _labels(i)] if state == "queued" else []
+        if state == "queued":
+            refused = sum(1 for i in queued if "%s#%s" % (repo, i.get("number")) in (waits or {}))
+            lines.append("- %d of %d queued tickets can be taken now" % (len(queued) - refused, len(queued)))
         for issue in tickets:
             if "loom:" + state not in _labels(issue):
                 continue
             lane = next((x for x in _labels(issue) if x.startswith("lane:")), "none")
-            lines.append("- #%s %s - %s - %dh%s" % (
+            wait = (waits or {}).get("%s#%s" % (repo, issue.get("number"))) if state == "queued" else None
+            reason = " - station refuses: %s" % wait if isinstance(wait, str) and wait else ""
+            lines.append("- #%s %s - %s - %dh%s%s" % (
                 issue["number"], issue.get("title", ""), lane, _age(issue, now),
-                (marks or {}).get(int(issue["number"]), "")))
+                (marks or {}).get(int(issue["number"]), ""), reason))
     return lines
+
+
+def _ticket_wait_reasons(env: Optional[Dict[str, str]], now: datetime) -> Dict[str, str]:
+    """Fresh station refusal reasons keyed by OWNER/REPO#number."""
+    env = os.environ if env is None else env
+    home = env.get("LOOM_HOME") or os.path.join(os.path.expanduser("~"), "loom")
+    path = os.path.join(home, "state", "station", "ticket-waits.json")
+    saved = state_store.active().read_json(path, {}, strict=False)
+    result: Dict[str, str] = {}
+    for key, info in saved.items() if isinstance(saved, dict) else []:
+        if not isinstance(info, dict) or not isinstance(info.get("reason"), str):
+            continue
+        seen = info.get("seen")
+        if type(seen) in (int, float) and 0 <= now.timestamp() - seen <= LANE_WAIT_MAX_AGE:
+            result[key] = info["reason"]
+    return result
 
 
 def _split_owned_runaways(rows: List[Tuple[Any, Dict[str, Any]]]
@@ -1681,8 +1704,9 @@ def _repo_section(gh: GitHub, repo: str, now: datetime, bot: str,
         lines.append("warning: work merges into %s; set Trunk: %s on the goal home" % (warn, warn))
     lines += _goal_lines(goals, data, now, authors, gh, repo, issues, shares) + [""]
     lines += runaway_lines(tickets) + [""]
+    waits = _ticket_wait_reasons(None, now)
     lines += _ticket_lines(tickets, now, _stuck_marks(histories, skipped,
-                                                      person_claims(tickets))) + [""]
+                                                      person_claims(tickets)), waits, repo) + [""]
     lines += held_lines(held, tickets, unrecorded_incident_holds(repo, tickets))
     lines += [""] + _pull_request_lines(gh, repo, prs, data, bot, authors or (), check, caps,
                                         now, hold)
@@ -9219,9 +9243,11 @@ def _resume_repo(gh: GitHub, repo: str, goals: Sequence[GoalJournals],
     def goal_lines() -> List[str]:
         # The open issue listing first: each open handoff item's own read is
         # then answered from it (issue_reads), and the verify part shares it.
-        if mine:
-            _issues(gh, repo)
-        lines: List[str] = []
+        issues = _issues(gh, repo)
+        tickets = [i for i in issues if "loom:ticket" in _labels(i)]
+        lines: List[str] = ["", "## %s" % repo, ""]
+        lines += _ticket_lines(tickets, now, waits=_ticket_wait_reasons(None, now), repo=repo)
+        lines.append("")
         for r, issue, found, skipped in mine:
             lines += _goal_resume_lines(gh, r, issue, found, latest, skipped, gone, faults, now)
         return lines
