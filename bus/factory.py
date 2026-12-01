@@ -3351,7 +3351,7 @@ class Factory:
 
     def pull_request(self, repo: str, pr: Dict[str, Any],
                      tickets: Dict[int, Dict[str, Any]]) -> None:
-        issue = self._lane_pr_ticket(repo, pr, tickets)
+        issue = self._lane_pr_ticket(repo, pr, tickets) or self._reclaim_approved(repo, pr, tickets)
         if issue is None:
             return
         number = int(pr["number"])
@@ -3384,6 +3384,57 @@ class Factory:
                 and self.now - ended <= REVIEW_GRACE):
             return  # the review the lane asked for has not answered yet
         self._judge(repo, number, full, issue, comments, review, sensitive)
+
+    def _reclaim_approved(self, repo: str, pr: Dict[str, Any],
+                          tickets: Dict[int, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Take back a loom:failed ticket whose lane pull request is now
+        approved on its head with nothing left to fix, and return it at
+        loom:pr so the judge lands it through every merge rule (loom#3534).
+        The station keeps such a pull request open past the model ladder for
+        the hand-off (_past_ladder_keep) and keeps it current, but the judge
+        reads only loom:pr tickets: on 2026-12-01 one sat approved, green and
+        resolved for days, its base merged in hourly, until a person merged
+        it. Only when the review check concluded success on the head with no
+        partial result and every other check run is green
+        (ready_wait.approved_at), it has no conflict, failing check or open
+        thread (pr_faults), and no claim, brain hold or person's session
+        holds the ticket (as _hygiene_conflict); else None."""
+        if not self._is_lane_pr(pr):
+            return None
+        association = self._association(repo, pr)
+        issue = tickets.get(association[1]) if association else None
+        if (issue is None or _state(issue) != "failed"
+                or self._conflict_hygiene_held(_labels(issue)) or self._human_holder(repo, issue)):
+            return None
+        number = int(pr["number"])
+        sha = str((pr.get("head") or {}).get("sha") or "")
+        if not sha or not self._approved_clean(repo, number, sha):
+            return None
+        labels = [x for x in brain._moved_labels(_labels(issue), "pr", None)
+                  if x != HANDOFF_LABEL]
+        self._relabel(repo, issue, labels)
+        self._status_note(repo, int(issue["number"]),
+                          "Back from loom:failed: pull request #%d is approved on its head %s "
+                          "with every check green and nothing left to fix, so the factory "
+                          "lands it through the merge rules." % (number, sha[:12]))
+        self.actions += 1
+        _say("took back failed %s#%s: pull request #%d is approved and green on its head"
+             % (repo, issue["number"], number))
+        return issue
+
+    def _approved_clean(self, repo: str, number: int, sha: str) -> bool:
+        """Head `sha` of pull request `number` is approved and green
+        (ready_wait.approved_at), still its head, mergeable, and pr_faults
+        finds nothing on it."""
+        runs = self._runs.get(sha)
+        if runs is None:
+            runs = self._runs[sha] = self._check_runs(repo, sha)
+        if not ready_wait.approved_at(runs, self.review_check):
+            return False
+        full = self.gh.rest("GET", "/repos/%s/pulls/%d" % (repo, number)).data or {}
+        return (str((full.get("head") or {}).get("sha") or "") == sha
+                and full.get("mergeable") is True
+                and not pr_faults(brain._pr_graphql(self.gh, repo, number), full, runs))
 
     def _ticket_hold_stands(self, repo: str, number: int, issue: Dict[str, Any]) -> bool:
         """Leave a pull request's branch alone while its ticket has a merge hold."""

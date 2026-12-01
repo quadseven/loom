@@ -77,6 +77,14 @@ class Kind(unittest.TestCase):
             self.assertEqual(self.kind({"body": ""}, ticket), ready_wait.PERSON, label)
 
 
+    def test_a_leftover_whose_ticket_already_merged_is_not_one_loom_should_land(self):
+        # loom#3534: a lane pull request left open after another pull request
+        # merged its ticket's work counted as "Loom should have landed".
+        for state in ("merged", "shipped", "verified"):
+            ticket = dict(self.TICKET, labels=[{"name": "loom:" + state}])
+            self.assertEqual(self.kind({"body": ""}, ticket), "", state)
+
+
 class SensitiveAsk(Base):
     """A clean sensitive pull request is never merged here; once it has been
     approved on its head for 2 hours, a person is asked to merge it, once."""
