@@ -9243,7 +9243,7 @@ def _resume_repo(gh: GitHub, repo: str, goals: Sequence[GoalJournals],
     def goal_lines() -> List[str]:
         # The open issue listing first: each open handoff item's own read is
         # then answered from it (issue_reads), and the verify part shares it.
-        if gh is None and not mine:
+        if getattr(gh, "_gh", gh) is None and not mine:
             lines: List[str] = []  # read-budget unit fakes need no listing without goal rows
         else:
             issues = _issues(gh, repo)
