@@ -115,6 +115,7 @@ from . import brief_check
 from . import criteria_gate
 from . import live_adapter, live_proof
 from . import deploy_watch
+from . import lane_table
 from . import scorecard
 from . import signin
 from . import watch
@@ -11725,6 +11726,7 @@ class Station:
             + daily_allowance.lines(allowances)
             + (pr_lines or [])
             + self._scorecard_lines()
+            + self._lane_table_lines(rows)
             + (["", summary.line()] if summary is not None else []))
         return body
 
@@ -11732,6 +11734,25 @@ class Station:
         """The lane scorecard's table, for the lane status comment the
         dashboard's Lanes page reads."""
         return scorecard.Scorecard(self.state, self.now).markdown()
+
+    def _lane_table_lines(self, rows: List[Tuple[str, str, str, str]]) -> List[str]:
+        """The lane table (bus/lane_table.py) for the lane status comment:
+        reporting only, from the lane rows and the scorecard's briefs."""
+        benched = set(self.benched_lanes(self.benched_pairs()))
+        lanes = []
+        for row in rows:
+            lane = row[0]
+            if lane == "brain":
+                continue
+            state = self._lane_state(lane)
+            lanes.append({"lane": lane, "active": state.state in ("serving", "busy"),
+                          "limited_until": state.retry_at if state.state == "limited" else None,
+                          "benched": lane in benched})
+        card = scorecard.Scorecard(self.state, self.now)
+        if not card.data.get("briefs"):
+            card.scan_briefs()  # read from disk, as brief_counts does; not saved
+        briefs = card.data.get("briefs") or {}
+        return lane_table.markdown(lane_table.rows(lanes, briefs, self.now))
 
     def _remote_claim_count(self, lane: str) -> int:
         saved = _read_json(os.path.join(self.state, "remote-status.json"), {}, strict=False)
