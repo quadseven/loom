@@ -3111,6 +3111,23 @@ What changes in a pod:
   GB of address space while resident in under 1 GB. On 2026-12-01 one
   opencode agent grew about 100 MB a second to its container's limit, and
   the kill took every slot in the container with it.
+- The same cap on the station's triage rewrite agent (`lanes/rewrite_agent.sh`),
+  which runs outside the lane runner, up to five at once beside the station
+  process. It reuses the watchdog above (`lanes/agent_mem.sh`) on each agent
+  call, in the plain and the sandboxed path alike (the host's process table
+  lists an agent in bwrap's PID namespace below the bwrap process). Over the
+  cap it stops that one agent's process tree and the run fails with "the
+  rewrite agent's processes held N MB, over the M MB cap
+  (LOOM_REWRITE_MEM_GB)" as the last line of its stderr, so the station logs
+  it with the failed rewrite and the issue backs off like any failed
+  command; no further model is tried, and the other rewrite jobs and the
+  station are untouched. The cap is `LOOM_REWRITE_MEM_GB` (0 turns it off);
+  unset, it is 85 percent of the container's memory limit, less
+  `LOOM_REWRITE_MEM_RESERVE_GB` (default 2) for the station process, divided
+  by `LOOM_REWRITE_JOBS` (default 5, the station's `REWRITE_PER_PASS`), but
+  at least 1 GB unless the 85 percent is less, and 2 GB where there is no
+  limit. In an 8 GiB container that is the 1 GB floor (the share is 983 MB):
+  five agents at the floor plus the reserve stay under the limit.
 - Mid-run deaths: a run leaves `logs/<slot>/<ticket>.running` until its
   runner moves on or exits. A runner killed without its cleanup (an
   out-of-memory kill of the container takes every process at once) leaves
