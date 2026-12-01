@@ -3401,21 +3401,12 @@ class Factory:
             return None
         association = self._association(repo, pr)
         issue = tickets.get(association[1]) if association else None
-        if issue is None or _state(issue) != "failed":
-            return None
-        if self._conflict_hygiene_held(_labels(issue)) or self._human_holder(repo, issue):
+        if (issue is None or _state(issue) != "failed"
+                or self._conflict_hygiene_held(_labels(issue)) or self._human_holder(repo, issue)):
             return None
         number = int(pr["number"])
         sha = str((pr.get("head") or {}).get("sha") or "")
-        runs = self._runs.get(sha)
-        if runs is None:
-            runs = self._runs[sha] = self._check_runs(repo, sha)
-        if not sha or not ready_wait.approved_at(runs, self.review_check):
-            return None
-        full = self.gh.rest("GET", "/repos/%s/pulls/%d" % (repo, number)).data or {}
-        if (str((full.get("head") or {}).get("sha") or "") != sha
-                or full.get("mergeable") is not True
-                or pr_faults(brain._pr_graphql(self.gh, repo, number), full, runs)):
+        if not sha or not self._approved_clean(repo, number, sha):
             return None
         labels = [x for x in brain._moved_labels(_labels(issue), "pr", None)
                   if x != HANDOFF_LABEL]
@@ -3428,6 +3419,20 @@ class Factory:
         _say("took back failed %s#%s: pull request #%d is approved and green on its head"
              % (repo, issue["number"], number))
         return issue
+
+    def _approved_clean(self, repo: str, number: int, sha: str) -> bool:
+        """Head `sha` of pull request `number` is approved and green
+        (ready_wait.approved_at), still its head, mergeable, and pr_faults
+        finds nothing on it."""
+        runs = self._runs.get(sha)
+        if runs is None:
+            runs = self._runs[sha] = self._check_runs(repo, sha)
+        if not ready_wait.approved_at(runs, self.review_check):
+            return False
+        full = self.gh.rest("GET", "/repos/%s/pulls/%d" % (repo, number)).data or {}
+        return (str((full.get("head") or {}).get("sha") or "") == sha
+                and full.get("mergeable") is True
+                and not pr_faults(brain._pr_graphql(self.gh, repo, number), full, runs))
 
     def _ticket_hold_stands(self, repo: str, number: int, issue: Dict[str, Any]) -> bool:
         """Leave a pull request's branch alone while its ticket has a merge hold."""
