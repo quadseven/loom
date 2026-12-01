@@ -639,6 +639,34 @@ class Sources(unittest.TestCase):
                 health.fetch("http://health.example.test/h")
         opened.assert_not_called()
 
+    def test_in_cluster_http_endpoints_are_sources(self):
+        # The station runs in the cluster with no route to the tailnet; an
+        # in-cluster Service answers over plain http.
+        url = "http://wow-map.wow-dev.svc.cluster.local:8080/api/v2/health"
+        found, problems = health.parse_sources("%s#512=%s" % (REPO, url))
+        self.assertEqual(found, [health.Source(REPO, 512, url)])
+        self.assertEqual(problems, [])
+
+    def test_http_outside_the_cluster_and_lookalikes_stay_refused(self):
+        for url in ("http://wow-map.wow-dev.svc.cluster.local.evil.test/h",
+                    "http://svc.cluster.local/h", "http://evil-svc.cluster.local.test/h",
+                    "ftp://wow-map.wow-dev.svc.cluster.local/h"):
+            found, problems = health.parse_sources("%s#1=%s" % (REPO, url))
+            self.assertEqual(found, [], url)
+            self.assertIn("not an https URL", problems[0])
+            with unittest.mock.patch.object(health._OPENER, "open") as opened:
+                with self.assertRaisesRegex(health.NotLooked, "not https"):
+                    health.fetch(url)
+            opened.assert_not_called()
+
+    def test_fetch_reads_an_in_cluster_http_endpoint(self):
+        url = "http://wow-map.wow-dev.svc.cluster.local:8080/api/v2/health"
+        answer = unittest.mock.MagicMock()
+        answer.__enter__.return_value.read.return_value = b'{"findings": []}'
+        with unittest.mock.patch.object(health._OPENER, "open", return_value=answer) as opened:
+            self.assertEqual(health.fetch(url), {"findings": []})
+        opened.assert_called_once()
+
     def test_fetch_refuses_an_answer_over_the_size_cap(self):
         class Resp:
             def __enter__(self):
