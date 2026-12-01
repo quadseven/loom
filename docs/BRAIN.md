@@ -2830,6 +2830,15 @@ and kind (the change class) over the last 14 days: how many agree, how many
 were harder or easier, and the bias in tiers (positive: harder than the
 brief said), so routing can see where its guess is off.
 
+The status comment also carries a size scorecard (`bus/scorecard_size.py`)
+per lane, model and ticket size (the pull request's `Size:` line, recorded
+when its record is first read; older records show `unknown`) over the last
+14 days: pull requests taken and merged, the clean-merge rate, the first-pass
+rate (no review finding and no fix brief), the median fix rounds and the
+revert rate. A failed brief that opened no pull request has no record, so an
+environment failure is never charged to a model. It only reports: it changes
+no dispatch, tier or demotion.
+
 ## Pull requests without a ticket
 
 A pull request with no ticket (no `Refs` line and no `loom/` branch) that a
