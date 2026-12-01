@@ -22,7 +22,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from bus import factory, scorecard  # noqa: E402
+from bus import factory, scorecard, scorecard_size  # noqa: E402
 from bus.github import GitHub  # noqa: E402
 from dashboard import views  # noqa: E402
 from test_bus_factory import Base as FactoryBase, iso as factory_iso  # noqa: E402
@@ -303,6 +303,98 @@ class Records(unittest.TestCase):
                            audits={"zen": later + 3600, "zen-x": later})
         self.assertEqual(got.table()[("zen", "")]["audit failed"], 1)
         self.assertNotIn("zen", got.demoted())
+
+
+def size_record(size, review="clean", sent_back=0, merged=True, reverted=False, ago=3600,
+                lane="spark", model="m1"):
+    rec = {"lane": lane, "model": model, "review": review, "sent_back": sent_back,
+           "merged": merged, "reverted": reverted, "at": NOW - ago}
+    if size is not None:
+        rec["size"] = size
+    return rec
+
+
+class SizeScorecard(unittest.TestCase):
+    """The 14-day scorecard per (lane, model, ticket size). Expected numbers
+    are worked by hand from the fixture below."""
+
+    def setUp(self):
+        self.got = card()
+        day = 86400
+        self.got.data["records"] = {
+            # spark/m1, size S: five pull requests in the window.
+            "r#1": size_record("S"),
+            "r#2": size_record("S", sent_back=2),
+            "r#3": size_record("S", review="findings", sent_back=1),
+            "r#4": size_record("S", reverted=True),
+            "r#5": size_record("S", review="bad-work", sent_back=3, merged=False),
+            # 15 days old: outside the 14-day window.
+            "r#6": size_record("S", ago=15 * day),
+            # 13 days old: inside it, though outside the 7-day demotion window.
+            "r#7": size_record("M", ago=13 * day),
+            "r#8": size_record("M", sent_back=1),
+            # codex/m2 recorded before sizes were kept.
+            "r#9": size_record(None, lane="codex", model="m2"),
+        }
+        # Environment failures are briefs, not records: no model is charged.
+        self.got.record_brief("spark", "t1", done=False, outcome=scorecard.ENV_ERROR)
+        self.got.record_brief("spark", "t2", done=False, outcome=scorecard.ENV_ERROR)
+        self.rows = scorecard_size.report(
+            self.got.data["records"], NOW - scorecard_size.REPORT_DAYS * 86400)
+
+    def test_every_lane_model_and_size_in_the_window_is_listed_once(self):
+        self.assertEqual(sorted(self.rows), [("codex", "m2", "unknown"), ("spark", "m1", "M"),
+                                             ("spark", "m1", "S")])
+
+    def test_counts_for_size_s(self):
+        row = self.rows[("spark", "m1", "S")]
+        # 5 taken; merged r1 r2 r3 r4 = 4; merged and clean r1 r2 r4 = 3;
+        # clean with no send-back r1 r4 = 2; send-backs 0,2,1,0,3 -> median 1;
+        # 1 of 4 merged reverted.
+        self.assertEqual((row["prs"], row["merged"]), (5, 4))
+        self.assertEqual((row["clean_merged"], row["first_pass"]), (3, 2))
+        self.assertEqual(row["median_rounds"], 1)
+        self.assertEqual(row["reverted"], 1)
+
+    def test_counts_for_size_m_use_the_window_not_the_demotion_window(self):
+        row = self.rows[("spark", "m1", "M")]
+        # 2 taken, both merged and clean; one clean with no send-back;
+        # send-backs 0,1 -> median 0.5.
+        self.assertEqual((row["prs"], row["merged"], row["clean_merged"], row["first_pass"]),
+                         (2, 2, 2, 1))
+        self.assertEqual(row["median_rounds"], 0.5)
+        self.assertEqual(row["reverted"], 0)
+
+    def test_environment_failures_do_not_change_any_row(self):
+        self.assertEqual(self.rows[("spark", "m1", "S")]["prs"], 5)
+        self.assertEqual(sum(r["prs"] for r in self.rows.values()), 8)
+
+    def test_markdown_shows_percentages_and_a_dash_for_an_empty_denominator(self):
+        lines = scorecard_size.markdown(self.got.data["records"], NOW)
+        self.assertIn("| spark | m1 | S | 5 | 4 | 60% | 40% | 1 | 25% |", lines)
+        self.assertIn("| spark | m1 | M | 2 | 2 | 100% | 50% | 0.5 | 0% |", lines)
+        # Nothing merged, so there is no revert rate: "-", not 0%.
+        only = {"r#1": size_record("L", merged=False, review="bad-work")}
+        self.assertIn("| spark | m1 | L | 1 | 0 | 0% | 0% | 0 | - |",
+                      scorecard_size.markdown(only, NOW))
+
+    def test_the_status_comment_carries_the_table_and_the_old_rows_still_parse(self):
+        body = "\n".join(self.got.markdown())
+        self.assertIn(scorecard_size.TABLE_HEAD, body)
+        self.assertEqual(scorecard.parse_rows(body), scorecard.parse_rows(
+            body.replace(scorecard_size.TABLE_HEAD, "")))
+
+    def test_a_record_keeps_the_size_its_pull_request_states(self):
+        pulls = []
+        for number, text in ((1, "Size: M"), (2, "**Size:** S"), (3, "")):
+            pr = lane_pr(number)
+            pr["body"] = "## Why\n\nx\n\n%s\n\n%s" % (text, pr["body"])
+            pulls.append(pr)
+        fake = Route({"/repos/%s/pulls?state=closed" % REPO: pulls, "/repos/%s/issues/" % REPO: []}, {})
+        got = card()
+        quiet(got.refresh, GitHub("t", transport=fake), [REPO], [LANES_LOGIN], BOT, {}, {})
+        sizes = {k: v.get("size") for k, v in got.data["records"].items()}
+        self.assertEqual(sizes, {"%s#1" % REPO: "M", "%s#2" % REPO: "S", "%s#3" % REPO: ""})
 
 
 LIVE_CRITERION = "Live: the nightly job's report shows the new row within 24 hours"
