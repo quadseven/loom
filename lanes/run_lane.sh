@@ -5295,7 +5295,7 @@ agent_egress_watchdog() {
 # memory limit (cgroup v2 memory.max, or the file LOOM_CGROUP_MEMORY_MAX
 # names) divided by the slots in LOOM_POD_SLOTS, but never under 4 GB unless
 # the 85 percent itself is: an agent that runs a repo's own test suite holds
-# 3.5 to 4.1 GB (a wow-overseer suite, measured 2026-12-01), and a runaway
+# 3.5 to 4.1 GB (one large Python suite, measured 2026-12-01), and a runaway
 # stopped at 4 GB still leaves the container's other slots their room. With
 # no limit (a Mac) 4 GB.
 agent_mem_cap_kb() {
