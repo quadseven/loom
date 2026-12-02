@@ -18054,8 +18054,8 @@ class BusinessDigestTest(Base):
         start = body.index("## Which manufacturers could make product X")
         tail = body[start:]
         self.assertIn("Done-when: a decision memo is merged", tail)
-        self.assertIn("#31 Child one — open", tail)
-        self.assertIn("#32 Child two — open", tail)
+        self.assertIn("#31 Child one - open", tail)
+        self.assertIn("#32 Child two - open", tail)
 
     def test_business_digest_skips_on_a_non_monday(self):
         self.fixture()

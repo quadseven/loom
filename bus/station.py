@@ -12623,7 +12623,7 @@ class Station:
             merged_at = metrics.stamp(str(pr.get("merged_at") or ""))
             if not merged_at or merged_at < since:
                 continue
-            lines.append("- #%d %s — kind %s, confidence %s" % (
+            lines.append("- #%d %s - kind %s, confidence %s" % (
                 pr["number"], pr["title"], self._business_kind(pr),
                 self._business_confidence(pr)))
             found = True
@@ -12718,7 +12718,7 @@ class Station:
             if children:
                 lines.append("Children:")
                 for child in children:
-                    lines.append("  - #%d %s — %s" % (
+                    lines.append("  - #%d %s - %s" % (
                         child["number"], child["title"], child.get("state") or "open"))
             else:
                 lines.append("Children: none")
