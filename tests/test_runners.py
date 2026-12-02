@@ -140,17 +140,22 @@ class RunnersTest(unittest.TestCase):
     def test_no_slot_is_a_runner_slot_by_default(self):
         self.assertEqual(runners.runner_slots({}), [])
         self.assertEqual(runners.runner_slots({"LOOM_RUNNER_SLOTS": "codex claude zen, free-kilo"}),
-                         ["claude", "zen", "free-kilo", "free-openrouter", "zai", "workersai",
+                         ["codex", "claude", "zen", "free-kilo",
+                          "free-openrouter", "zai", "workersai",
                           "opencode-go-1", "opencode-go-2", "opencode-go-3", "opencode-go-4",
                           "anthropic-2", "anthropic-3", "anthropic-4", "anthropic-5",
-                          "anthropic-6", "anthropic-7", "anthropic-8"])
+                          "anthropic-6", "anthropic-7", "anthropic-8",
+                          "codex-2", "codex-3", "codex-4", "codex-5",
+                          "codex-6", "codex-7", "codex-8"])
 
     def test_copilot_can_be_configured_as_a_runner_slot(self):
         self.assertEqual(runners.runner_slots({"LOOM_RUNNER_SLOTS": "copilot"}),
                          ["copilot", "free-openrouter", "zai", "zen", "workersai", "opencode-go-1",
                           "opencode-go-2", "opencode-go-3", "opencode-go-4",
                           "anthropic-2", "anthropic-3", "anthropic-4", "anthropic-5",
-                          "anthropic-6", "anthropic-7", "anthropic-8"])
+                          "anthropic-6", "anthropic-7", "anthropic-8",
+                          "codex-2", "codex-3", "codex-4", "codex-5",
+                          "codex-6", "codex-7", "codex-8"])
 
     def test_a_station_with_runner_slots_also_runs_the_tracked_slots(self):
         # A plist changes only by reinstalling, which also replaces every
@@ -160,7 +165,9 @@ class RunnersTest(unittest.TestCase):
                          ["free-gemma", "free-openrouter", "zai", "zen", "workersai", "opencode-go-1",
                           "opencode-go-2", "opencode-go-3", "opencode-go-4",
                           "anthropic-2", "anthropic-3", "anthropic-4", "anthropic-5",
-                          "anthropic-6", "anthropic-7", "anthropic-8"])
+                          "anthropic-6", "anthropic-7", "anthropic-8",
+                          "codex-2", "codex-3", "codex-4", "codex-5",
+                          "codex-6", "codex-7", "codex-8"])
 
     def test_the_base_anthropic_slot_can_be_selected_explicitly(self):
         slots = runners.runner_slots({"LOOM_RUNNER_SLOTS": "anthropic, free-gemma"})
