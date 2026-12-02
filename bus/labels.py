@@ -18,6 +18,10 @@ HANDOFF = "handoff:claude"
 
 RUN_OUTCOME_HOLDS = frozenset(("wait:incident", "wait:no-change"))
 
+# These labels park build work and leave live verification available.
+LIVE_CHECK_LABEL = "awaiting-live-check"
+BUILD_WAIT_LABELS = frozenset(("blocked", LIVE_CHECK_LABEL))
+
 # Labels that mean no lane may run a ticket: the run kept failing and was
 # stopped (loom:runaway), or the ticket waits for the brain (needs-brain). One
 # rule for the station's claim, the factory's placement and its lane load: such

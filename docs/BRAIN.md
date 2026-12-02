@@ -1137,8 +1137,11 @@ or Follow-ups heading, or on a line that says the ticket was filed for later
 count; a `Refs` or `Part of` line always counts (loom#1856). A merge predating
 a body edit is context for the new brief. A stale ticket goes back to
 `loom:queued` with `needs-brain` and a note naming the evidence so the brain
-can review what shipped and rewrite any remaining work. Explicit event waits
-keep their wait path. Existing person-ask settlements still apply.
+can review what shipped and rewrite any remaining work. Tickets labeled
+`blocked` or `awaiting-live-check` skip build routing and the stale-brief
+check. An operator decision or a Blocked on section without a person settles
+person holds. When an operator removes a person label, that settlement lasts
+until the issue body is edited, even if new evidence appears.
 The audit of 2026-10-22 found a rewrite of an issue whose leak-scan
 caller and deny-list layer had shipped weeks before; the lane read "out of
 scope" as "must be absent" and deleted the working deny-list layer, in two

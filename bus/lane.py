@@ -14,7 +14,7 @@ from urllib.parse import quote
 from . import (brain, brief_check, change_class, factory, hunt_plan, lane_markers, notify, pr_repair,
                revert, risk_line, signature, tickets)
 from .github import GitHub, GitHubError, RateLimited, auth_from_env
-from .labels import REMOTE_LANES
+from .labels import BUILD_WAIT_LABELS, REMOTE_LANES
 
 # Written and read in bus/lane_markers.py.
 CLAIM_RE = lane_markers.CLAIM_RE
@@ -93,7 +93,8 @@ def _hand_back(gh: GitHub, repo: str, issue: Dict[str, Any], lane: str,
                reason: str) -> None:
     number = int(issue["number"])
     labels = [x for x in _names(issue) if x not in ("loom:running", "lane:" + lane)]
-    labels.append("loom:queued")
+    if not BUILD_WAIT_LABELS.intersection(labels):
+        labels.append("loom:queued")
     gh.rest("PUT", "/repos/%s/issues/%d/labels" % (repo, number), {"labels": labels})
     notify.post(gh, repo, number, signature.sign("[transient] %s" % reason, lane),
                 notify.FAILURE)
@@ -234,6 +235,8 @@ def _rejection_reason(item: Any, lane: str) -> Optional[str]:
     names = _names(item)
     if "loom:queued" not in names or "lane:" + lane not in names:
         return "not labelled for this lane"
+    if BUILD_WAIT_LABELS.intersection(names):
+        return "blocked or awaiting a live check"
     if brain.owned_elsewhere(item) is not None:
         return "owned elsewhere"
     try:
