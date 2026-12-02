@@ -70,8 +70,12 @@ class Run(Tree):
         self.assertEqual((self.root / "seam.py").read_text(), CODE)
 
     def test_a_mutant_that_hangs_counts_as_killed(self):
-        hang = ("hang", "age", "hang", "import time\ntime.sleep(30)\n" + CODE, 2)
-        report = self.run_it(hang, mutant_seconds=1)
+        # The bound covers the unmutated check as well as each mutant, and a loaded
+        # host can take over a second to start python and run the seam's tests, so a
+        # bound of 1 failed this test as "fail before any mutation" (loom#3654). The
+        # hang must still outlast the bound; only the hanging mutant waits it out.
+        hang = ("hang", "age", "hang", "import time\ntime.sleep(120)\n" + CODE, 2)
+        report = self.run_it(hang, mutant_seconds=10)
         self.assertEqual(report.seams["seam.py"].survivors, [])
         self.assertEqual(report.seams["seam.py"].run, 1)
 
