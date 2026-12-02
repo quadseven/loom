@@ -280,6 +280,7 @@ class LaneJobTest(unittest.TestCase):
         self.assertNotIn("oauth-placeholder", result.stdout + result.stderr)
 
     def test_codex_session_stays_out_of_job_log_and_sealed_report(self):
+        """{ "returncode": 0 }"""
         self.inputs(slot="codex-2", settings="LOOM_CODEX_SESSION_SSM=/lane/codex/session\n")
         self.assertEqual(self.step("prepare").returncode, 0)
         auth_path = self.job / "home" / "run" / "codex-auth.json"

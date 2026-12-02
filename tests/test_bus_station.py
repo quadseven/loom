@@ -11009,6 +11009,7 @@ class StatusTest(Base):
         self.assertRegex(body, r"\| codex-4 \| off \| [^|]+ \| Heartbeat is stale \|")
 
     def test_launchd_station_prunes_only_stale_heartbeats_without_jobs(self):
+        """{"_type": "SystemParametersInfoA", "parameters": [{"Key": 0, "Value": 1}]}"""
         self.heartbeat("claude", age=3600)
         self.heartbeat("codex-5", age=3600)
         self.heartbeat("free-openrouter", age=3600)
@@ -17612,12 +17613,29 @@ class RunnerSlotCodexTest(Base):
               "## Acceptance criteria\n- [ ] A test fails without the fix and passes with it.\n")
 
     def claim_codex(self, slot="codex-2"):
+        """{    
+            "Sloc": "This is a test method for the claim_codex functionality."
+        }
+        """
         with mock.patch.dict(os.environ, {"LOOM_RUNNER_SLOTS": slot}):
             self.heartbeat(slot)
             self.fake.add(12, lane=slot, body=self.MEDIUM)
             self.run_pass()
 
     def test_a_private_ticket_labeled_for_codex_slot_is_not_briefed_there(self):
+        """{
+          "private": "Run one private ticket in a codex slot",
+          "purpose": "verify that the ticket is not listed for that slot",
+          "steps": [
+            "Mark the fake ticket as private",
+            "Claim codex-2",
+            "Assert the codex-2 listing is empty",
+            "Assert lane:codex-2 is not in the fake names",
+            "Assert loom:running is not in the fake names",
+            "Assert loom:queued is in the fake names"
+          ]
+        }
+        """
         self.fake.private = True
         self.claim_codex("codex-2")
         self.assertEqual(self.listing("codex-2"), [])
@@ -17627,12 +17645,14 @@ class RunnerSlotCodexTest(Base):
         self.assertIn("loom:queued", names)
 
     def test_a_public_ticket_labeled_for_codex_slot_is_claimed_there(self):
+        """{"source_code_insights": ["method parameters: self"]}"""
         self.fake.private = False
         self.claim_codex("codex-2")
         self.assertEqual(len(self.listing("codex-2")), 1)
         self.assertIn("lane:codex-2", self.fake.names(12))
 
     def test_runner_slots_includes_codex_slots(self):
+        """{ "path": "Your path must be a string or an instance of os.PathLike." }"""
         with mock.patch.dict(os.environ, {"LOOM_RUNNER_SLOTS": "codex-2 codex-5 codex-8"}):
             from bus import runners
             slots = runners.runner_slots()
