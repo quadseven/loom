@@ -718,7 +718,18 @@ rest to Muse (docs/MUSE.md). The lane machine runs with `all` (decision
 0002): every brain that takes a tick takes every stage under the one lock
 (docs/BRAIN.md, Shared brain duty), and the defer and done markers keep them
 from repeating each other's work.
-Its prompt tells the brain to brief only under an open epic
+
+Before the agent starts, the tick runs the Step 0 direct-thread read
+(`buzz messages thread`, docs/MUSE.md) itself. It runs `LOOM_BUZZ_BIN` when
+set (an absolute path, whose folder also goes first on the agent's `PATH`),
+else the first `buzz` on `PATH`, which includes `~/.local/bin`,
+`/opt/homebrew/bin` and `/usr/local/bin`. To fix
+`buzz: command not found`, install the buzz CLI into one of those folders, or
+set `LOOM_BUZZ_BIN` to its path and rerun `lanes/mac/install.sh` so the plist
+carries it. When the read fails, the prompt names the exact command and error
+once and tells the agent not to run it again that tick (loom#3798).
+
+The tick's prompt tells the brain to brief only under an open epic
 (`bus.brain brief --epic E`), to propose a new epic within the cap of 6 open
 epics per goal (`bus.brain epic`), to chart a wayfinder map for an epic whose
 route is unclear, to resolve research and task tickets alone, and to batch
