@@ -21,10 +21,12 @@ def reply(body):
 
 OTHER_REPO = "example-owner/other-repo"  # leak-guard-allow: the case under test
 ANOTHER_REPO = "example-owner/another-repo"  # leak-guard-allow: the case under test
+STATUS_REPO = "example-owner/status-repo"
 
 
 class OtherRepoRefsTransport:
     def __init__(self):
+        self.calls = []
         self.pull = {"number": 6, "title": "Build fix", "state": "open", "draft": False,
                      "user": {"login": AUTHORS[0]},
                      # Two Refs lines naming tickets in two different repos.
@@ -34,6 +36,7 @@ class OtherRepoRefsTransport:
 
     def __call__(self, method, url, headers, body):
         path = urlsplit(url).path
+        self.calls.append((method, path))
         if method == "GET" and path == "/repos/%s/issues" % REPO:
             return reply([])
         if method == "GET" and path == "/repos/%s/pulls" % REPO:
@@ -54,10 +57,13 @@ class OtherRepoRefsStatusTest(unittest.TestCase):
     def test_status_lists_a_two_repo_refs_pull_as_blocked(self):
         transport = OtherRepoRefsTransport()
         report = brain.status(
-            GitHub("token", transport=transport), [REPO], REPO,
+            GitHub("token", transport=transport), [REPO, STATUS_REPO], REPO,
             env={"LOOM_BRIEF_AUTHORS": AUTHORS[0]}, authors=AUTHORS[:1])
-        section = report.split("### Pull requests", 1)[1].split("\n###", 1)[0]
+        repo_section = report.split("## %s" % REPO, 1)[1].split("\n## %s" % STATUS_REPO, 1)[0]
+        section = repo_section.split("### Pull requests", 1)[1].split("\n###", 1)[0]
         self.assertIn("- #6 Build fix - blocked: ticket references span multiple repositories", section)
+        self.assertIn("## %s" % STATUS_REPO, report)
+        self.assertIn(("GET", "/repos/%s/issues" % STATUS_REPO), transport.calls)
         self.assertTrue(brain._loom_head_ok(
             REPO, transport.pull, {}, {"LOOM_BRIEF_AUTHORS": AUTHORS[0]}))
 
