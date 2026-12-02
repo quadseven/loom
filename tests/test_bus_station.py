@@ -18063,3 +18063,15 @@ class BusinessDigestTest(Base):
         self.runner(now=sunday).business_digest()
         self.assertEqual([], self.fake.digest_issues)
 
+    def test_business_digest_spend_counts_only_current_week(self):
+        self.fixture()
+        spend_file = os.path.join(self.settings.home, spend.REPORT_PATH)
+        os.makedirs(os.path.dirname(spend_file), exist_ok=True)
+        last_week = datetime(2030, 5, 5, 23, 0, 0, tzinfo=timezone.utc).timestamp()
+        this_week = datetime(2030, 5, 6, 8, 0, 0, tzinfo=timezone.utc).timestamp()
+        with open(spend_file, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"at": int(last_week), "slot": "anthropic-1", "cost_usd": 42.0}) + "\n")
+            fh.write(json.dumps({"at": int(this_week), "slot": "anthropic-1", "cost_usd": 7.5}) + "\n")
+        self.runner().business_digest()
+        self.assertIn("Weekly cap: $100.00; spent this week: $7.50.", self.digest_body())
+

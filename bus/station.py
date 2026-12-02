@@ -12603,7 +12603,7 @@ class Station:
         out += self._business_open_disagreements(repo)
         out += self._business_fact_check_failures(repo)
         out += self._business_sources_dead(repo)
-        out += self._business_spend_cap(repo)
+        out += self._business_spend_cap(since)
         out += self._business_next_epic_questions(repo)
         return "\n".join(out).rstrip() + "\n"
 
@@ -12692,10 +12692,10 @@ class Station:
         lines.append("")
         return lines
 
-    def _business_spend_cap(self, repo: str) -> List[str]:
+    def _business_spend_cap(self, since: float) -> List[str]:
         lines = ["## Spend against the weekly cap", ""]
         cap = self.s.business_weekly_usd
-        summary = spend.summarize(self.s.home, self.s.anthropic, self.now)
+        summary = spend.summarize(self.s.home, spend.Budget(usd=cap, since=since), self.now)
         if cap is None:
             lines.append("- No weekly spend cap set (LOOM_BUSINESS_WEEKLY_USD).")
         else:
