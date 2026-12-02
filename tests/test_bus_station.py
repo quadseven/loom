@@ -3413,6 +3413,38 @@ class BudgetTest(Base):
         # with a personal token.
         self.assertEqual(set(sent), {("GET", "app"), ("POST", "access_tokens")})
 
+    def test_station_lists_issues_after_the_configured_app_key_file_is_restored(self):
+        key_file = Path(self.home) / "app-key.pem"
+        app = github_module.app_auth_from_env({
+            "LOOM_GITHUB_APP_ID": "1", "LOOM_GITHUB_APP_INSTALLATION_ID": "2",
+            "LOOM_GITHUB_APP_KEY_FILE": str(key_file),
+        })
+
+        def transport(method, url, headers, body):
+            if method == "POST" and url.endswith("/access_tokens"):
+                return reply(201, {"token": "fake-installation-token",
+                                   "expires_at": "2099-01-01T00:00:00Z"})
+            if method == "GET" and url.endswith("/app"):
+                return reply(200, {"slug": "example-app"})
+            self.assertEqual(headers["Authorization"], "Bearer fake-installation-token")
+            return self.fake(method, url, headers, body)
+
+        gh = GitHub(app, transport=transport)
+        with mock.patch.object(app, "_sign", return_value=b"signature"):
+            _, failed_log = self.passes(gh=gh)
+            self.assertIn(
+                "could not list %s: could not read the GitHub App private key: "
+                "key file read failed (errno 2). Check that LOOM_GITHUB_APP_KEY_FILE "
+                "points to an existing file" % REPO, failed_log)
+            self.assertNotIn(str(key_file), failed_log)
+            self.assertEqual(self.gets("loom:briefed"), [])
+
+            key_file.write_text("fake-key-material", encoding="ascii")
+            _, recovered_log = self.passes(gh=gh)
+
+        self.assertTrue(self.gets("loom:briefed"))
+        self.assertRegex(recovered_log, r"requests: .*issues list [1-9]")
+
     def test_an_idle_repo_is_scanned_once_per_ten_minutes(self):
         start = time.time()
         self.passes(now=start)
