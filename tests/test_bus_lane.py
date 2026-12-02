@@ -383,12 +383,20 @@ class CommitMessageGuardTest(unittest.TestCase):
     def test_a_clean_range_pushes_as_before(self):
         self.commit("An ordinary change", "one.txt")
         gh = GuardedGitHub(self.dir, {})
-        self.assertEqual(self.push(gh), gh.refs[EXACT])
+        self.assertEqual(self.push(gh), self._git("rev-parse", "HEAD"))
+
+    def test_ordinary_text_that_resembles_a_hit_pushes(self):
+        # A reference to this repo, one to a public repo, and words that only
+        # contain the deny-listed one are all left alone.
+        other = "example/other"  # leak-guard-allow: fixture repo
+        self.commit("Refs %s#7 and %s#8; the zorblatts | x" % (REPO, other), "one.txt")
+        gh = GuardedGitHub(self.dir, {})
+        self.assertEqual(self.push(gh), self._git("rev-parse", "HEAD"))
 
     def test_a_private_target_is_not_scanned(self):
         self.commit("Rename the zorblatt path", "one.txt")
         gh = GuardedGitHub(self.dir, {}, target_private=True)
-        self.assertEqual(self.push(gh), gh.refs[EXACT])
+        self.assertEqual(self.push(gh), self._git("rev-parse", "HEAD"))
 
     def test_unknown_target_visibility_refuses(self):
         self.commit("An ordinary change", "one.txt")
