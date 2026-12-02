@@ -1296,7 +1296,7 @@ def _pull_request_line(gh: GitHub, repo: str, pr: Dict[str, Any],
     line = _status_pr_line(gh, repo, pr, node, bot, check)
     try:
         ticket = _ticket_association(repo, pr)
-    except ValueError as err:
+    except InvalidTicketAssociation as err:
         ticket = None
         line = _add_blocker(line, str(err))
     line = _docs_criterion_override(gh, repo, ticket, line)
@@ -1456,7 +1456,7 @@ def _merge_refusals(gh: GitHub, repo: str, pr: Dict[str, Any],
     elif tier != merge_tier.REVERT:
         # merge refuses an auto tier unless the review check succeeded on the
         # head (a neutral run is not enough), so status says so too.
-        check = review_check_name()
+        check = review_check_name(repo=repo)
         if _node_review_check(node, check) is False:
             found.append("review check %s not success on head" % check)
     refusal = _repo_cap_refusal(gh, repo, caps, now)
@@ -1711,6 +1711,12 @@ def _repo_section(gh: GitHub, repo: str, now: datetime, bot: str,
 VERIFY_DUE_HEADING = "### Verify due"
 VERIFY_RESUME_MAX = 5
 VERIFY_DUTY_AFTER = timedelta(hours=23)
+EVIDENCE_URL_ENV = "LOOM_EVIDENCE_URL"
+EVIDENCE_TOKEN_ENV = "LOOM_EVIDENCE_TOKEN"  # noqa: S105 -- env var name, not a credential
+_VERIFY_EVIDENCE_RE = re.compile(r"\b(?:logs?|station\.log|sql:)\b", re.I)
+_VERIFY_STEP_WINDOW_RE = re.compile(
+    r"\bstep\s+[\w.-]+\b.*\b(?:every|within|during|over)\s+\d+\s*-?\s*"
+    r"(?:minutes?|hours?|days?)\s+(?:window|period)\b", re.I)
 SENSITIVE_RESUME_MAX = 5
 _LIVE_LINE = re.compile(r"^[ \t]*(?:[-*][ \t]*)?(?:\[[ xX]\][ \t]*)?(Live\b.*?)[ \t]*$", re.M)
 
@@ -2135,7 +2141,6 @@ def _status_pass(gh: GitHub, repos: List[str], lanes_repo: str, env: Dict[str, s
     reads = issue_reads.once(gh)
     out: List[str] = []
     _say(out, emit, ["# Loom status", "", trusted_line(authors)])
-    check = review_check_name(env)
     caps: Dict[str, str] = {}
     # The fleet hold logins merge reads (hold_logins), from this env (loom#2393).
     hold = hold_logins(env)
@@ -2148,7 +2153,8 @@ def _status_pass(gh: GitHub, repos: List[str], lanes_repo: str, env: Dict[str, s
     waiting: Dict[str, Dict[str, Any]] = {}
     late: List[str] = []
     for repo, done, value in per_repo.each(
-            order, lambda r: _status_read(reads, r, now, bot, authors, check, caps, hold, stop),
+            order, lambda r: _status_read(reads, r, now, bot, authors, review_check_name(env, r),
+                                     caps, hold, stop),
             seconds, READ_WORKERS, clock=lambda: _clock(), until=stop):
         kind, lines = _status_outcome(repo, done, value, seconds)
         if kind == "late":
@@ -5288,17 +5294,17 @@ def onboard(gh: GitHub, repo: str, review_check: Optional[str] = None,
             env: Optional[Dict[str, str]] = None,
             operator: Optional[str] = None) -> List[str]:
     """Make a repo ready for Loom: the labels, one backlog goal home, a check
-    that the review check runs there, and the LOOM_REPOS value with the repo
-    in it. The backlog home carries loom:goal and loom:backlog; one opened
+    that the review check runs there, the LOOM_REPOS value with the repo
+    in it, and the LOOM_REVIEW_CHECKS value naming `review_check` for the
+    repo when it is not the global review check. The backlog home carries loom:goal and loom:backlog; one opened
     before that label existed gets it. A new one names `operator` on an
     Operator: line (see _backlog_home). A second run changes nothing.
     Returns the lines to print."""
-    from . import factory, labels  # factory imports this module
+    from . import labels
     env = os.environ if env is None else env
     if operator is not None and not tickets._OPERATOR_RE.match("Operator: " + operator):
         raise ValueError("--operator %r is not a GitHub login" % operator)
-    check = (review_check or env.get("LOOM_REVIEW_CHECK", "").strip()
-             or factory.DEFAULT_REVIEW_CHECK)
+    check = review_check or review_check_name(env, repo)
     info = gh.rest("GET", "/repos/%s" % repo).data or {}
     lines = ["%s is %s" % (repo, "private: its briefs never go to lanes that train on prompts"
                            if info.get("private") else "public")]
@@ -5312,7 +5318,19 @@ def onboard(gh: GitHub, repo: str, review_check: Optional[str] = None,
     if repo not in repos:
         repos.append(repo)
     lines.append('LOOM_REPOS="%s"' % " ".join(repos))
+    if check != review_check_name(env):
+        lines.append(_review_checks_line(repo, check, env))
     return lines
+
+
+def _review_checks_line(repo: str, check: str, env: Dict[str, str]) -> str:
+    """The LOOM_REVIEW_CHECKS value that names `check` for `repo`, keeping
+    the other repos' entries already set. A space in a name is written as
+    an underscore, as review_checks reads it."""
+    words = [w for w in env.get("LOOM_REVIEW_CHECKS", "").split()
+             if w.partition("=")[0].lower() != repo.lower()]
+    words.append("%s=%s" % (repo, "_".join(check.split())))
+    return 'LOOM_REVIEW_CHECKS="%s"' % " ".join(words)
 
 
 def _check_move_args(state: str, lane: Optional[str], note: Optional[str],
@@ -6184,7 +6202,7 @@ def merge(gh: GitHub, repo: str, number: int,
             from . import factory
             bot = ((os.environ if env is None else env).get("LOOM_REVIEW_BOT", "").strip()
                    or factory.DEFAULT_REVIEW_BOT)
-            _validate_sensitive_merge(gh, repo, details, bot, review_check_name(env))
+            _validate_sensitive_merge(gh, repo, details, bot, review_check_name(env, repo))
         association, issue = _validated_ticket(gh, repo, number, pr, ticket, "pr")
         owner = owned_elsewhere(issue, env)
         if owner is not None:
@@ -6581,7 +6599,7 @@ def _refuse_risk_tier(gh: GitHub, repo: str, number: int, pr: Dict[str, Any],
             asked = "" if outcome in ("asked", "already") else " (%s)" % outcome
         raise ValueError("held for the operator: %s%s" % (reason, asked))
     sha = str(details.get("headRefOid") or (pr.get("head") or {}).get("sha") or "")
-    check = review_check_name(env)
+    check = review_check_name(env, repo)
     if not sha or not _review_check_passed(gh, repo, sha, check):
         raise ValueError("a %s change merges on its own only when the review check %s "
                          "succeeded on its head commit" % (tier, check))
@@ -6701,7 +6719,7 @@ def _fix_cancellation(gh: GitHub, repo: str, number: int, comments: List[Any],
     if not _checks_green(details):
         return None
     sha = str(details.get("headRefOid") or "")
-    check = review_check_name(env)
+    check = review_check_name(env, repo)
     if not sha or not _review_check_passed(gh, repo, sha, check):
         return None
     found = _fix_round(body)
@@ -7028,12 +7046,30 @@ def _validate_sensitive_merge(gh: GitHub, repo: str, details: Dict[str, Any],
                          "on its head commit")
 
 
-def review_check_name(env: Optional[Dict[str, str]] = None) -> str:
-    """The check run that must have run on a head before it lands: the
-    operator's named review check, `LOOM_REVIEW_CHECK` (factory default)."""
+def review_checks(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """The per-repo review check names, `LOOM_REVIEW_CHECKS`: space separated
+    `OWNER/REPO=Check_name` words, underscores read as spaces. A word with no
+    `=`, no repo or no name is skipped."""
+    raw = (os.environ if env is None else env).get("LOOM_REVIEW_CHECKS", "")
+    found: Dict[str, str] = {}
+    for word in raw.split():
+        repo, _, name = word.partition("=")
+        name = " ".join(name.replace("_", " ").split())
+        if repo and name:
+            found[repo.lower()] = name
+    return found
+
+
+def review_check_name(env: Optional[Dict[str, str]] = None, repo: str = "") -> str:
+    """The check run that must have run on a head of `repo` before it lands:
+    the repo's own check from `LOOM_REVIEW_CHECKS`, else the operator's
+    global review check, `LOOM_REVIEW_CHECK` (factory default). An empty
+    `repo` reads the global one. `env` defaults to the process
+    environment."""
     from . import factory  # factory imports this module
+    own = review_checks(env).get(repo.lower()) if repo else None
     raw = (os.environ if env is None else env).get("LOOM_REVIEW_CHECK", "")
-    return raw.strip() or factory.DEFAULT_REVIEW_CHECK
+    return own or raw.strip() or factory.DEFAULT_REVIEW_CHECK
 
 
 def _pr_author(pr: Dict[str, Any]) -> str:
@@ -7108,7 +7144,7 @@ def _validate_adopt_pr(gh: GitHub, repo: str, pr: Dict[str, Any],
     # loom#509). A logic, sensitive or unlabeled pull request needs success:
     # an operator's or brain's ticketless pull request carries no class label.
     if not sha or not _review_check_passed(
-            gh, repo, sha, review_check_name(env),
+            gh, repo, sha, review_check_name(env, repo),
             allow_neutral=change_class.class_of(pr) in ("docs", "tests")):
         raise ValueError("the review check has not passed on the head commit")
 
@@ -7795,7 +7831,11 @@ _BARE_TICKET_REF = re.compile(r"^Refs #([0-9]+)[ \t]*$", re.M)
 _BRANCH_TICKET = re.compile(r"^loom/([0-9]+)(?:-[A-Za-z0-9._/-]+)?$")
 
 
-class OtherRepoTicket(ValueError):
+class InvalidTicketAssociation(ValueError):
+    """The pull request's ticket references cannot identify one local ticket."""
+
+
+class OtherRepoTicket(InvalidTicketAssociation):
     """The pull request's ticket references span or name another repository."""
 
 
@@ -7812,7 +7852,7 @@ def _ticket_association(repo: str, pr: Dict[str, Any]) -> Optional[Tuple[str, in
         refs = {(repo, int(match.group(1)))
                 for match in _BARE_TICKET_REF.finditer(str(pr.get("body") or ""))}
     if len(refs) > 1:
-        raise ValueError("pull request has conflicting ticket references")
+        raise InvalidTicketAssociation("pull request has conflicting ticket references")
     if not refs:
         return None
     association = next(iter(refs))
@@ -8761,37 +8801,70 @@ def _verify_due_in(gh: GitHub, repo: str, now: datetime
     return [(at, repo, issue) for at, issue in verify_due(gh, repo, tickets, now)]
 
 
+def _verify_resume_criterion(criteria: str, overdue: bool,
+                             evidence_access: bool) -> Tuple[str, str]:
+    """Classify a verify handoff and select the criterion text to show."""
+    live = [text for kind, text in criteria_gate.needing_evidence(criteria)
+            if kind == criteria_gate.LIVE]
+    if not evidence_access:
+        endpoint_live = [text for text in live if _verify_needs_evidence_endpoint(text)]
+        if endpoint_live:
+            live = [text for text in live if text not in endpoint_live]
+            if not live:
+                return "skipped", endpoint_live[0]
+    if live and overdue and not criteria_gate.open_operator_criteria(criteria):
+        return "urgent", " ".join(live)
+    return "ordinary", live[0] if live else live_criterion(criteria)
+
+
 def _verify_resume_lines(gh: GitHub, repos: Sequence[str], now: datetime,
-                         due: Optional[List[Tuple[datetime, str, Dict[str, Any]]]] = None
+                         due: Optional[List[Tuple[datetime, str, Dict[str, Any]]]] = None,
+                         env: Optional[Dict[str, str]] = None
                          ) -> List[str]:
     """Hand unclaimed live gaps to the acting brain before a day passes,
-    then fill the ordinary verify slots oldest ship first."""
+    then fill the ordinary verify slots oldest ship first. Criteria that need
+    the evidence endpoint are handed only to a brain with both client settings."""
     if due is None:
         due = [item for repo in repos for item in _verify_due_in(gh, repo, now)]
     due = list(due)
     due.sort(key=lambda x: (x[0], x[1], int(x[2]["number"])))
-    urgent, ordinary = [], []
+    evidence_access = _evidence_endpoint_available(env)
+    items = {"urgent": [], "ordinary": [], "skipped": []}
     for shipped, repo, issue in due:
         labels = _labels(issue)
         if issue.get("assignees") or any(n.lower().startswith(stale_claims.CLAIM_PREFIX) for n in labels):
             continue
         criteria = str(issue.get("body") or "")
-        live = [text for kind, text in criteria_gate.needing_evidence(criteria)
-                if kind == criteria_gate.LIVE]
-        if (live and now - shipped >= VERIFY_DUTY_AFTER
-                and not criteria_gate.open_operator_criteria(criteria)):
-            urgent.append((shipped, repo, issue, " ".join(live)))
-        else:
-            ordinary.append((shipped, repo, issue, live_criterion(criteria)))
-    out = ["", "## Verify due"]
-    if urgent:
+        kind, criterion = _verify_resume_criterion(
+            criteria, now - shipped >= VERIFY_DUTY_AFTER, evidence_access)
+        items[kind].append((shipped, repo, issue, criterion))
+    out = []
+    if items["urgent"]:
         out.append("The brain holding the lock owns the live evidence hand-out. "
                    "Read logs, the running system, or code and record what you observed "
                    "or what evidence is missing on each ticket.")
-    for shipped, repo, issue, criterion in urgent + ordinary[:VERIFY_RESUME_MAX]:
+    for shipped, repo, issue, criterion in items["urgent"] + items["ordinary"][:VERIFY_RESUME_MAX]:
         out.append("- resume verify %s#%s shipped %s ago: %s" % (
             repo, issue["number"], _since(shipped, now), _one_line(criterion, 240)))
-    return out if urgent or ordinary else out + ["- none"]
+    for _, repo, issue, criterion in items["skipped"]:
+        out.append("- skip verify %s#%s: %s needs the evidence endpoint, but this brain "
+                   "has no evidence endpoint; "
+                   "leave it for a brain with evidence access" % (
+                       repo, issue["number"], _one_line(criterion, 160)))
+    return ["", "## Verify due"] + (out or ["- none"])
+
+
+def _evidence_endpoint_available(env: Optional[Dict[str, str]]) -> bool:
+    """Whether this brain has both the read-only endpoint URL and bearer."""
+    env = env or {}
+    return bool(env.get(EVIDENCE_URL_ENV, "").strip()
+                and env.get(EVIDENCE_TOKEN_ENV, "").strip())
+
+
+def _verify_needs_evidence_endpoint(criterion: str) -> bool:
+    """Whether a Live criterion describes a read served by the evidence API."""
+    return bool(_VERIFY_EVIDENCE_RE.search(criterion)
+                or _VERIFY_STEP_WINDOW_RE.search(criterion))
 
 
 def _audit_resume_lines(gh: GitHub, repos: Sequence[str], now: datetime,
@@ -8872,8 +8945,8 @@ def _sensitive_resume_lines(gh: GitHub, repos: Sequence[str], now: datetime,
     """Ready sensitive PRs needing brain attention (or the `ready` already
     read for `repos`), oldest first."""
     if ready is None:
-        check = review_check_name(env)
-        ready = [item for repo in repos for item in _ready_sensitive_in(gh, repo, now, check)]
+        ready = [item for repo in repos
+                 for item in _ready_sensitive_in(gh, repo, now, review_check_name(env, repo))]
     ready = list(ready)
     ready.sort(key=lambda item: (item["created"], item["repo"], int(item["pr"]["number"])))
     out = ["", "## Sensitive pull requests (up to %d, oldest first)" % SENSITIVE_RESUME_MAX]
@@ -9121,7 +9194,7 @@ def _resume_pass(gh: GitHub, repos: List[str], holder: str, authors: Sequence[st
     _tail_seconds)."""
     reads = issue_reads.once(gh)
     out: List[str] = []
-    check, trusted = review_check_name(env), trusted_authors(env)
+    trusted = trusted_authors(env)
     shared = _ResumePass()
     _say(out, emit, ["# Resume for %s" % holder, "", trusted_line(authors)])
     goals: List[GoalJournals] = []
@@ -9133,7 +9206,8 @@ def _resume_pass(gh: GitHub, repos: List[str], holder: str, authors: Sequence[st
 
     def gather(repo: str) -> Tuple[Any, ...]:
         _progress("resume: reading %s (requests: %d)" % (repo, getattr(gh, "requests", 0)))
-        return _resume_one(reads, repo, authors, shared, now, check, trusted, stop)
+        return _resume_one(reads, repo, authors, shared, now, review_check_name(env, repo),
+                           trusted, stop)
 
     # The lightest repos are read first, as status reads them (lightest_first):
     # in the order given, the heaviest repos shared the link from the start,
@@ -9252,7 +9326,7 @@ def _resume_tail(gh: GitHub, repos: Sequence[str], read: Dict[str, Dict[str, Any
         return [x for r in repos for x in read[r][key]]
     return (_sensitive_resume_lines(gh, repos, now, env, joined("sensitive"))
             + _finished_epic_resume_lines(gh, [], joined("epics"))
-            + _verify_resume_lines(gh, repos, now, joined("verify"))
+            + _verify_resume_lines(gh, repos, now, joined("verify"), env)
             + _audit_resume_lines(gh, repos, now, env, joined("audit")))
 
 
@@ -9646,7 +9720,7 @@ def _nothing_to_fix(gh: GitHub, repo: str, pr: int,
             or author not in {a.lower() for a in trusted_authors(env)}):
         return None
     sha = str(details.get("headRefOid") or "")
-    check = review_check_name()
+    check = review_check_name(env, repo)
     from . import factory
     bot = (env if env is not None else os.environ).get("LOOM_REVIEW_BOT", "").strip() \
         or factory.DEFAULT_REVIEW_BOT
@@ -10152,7 +10226,8 @@ def _cmd_resume(gh: GitHub, args: argparse.Namespace) -> int:
     _print_clock(gh, _repo(args.lock_repo))
     missed: List[str] = []
     resume(gh, _repos(args.repos), args.holder, _repo(args.lock_repo),
-           emit=_flushed, budget=args.repo_budget, deadline=args.deadline, missed=missed)
+           env=dict(os.environ), emit=_flushed, budget=args.repo_budget,
+           deadline=args.deadline, missed=missed)
     if not missed:
         return 0
     print("resume partial: not read this run: %s" % " ".join(missed), file=sys.stderr)

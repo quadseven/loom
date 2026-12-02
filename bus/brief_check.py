@@ -49,6 +49,13 @@ Before the station hands a ticket to a lane (`check`), it reads:
   failure. Writing criteria is the brain's rewrite work, so the ticket
   goes back the same way a health ticket does. An answer ticket opens no
   pull request and is exempt, as at the runner.
+- kind: a ticket carrying a `Kind:` header (a ticket of a kind, so
+  `kind:research`, `kind:study`, `kind:memo`, `kind:outreach` or
+  `kind:plan`) must carry that kind's required sections (`kind_required_sections`,
+  docs/BUSINESS-MODE.md's Ticket kinds table). Every section must be present
+  and non-empty, except a memo's Owner decision, which the owner fills in
+  after review: the section must be present but empty. A kind ticket
+  missing its required sections goes back the same way.
 - test: a build ticket that reached the board without the brief command
   or the rewrite (it carries no `TEST_MARKER`), was created at or after
   `TEST_RULE_SINCE`, and names no test in an acceptance box gets no lane
@@ -83,6 +90,7 @@ HEALTH = "health"
 CRITERIA = "criteria"
 AREA = "area"
 SPLIT = "split"
+KIND = "kind"
 AREA_PREFIX = "area:"
 
 ASK_MARKER_RE = re.compile(r"<!-- loom:stale-brief (\S+) -->")
@@ -254,6 +262,58 @@ def criteria_verdict(body: str) -> Optional[Verdict]:
     return Verdict(CRITERIA, "criteria-" + stamp,
                    "its body names no acceptance criteria, so no criterion can be "
                    "restated as the check that proves it")
+
+
+def _has_section(body: str, title: str) -> bool:
+    return any(line.startswith("## ")
+               and line[3:].strip().lower() == title.lower()
+               for line in (body or "").replace("\r", "").split("\n"))
+
+
+KIND_REQUIRED_SECTIONS = {
+    "research": ("Summary", "Question and scope", "Findings", "Estimates and assumptions",
+                 "Confidence", "Not verified", "Sources", "Next questions"),
+    "study": ("Summary", "Subject and why it matters", "Offer, positioning and pricing",
+              "Channels and messaging", "Strengths and gaps against us",
+              "Confidence", "Not verified", "Sources"),
+    "memo": ("Decision needed", "Options", "Criteria", "Evidence per option",
+             "Recommendation", "Risks", "Disagreements", "Not verified", "Sources"),
+    "outreach": ("Why this recipient", "Message", "What we ask for",
+                 "Facts used in the message", "Notes for the sender",
+                 "Follow-up plan", "Not verified"),
+    "plan": ("Goal and metric", "Audience", "Channels and tactics", "Budget",
+             "Timeline", "Risks", "Assumptions to test", "What we will not do",
+             "Sources", "Not verified"),
+}
+
+
+def kind_required_sections(body: str) -> Optional[Verdict]:
+    """Why a kind ticket with required sections missing gets no lane, or None.
+
+    A ticket with no Kind: header passes through (no change to existing
+    behavior). Every section in docs/BUSINESS-MODE.md's Ticket kinds table
+    must be present and non-empty. A memo's Owner decision is the exception:
+    the owner fills it in after review, so the section must be present but
+    empty; a memo carrying an owner decision is held, because the owner's
+    word is not the author's.
+    """
+    kind = tickets.kind_of(body)
+    if kind is None:
+        return None
+
+    stamp = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
+    missing = [name for name in KIND_REQUIRED_SECTIONS.get(kind, ())
+               if not _has_section(body, name) or not _section(body, name).strip()]
+    if kind == "memo" and not _has_section(body, "Owner decision"):
+        missing.append("Owner decision")
+    if missing:
+        return Verdict(KIND, "kind-" + stamp,
+                       "%s ticket missing required sections: %s" % (kind, ", ".join(missing)))
+    if kind == "memo" and _section(body, "Owner decision").strip():
+        return Verdict(KIND, "kind-" + stamp + "-owner",
+                       "memo ticket carries an owner decision; the section must be "
+                       "empty and the owner fills it in after review")
+    return None
 
 
 def live_only_hold(body: str) -> str:
@@ -959,6 +1019,9 @@ def check(gh: Any, repo: str, issue: Mapping[str, Any], comments: Sequence[Mappi
     health = health_verdict(body)
     if health is not None:
         return health
+    kind = kind_required_sections(body)
+    if kind is not None:
+        return kind
     # The stale reads come before the criteria hold: a ticket whose work an
     # operator answered, a source shipped, or a twin already built surfaces
     # that verdict and its evidence, and the criteria park still waits for every
