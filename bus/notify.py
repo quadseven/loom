@@ -19,6 +19,7 @@ any direct post to an issue's comments outside this module and its allowlist.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -134,18 +135,22 @@ def post(gh: Any, repo: str, number: Any, body: str, kind: str) -> Any:
         raise UnknownKind("%r is not a comment kind (%s); a routine event is a status "
                           "event, see bus/notify.py" % (kind, ", ".join(sorted(KINDS))))
     check_visible(body, "a %s comment on %s#%s" % (kind, repo, number))
+    path = "/repos/%s/issues/%d/comments" % (repo, int(number))
     ledger = ledger_path() if kind in REPEAT_KINDS else ""
+    if not ledger:
+        return gh.rest("POST", path, {"body": body})
     key = note_key(repo, int(number), body)
-    if ledger and posted_before(ledger, key):
-        # The same note is already on this issue: another copy only emails the
-        # operator again (one stop note went out 19 times in 16 hours, 2026-12-01).
-        print("notify: %s#%s already has this %s comment; not posting it again"
-              % (repo, number, kind), file=sys.stderr)
-        return Skipped()
-    resp = gh.rest("POST", "/repos/%s/issues/%d/comments" % (repo, int(number)),
-                   {"body": body})
-    if ledger:
-        remember(ledger, key)
+    # The lock spans the check, the POST and the record, so two passes that
+    # share LOOM_HOME cannot both find no record and both post.
+    with _ledger_lock(ledger):
+        if posted_before(ledger, key):
+            # The same note is already on this issue: another copy only emails the
+            # operator again (one stop note went out 19 times in 16 hours, 2026-12-01).
+            print("notify: %s#%s already has this %s comment; not posting it again"
+                  % (repo, number, kind), file=sys.stderr)
+            return Skipped()
+        resp = gh.rest("POST", path, {"body": body})
+        _append(ledger, key)
     return resp
 
 
@@ -198,27 +203,45 @@ def posted_before(path: str, key: str, now: float | None = None) -> bool:
     return False
 
 
-def remember(path: str, key: str, now: float | None = None) -> None:
-    """Record a posted note, keeping the newest LEDGER_LINES rows."""
+@contextlib.contextmanager
+def _ledger_lock(path: str):
+    """Hold an exclusive lock on the ledger; yields even if the lock cannot be made."""
+    lock = None
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        lock = open(path + ".lock", "a", encoding="utf-8")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    except OSError as err:
+        print("notify: could not lock the note ledger (%s)" % err, file=sys.stderr)
+    try:
+        yield
+    finally:
+        if lock is not None:
+            lock.close()
+
+
+def _append(path: str, key: str, now: float | None = None) -> None:
+    """Add one row under a lock the caller holds, keeping the newest LEDGER_LINES rows."""
     try:
         folder = os.path.dirname(path)
-        os.makedirs(folder, exist_ok=True)
-        # One writer at a time, each through its own temp file: two passes that
-        # share LOOM_HOME neither mix rows nor drop each other's.
-        with open(path + ".lock", "a", encoding="utf-8") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            rows = []
-            if os.path.exists(path):
-                with open(path, encoding="utf-8") as handle:
-                    rows = handle.readlines()[-(LEDGER_LINES - 1):]
-            rows.append(json.dumps({"key": key, "at": time.time() if now is None else now}) + "\n")
-            fd, tmp = tempfile.mkstemp(dir=folder, prefix=".notify-posted.")
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.writelines(rows)
-                os.replace(tmp, path)
-            except BaseException:
-                os.unlink(tmp)
-                raise
+        rows = []
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as handle:
+                rows = handle.readlines()[-(LEDGER_LINES - 1):]
+        rows.append(json.dumps({"key": key, "at": time.time() if now is None else now}) + "\n")
+        fd, tmp = tempfile.mkstemp(dir=folder, prefix=".notify-posted.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.writelines(rows)
+            os.replace(tmp, path)
+        except BaseException:
+            os.unlink(tmp)
+            raise
     except OSError as err:
         print("notify: could not record a posted note (%s)" % err, file=sys.stderr)
+
+
+def remember(path: str, key: str, now: float | None = None) -> None:
+    """Record a posted note under the ledger lock."""
+    with _ledger_lock(path):
+        _append(path, key, now)

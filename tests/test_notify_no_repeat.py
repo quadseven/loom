@@ -92,6 +92,17 @@ class NoRepeat(unittest.TestCase):
             self.assertTrue(notify.posted_before(path, k))
         self.assertEqual([n for n in os.listdir(self.home + "/state") if n.startswith(".notify-posted.")], [])
 
+    def test_concurrent_passes_post_one_note_once(self):
+        import threading
+        gh = FakeGitHub()
+        threads = [threading.Thread(target=notify.post, args=(gh, "example-owner/repo", 5, STOP, notify.NOTE))
+                   for _ in range(8)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        self.assertEqual(len(gh.posts), 1)
+
 
 class StopOnce(unittest.TestCase):
     def _station(self, names):
