@@ -567,6 +567,8 @@ class AppToken:
                 detail = "key file read failed"
                 if err.errno is not None:
                     detail += " (errno %d)" % err.errno
+                detail += (". Check that %s points to an existing file readable by the Loom "
+                           "process and that it can traverse the parent directories" % APP_KEY_FILE)
                 failure = "could not read the GitHub App private key: %s" % detail
             else:
                 failure = "could not read the GitHub App private key: %s" % secret_read_reason(err)
@@ -900,6 +902,33 @@ class GitHub:
             return [self._scrub_public_payload(item, target_repo, private_repos, deny_terms)
                     for item in value]
         return value
+
+    def guard_commit_messages(self, repo: str, commits: List[Tuple[str, str]]) -> None:
+        """Refuse a push whose commit messages hold what a public body may not
+        (loom#3847). A body is scrubbed; a commit message cannot be edited once
+        pushed, so a hit refuses. `commits` are (sha, message). The error names
+        the commit and the rule, never the text. Same reach and deny-list as
+        _guard_public_write: App-authored writes to a repo not known private."""
+        if self.app is None:
+            return
+        target_private = self._repo_is_private_for_post(repo)
+        if target_private is True:
+            return
+        if target_private is None:
+            raise GitHubError("refusing push: could not determine target repository visibility")
+        terms = self._deny_terms_for_public_post()
+        for sha, message in commits:
+            hidden = {ref.group("repo") for ref in _text._PUBLIC_ISSUE_REF.finditer(message)
+                      if ref.group("repo").lower() != repo.lower()
+                      and self._repo_is_private_for_post(ref.group("repo")) is not False}
+            if _text.scrub_public_body(message, repo, hidden, []) != message:
+                rule = "private repo reference or private host"
+            elif _text.scrub_public_body(message, repo, [], terms) != message:
+                rule = "deny-listed identifier"
+            else:
+                continue
+            raise GitHubError("refusing push: the message of commit %s holds a %s; "
+                              "reword it, nothing was pushed" % (sha[:12], rule))
 
     def _guard_public_write(self, method: str, path: str, body: Any) -> Any:
         """Guard every App-authored issue/PR body, comment and edit at the

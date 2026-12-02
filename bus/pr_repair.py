@@ -20,7 +20,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import bug_refs, hunt_plan, signature, text
@@ -609,6 +608,8 @@ def _gh_pr_view(repo: str, number: int) -> Dict[str, object]:
 
 
 def _gh_pr_edit(repo: str, number: int, title: str, body: str) -> None:
+    import tempfile
+
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False) as fh:
         fh.write(text.scrub_mentions(body))
         body_file = fh.name

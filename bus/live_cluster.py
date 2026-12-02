@@ -55,7 +55,6 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 NOTE = "live-cluster check could not run: "
@@ -331,24 +330,29 @@ def load_documents(text: str) -> List[object]:
 # --- What the change names. ------------------------------------------------
 
 
-@dataclass
 class Placement:
     """One pod template's node constraints."""
 
-    workload: str
-    selector: Dict[str, str]
-    terms: List[List[Tuple[str, str, List[str]]]]
-    tolerations: List[Dict[str, str]]
+    def __init__(self, workload: str, selector: Dict[str, str],
+                 terms: List[List[Tuple[str, str, List[str]]]],
+                 tolerations: List[Dict[str, str]]) -> None:
+        self.workload = workload
+        self.selector = selector
+        self.terms = terms
+        self.tolerations = tolerations
 
 
-@dataclass
 class Named:
     """What a change names that must exist live."""
 
-    placements: List[Placement] = field(default_factory=list)
-    params: Set[str] = field(default_factory=set)
-    hosts: Set[str] = field(default_factory=set)
-    notes: List[str] = field(default_factory=list)
+    def __init__(self, placements: Optional[List[Placement]] = None,
+                 params: Optional[Set[str]] = None,
+                 hosts: Optional[Set[str]] = None,
+                 notes: Optional[List[str]] = None) -> None:
+        self.placements = [] if placements is None else placements
+        self.params = set() if params is None else params
+        self.hosts = set() if hosts is None else hosts
+        self.notes = [] if notes is None else notes
 
 
 def _walk(node) -> Iterator[object]:
@@ -541,11 +545,11 @@ def added_lines(diff: str) -> Set[int]:
     return out
 
 
-@dataclass
 class Change:
     """The files a change touches, each with its text and added lines."""
 
-    files: Dict[str, Tuple[str, Set[int]]]
+    def __init__(self, files: Dict[str, Tuple[str, Set[int]]]) -> None:
+        self.files = files
 
     @classmethod
     def from_git(cls, tree: str, rev_range: str) -> "Change":
@@ -668,10 +672,10 @@ def _tool_reason(tool: str, code: int) -> str:
     return "%s exited %d" % (tool, code)
 
 
-@dataclass
 class Node:
-    labels: Dict[str, str]
-    taints: List[Dict[str, str]]
+    def __init__(self, labels: Dict[str, str], taints: List[Dict[str, str]]) -> None:
+        self.labels = labels
+        self.taints = taints
 
 
 def _ready(item: dict) -> bool:
@@ -837,11 +841,13 @@ def resolve_all(hosts: Iterable[str], resolver: Resolver) -> Tuple[List[str], in
 # --- The check. --------------------------------------------------------------
 
 
-@dataclass
 class Result:
-    misses: List[str] = field(default_factory=list)
-    notes: List[str] = field(default_factory=list)
-    checked: List[str] = field(default_factory=list)
+    def __init__(self, misses: Optional[List[str]] = None,
+                 notes: Optional[List[str]] = None,
+                 checked: Optional[List[str]] = None) -> None:
+        self.misses = [] if misses is None else misses
+        self.notes = [] if notes is None else notes
+        self.checked = [] if checked is None else checked
 
 
 def _check_nodes(named: Named, run: Runner, pod: bool, result: Result) -> None:

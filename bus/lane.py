@@ -250,6 +250,9 @@ def _rejection_reason(item: Any, lane: str) -> Optional[str]:
     # ticket they hold is not one this lane takes.
     if brief_check.hand_filed_verdict(item) is not None:
         return "no acceptance box names a test"
+    kind = brief_check.kind_required_sections(str(item.get("body") or ""))
+    if kind is not None:
+        return kind.reason
     split = brief_check.split_verdict(str(item.get("body") or ""))
     if split is not None:
         return split.reason
@@ -564,6 +567,9 @@ def push_branch(gh: GitHub, repo: str, number: int, branch: Optional[str] = None
         default = str(info.get("default_branch") or "main")
         base, exists = _git("merge-base", "HEAD", "origin/" + default), False
     commits = _git("rev-list", "--reverse", base + "..HEAD").splitlines()
+    guard = getattr(gh, "guard_commit_messages", None)
+    if guard is not None:  # the real client; every message before any upload
+        guard(repo, [(sha, _git("log", "-1", "--format=%B", sha)) for sha in commits])
     api_parent, local_parent = base, base
     for sha in commits:
         api_parent = _push_commit(gh, repo, sha, local_parent, api_parent, author=author)

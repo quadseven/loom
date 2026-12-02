@@ -15,11 +15,14 @@ class MixedGitHub(FakeGitHub):
                 "repo": SOURCE, "pins": [
                     {"path": "src/pins.env", "key": "MODULE_SHA"},
                     {"path": "src/module", "kind": "gitlink"},
-                    {"path": "src/drift.py", "kind": "dict_dev", "entry": "MODULE"}]}]}) + "\n```\n")
+                    {"path": "src/drift.py", "kind": "dict_dev", "entry": "MODULE"},
+                    {"path": "src/dev-ahead.json", "kind": "json_dev", "entry": "MODULE"}]}]}) + "\n```\n")
         self.base = {
             "src/pins.env": "MODULE_SHA=%s\nOTHER=keep\n" % OLD,
             "src/drift.py": 'DEV_AHEAD = {"MODULE": {"dev": "%s", "deployed_dev": "%s"}}\n'
-                            % (OLD, OLD)}
+                            % (OLD, OLD),
+            "src/dev-ahead.json": json.dumps(
+                {"MODULE": {"dev": OLD, "deployed_dev": OLD}}, indent=2) + "\n"}
         self.gitlink = OLD
 
     def rest(self, method, path, body=None, ok=()):
@@ -54,7 +57,15 @@ class MixedPinTest(unittest.TestCase):
         self.assertEqual(gh.branch["src/drift.py"],
                          'DEV_AHEAD = {"MODULE": {"dev": "%s", "deployed_dev": "%s"}}\n'
                          % (FIRST, OLD))
+        self.assertEqual(
+            gh.branch["src/dev-ahead.json"],
+            json.dumps({"MODULE": {"dev": FIRST, "deployed_dev": OLD}}, indent=2) + "\n",
+        )
         self.assertEqual(len(gh.pulls), 1)
+
+    def test_json_dev_rejects_invalid_json(self):
+        with self.assertRaises(ValueError):
+            roll_pin._replace_text("not json", {"kind": "json_dev", "entry": "MODULE"}, FIRST)
 
 
 if __name__ == "__main__":

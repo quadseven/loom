@@ -407,6 +407,20 @@ class FakeGitHub:
             self.created.append(data)
             self.digest_issues = [{"number": 900, "labels": [{"name": "loom:digest"}]}]
             return reply(201, {"number": 900})
+        if method == "POST" and rest == "issues" and data["labels"] == ["loom:business-digest"]:
+            self.created.append(data)
+            number = max(self.issues.keys(), default=0) + 1
+            made = {"number": number, "id": 1000 + number, "title": data["title"],
+                    "body": data["body"], "state": "open",
+                    "labels": [{"name": label} for label in data["labels"]],
+                    "user": {"login": "alice-example"},
+                    "html_url": "https://github.com/%s/issues/%d" % (REPO, number)}
+            self.issues[number] = made
+            self.events[number] = []
+            self.comments[number] = []
+            self.digest_issues = [{"number": number,
+                                   "labels": [{"name": "loom:business-digest"}]}]
+            return reply(201, made)
         if method == "POST" and rest == "issues":
             if (data.get("title") == "Add the repository validation contract"
                     or data.get("title", "").startswith(("Land or supersede #", "Epic: ",
@@ -492,7 +506,7 @@ class FakeGitHub:
             return reply(200, list(getattr(self, "epics", [])))
         if "loom:lanes" in query:
             return reply(200, self.lanes_issues)
-        if "loom:digest" in query:
+        if "loom:business-digest" in query or "loom:digest" in query:
             return reply(200, self.digest_issues)
         if "sort=created&direction=asc" in query and "page=" in query:
             # A field a test set on open_issues (assignees) holds; labels
@@ -3399,6 +3413,38 @@ class BudgetTest(Base):
         # with a personal token.
         self.assertEqual(set(sent), {("GET", "app"), ("POST", "access_tokens")})
 
+    def test_station_lists_issues_after_the_configured_app_key_file_is_restored(self):
+        key_file = Path(self.home) / "app-key.pem"
+        app = github_module.app_auth_from_env({
+            "LOOM_GITHUB_APP_ID": "1", "LOOM_GITHUB_APP_INSTALLATION_ID": "2",
+            "LOOM_GITHUB_APP_KEY_FILE": str(key_file),
+        })
+
+        def transport(method, url, headers, body):
+            if method == "POST" and url.endswith("/access_tokens"):
+                return reply(201, {"token": "fake-installation-token",
+                                   "expires_at": "2099-01-01T00:00:00Z"})
+            if method == "GET" and url.endswith("/app"):
+                return reply(200, {"slug": "example-app"})
+            self.assertEqual(headers["Authorization"], "Bearer fake-installation-token")
+            return self.fake(method, url, headers, body)
+
+        gh = GitHub(app, transport=transport)
+        with mock.patch.object(app, "_sign", return_value=b"signature"):
+            _, failed_log = self.passes(gh=gh)
+            self.assertIn(
+                "could not list %s: could not read the GitHub App private key: "
+                "key file read failed (errno 2). Check that LOOM_GITHUB_APP_KEY_FILE "
+                "points to an existing file" % REPO, failed_log)
+            self.assertNotIn(str(key_file), failed_log)
+            self.assertEqual(self.gets("loom:briefed"), [])
+
+            key_file.write_text("fake-key-material", encoding="ascii")
+            _, recovered_log = self.passes(gh=gh)
+
+        self.assertTrue(self.gets("loom:briefed"))
+        self.assertRegex(recovered_log, r"requests: .*issues list [1-9]")
+
     def test_an_idle_repo_is_scanned_once_per_ten_minutes(self):
         start = time.time()
         self.passes(now=start)
@@ -5844,6 +5890,20 @@ class ClaimTest(Base):
                 for _, text in status.parse(c["body"])]
         self.assertTrue(any("names no acceptance criteria" in text for text in said), said)
 
+    def test_a_ticket_whose_brief_lacks_a_kind_required_section_is_held_for_the_brain(self):
+        # loom#3069: the kind hold at the station's claim check: a memo
+        # ticket missing its required sections goes back to the queue with
+        # needs-brain instead of being claimed.
+        self.fake.add(12, body="Kind: memo\nDifficulty: medium\n\n## Why\nBecause.\n\n## Acceptance criteria\n- [ ] A test fails without the fix.\n")
+        self.run_pass()
+        self.assertEqual(self.listing(), [])
+        self.assertIn("loom:queued", self.fake.names(12))
+        self.assertIn("needs-brain", self.fake.names(12))
+        self.assertNotIn("loom:running", self.fake.names(12))
+        said = [text for c in self.fake.comments[12] if status.is_status(c["body"])
+                for _, text in status.parse(c["body"])]
+        self.assertTrue(any("required sections" in text for text in said), said)
+
     def test_a_two_platform_brief_at_claim_goes_back_to_the_queue_with_the_split_note(self):
         # loom#2929: the split hold (loom#1651) at the station's claim check.
         self.fake.add(12, body=("Difficulty: medium\n\n## Why\nThe tool is missing.\n\n"
@@ -6869,13 +6929,10 @@ class FixTest(Base):
         self.fake.add(12)
         self.comment(12, "Lane codex opened a pull request: https://example.com/pull/99")
         self.comment(12, FIX_BODY)
-        self.run_pass()
+        gh = self.run_pass()
         self.assertIn("Fix-PR: 99\n", self.claimed_brief("example-owner.example-repo-12"))
         os.remove(self.inbox("codex", "example-owner.example-repo-12.md"))
-        issue = self.fake.issues[12]
-        issue["labels"] = [x for x in issue["labels"] if x["name"] != "loom:running"] + [
-            {"name": "loom:briefed"}]
-        self.fake.version += 1
+        station.Station(gh, self.settings)._relabel(REPO, 12, "loom:briefed")
         self.run_pass()
         self.assertNotIn("Fix-PR", self.claimed_brief("example-owner.example-repo-12-r2"))
 
@@ -11122,6 +11179,59 @@ class SpendTest(Base):
         return station.Station(GitHub("token", transport=self.fake), self.settings,
                                now=self.NOW if now is None else now)
 
+    def spend_report(self, *rows):
+        return "".join(json.dumps(row) + "\n" for row in rows).encode()
+
+    def spend_row(self, **override):
+        row = {"at": 1000, "slot": "anthropic", "ticket": "t", "model": "claude-test",
+               "cost_usd": 1.5}
+        row.update(override)
+        return row
+
+    def imported(self):
+        return [(row["run_id"], row["at"], row["cost_usd"]) for row in spend.load(self.home)]
+
+    def test_a_pods_report_is_imported_once_even_when_the_station_replays_it(self):
+        data = self.spend_report(self.spend_row(), self.spend_row(at=2000, cost_usd=None))
+        spend.import_report(self.home, data, "anthropic", "t", "run-1")
+        spend.import_report(self.home, data, "anthropic", "t", "run-1")
+        # An unknown cost (None) is a valid row; each row carries the run id.
+        self.assertEqual(self.imported(), [("run-1", 1000, 1.5), ("run-1", 2000, None)])
+
+    def test_a_second_run_is_imported_beside_the_first(self):
+        spend.import_report(self.home, self.spend_report(self.spend_row()),
+                            "anthropic", "t", "run-1")
+        spend.import_report(self.home, self.spend_report(self.spend_row(at=2000)),
+                            "anthropic", "t", "run-2")
+        self.assertEqual(self.imported(), [("run-1", 1000, 1.5), ("run-2", 2000, 1.5)])
+
+    def test_an_empty_report_writes_nothing(self):
+        spend.import_report(self.home, b"", "anthropic", "t", "run-1")
+        self.assertFalse(os.path.exists(spend.spend_path(self.home)))
+
+    def test_a_report_row_that_is_not_this_runs_is_refused_whole(self):
+        refused = {
+            "another slot": self.spend_row(slot="anthropic-2"),
+            "another ticket": self.spend_row(ticket="other"),
+            "no time": {k: v for k, v in self.spend_row().items() if k != "at"},
+            "a time that is not a number": self.spend_row(at="soon"),
+            "a negative time": self.spend_row(at=-1),
+            "no cost field": {k: v for k, v in self.spend_row().items() if k != "cost_usd"},
+            "a cost that is not a number": self.spend_row(cost_usd="3"),
+            "a negative cost": self.spend_row(cost_usd=-0.5),
+        }
+        for name, row in refused.items():
+            with self.subTest(name):
+                # A good row first: a refused report imports none of it.
+                data = self.spend_report(self.spend_row(at=500), row)
+                with self.assertRaises(ValueError):
+                    spend.import_report(self.home, data, "anthropic", "t", "run-1")
+                self.assertEqual(self.imported(), [])
+        with self.subTest("a row that is not an object"):
+            with self.assertRaises(ValueError):
+                spend.import_report(self.home, b"[1, 2]\n", "anthropic", "t", "run-1")
+            self.assertEqual(self.imported(), [])
+
     def test_the_status_line_shows_spent_remaining_burn_and_projection(self):
         self.runs((24 * 6, "anthropic", 40.0),   # before the budget was counted
                   (30, "anthropic-2", 20.0),     # since, but not in the last 24h
@@ -11196,6 +11306,42 @@ class SpendTest(Base):
         self.assertEqual(s.anthropic.expires, calendar.timegm((2026, 10, 21, 0, 0, 0)))
         bad = station.Settings.from_env({"LOOM_ANTHROPIC_BUDGET_USD": "lots"})
         self.assertIsNone(bad.anthropic.usd)
+
+    def test_import_report_appends_once_per_run_id_and_validates_rows(self):
+        row = {"slot": "anthropic", "ticket": "o/r#1", "at": 100.0, "cost_usd": 0.25}
+        data = (json.dumps(row) + "\n").encode("utf-8")
+
+        spend.import_report(self.home, b"", "anthropic", "o/r#1", "run-0")
+        self.assertEqual(spend.load(self.home), [])
+
+        spend.import_report(self.home, data, "anthropic", "o/r#1", "run-1")
+        spend.import_report(self.home, data, "anthropic", "o/r#1", "run-1")
+        loaded = spend.load(self.home)
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(loaded[0]["run_id"], "run-1")
+
+        spend.import_report(
+            self.home,
+            (json.dumps(dict(row, cost_usd=None)) + "\n").encode("utf-8"),
+            "anthropic",
+            "o/r#1",
+            "run-2",
+        )
+        self.assertEqual(len(spend.load(self.home)), 2)
+
+        invalid_payloads = [
+            b"[]\n",
+            json.dumps(dict(row, slot="other")).encode("utf-8"),
+            json.dumps(dict(row, ticket="o/r#2")).encode("utf-8"),
+            json.dumps(dict(row, at=-1)).encode("utf-8"),
+            json.dumps({k: v for k, v in row.items() if k != "cost_usd"}).encode("utf-8"),
+            json.dumps(dict(row, cost_usd="bad")).encode("utf-8"),
+        ]
+        for payload in invalid_payloads:
+            with self.subTest(payload=payload):
+                with self.assertRaises(ValueError):
+                    spend.import_report(self.home, payload, "anthropic", "o/r#1", "run-bad")
+        self.assertEqual(len(spend.load(self.home)), 2)
 
 
 class AsksTest(Base):
@@ -16547,13 +16693,14 @@ class TwoLoomsTest(Base):
         self.assertEqual(self.listing(), [])
         self.assertIn("loom:briefed", self.fake.names(12))
         self.assertIn("loom:queued", self.fake.names(14))
-        self.assertIn("leaving %s#12 alone: assigned to %s" % (REPO, self.OTHER), err)
+        self.assertIn("leaving %s#12 alone: claimed by %s" % (REPO, self.OTHER), err)
 
-    def test_a_claim_label_for_our_own_login_is_claimed(self):
+    def test_a_claim_label_for_our_own_login_is_skipped(self):
         self.fake.add(12)
         self.fake.issues[12]["labels"].append({"name": "claim:Bob-Example"})
         self.run_quiet()
-        self.assertEqual(self.listing(), ["example-owner.example-repo-12.md"])
+        self.assertEqual(self.listing(), [])
+        self.assertIn("claim:Bob-Example", self.fake.names(12))
 
     def test_triage_adoption_and_rewrite_skip_a_claim_label_for_another_login(self):
         from bus import rewrite
@@ -17922,3 +18069,130 @@ class HumanClaimTest(Base):
         self.fake.issues[12]["assignees"] = [{"login": self.LOGIN}]
         self.quiet(self.run_pass)
         self.assertEqual(self.listing(), [])
+
+
+MONDAY = datetime(2030, 5, 6, 9, 0, 0, tzinfo=timezone.utc).timestamp()
+
+
+class BusinessDigestTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.settings.business_repos = [REPO]
+        self.settings.business_weekly_usd = 100.0
+
+    def runner(self, now=MONDAY):
+        gh = GitHub("token", transport=self.fake)
+        return station.Station(gh, self.settings, now=now)
+
+    def digest_number(self):
+        return self.fake.digest_issues[0]["number"]
+
+    def digest_body(self):
+        return self.fake.issues[self.digest_number()]["body"]
+
+    def fixture(self):
+        self.fake.pulls = [
+            {"number": 10, "state": "closed", "merged_at": "2030-05-06T08:00:00Z",
+             "merge_commit_sha": "a" * 40, "head": {"ref": "main"},
+             "title": "The market study", "body": "confidence: high\n",
+             "labels": [{"name": "kind:study"}]},
+            {"number": 11, "state": "closed", "merged_at": "2030-05-05T08:00:00Z",
+             "merge_commit_sha": "b" * 40, "head": {"ref": "main"},
+             "title": "Last week's study", "body": "confidence: medium\n",
+             "labels": [{"name": "kind:study"}]},
+            {"number": 20, "state": "open", "title": "Waiting outreach draft",
+             "body": "", "labels": [{"name": "kind:memo"}]},
+            {"number": 21, "state": "open", "title": "Waiting fact check",
+             "body": "the fact check failed on this one\n",
+             "labels": []},
+            {"number": 22, "state": "open", "title": "Waiting dead source",
+             "body": "a source no longer loads here\n",
+             "labels": []},
+        ]
+        self.fake.epics = [
+            {"number": 30, "title": "Which manufacturers could make product X",
+             "body": "Done-when: a decision memo is merged\n",
+             "state": "open", "labels": [{"name": "epic"}]},
+        ]
+        self.fake.issues[31] = {"number": 31, "title": "Child one",
+                                "body": "Part of #30\n",
+                                "state": "open", "labels": [{"name": "loom:ticket"}]}
+        self.fake.issues[32] = {"number": 32, "title": "Child two",
+                                "body": "Part of #30\n",
+                                "state": "open", "labels": [{"name": "loom:ticket"}]}
+
+    def test_business_digest_lists_each_section_and_edits_same_issue(self):
+        self.fixture()
+        st = self.runner()
+        st.business_digest()
+        body = self.digest_body()
+        for section in ("## Documents merged this week",
+                        "## Pull requests waiting for the owner",
+                        "## Open disagreements",
+                        "## Fact check failures",
+                        "## Sources that no longer load",
+                        "## Spend against the weekly cap",
+                        "## Next epic questions"):
+            self.assertIn(section, body)
+        self.assertIn("#10 The market study", body)
+        self.assertIn("kind study, confidence high", body)
+        documents = body[body.index("## Documents merged this week"):body.index("## Pull requests waiting")]
+        self.assertIn("#10", documents)
+        self.assertNotIn("#11", documents)
+        self.assertIn("#20 Waiting outreach draft", body)
+        self.assertIn("#21 Waiting fact check", body)
+        self.assertIn("#22 Waiting dead source", body)
+        self.assertEqual(1, len([c for c in self.fake.created
+                                 if c.get("labels") == ["loom:business-digest"]]))
+        number = self.digest_number()
+        first = self.fake.issues[number]["body"]
+        self.fake.pulls.append({
+            "number": 12, "state": "closed", "merged_at": "2030-05-06T08:30:00Z",
+            "merge_commit_sha": "c" * 40, "head": {"ref": "main"},
+            "title": "Follow-up memo", "body": "confidence: high\n",
+            "labels": [{"name": "kind:memo"}],
+        })
+        st2 = self.runner()
+        st2.business_digest()
+        # The same issue is edited in place: no second issue is created.
+        self.assertEqual(1, len([c for c in self.fake.created
+                                 if c.get("labels") == ["loom:business-digest"]]))
+        self.assertEqual(number, self.digest_number())
+        self.assertIn("#12 Follow-up memo", self.fake.issues[number]["body"])
+        self.assertNotEqual(first, self.fake.issues[number]["body"])
+
+    def test_business_digest_body_names_no_other_repo_or_hostname(self):
+        self.fixture()
+        self.runner().business_digest()
+        body = self.digest_body()
+        self.assertIsNone(re.search(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#\d+", body))
+        self.assertNotIn("://", body)
+
+    def test_business_digest_epic_rollup_shows_done_when_and_children_states(self):
+        self.fixture()
+        self.runner().business_digest()
+        body = self.digest_body()
+        start = body.index("## Which manufacturers could make product X")
+        tail = body[start:]
+        self.assertIn("Done-when: a decision memo is merged", tail)
+        self.assertIn("#31 Child one - open", tail)
+        self.assertIn("#32 Child two - open", tail)
+
+    def test_business_digest_skips_on_a_non_monday(self):
+        self.fixture()
+        sunday = datetime(2030, 5, 4, 9, 0, 0, tzinfo=timezone.utc).timestamp()
+        self.runner(now=sunday).business_digest()
+        self.assertEqual([], self.fake.digest_issues)
+
+    def test_business_digest_spend_counts_only_current_week(self):
+        self.fixture()
+        spend_file = os.path.join(self.settings.home, spend.REPORT_PATH)
+        os.makedirs(os.path.dirname(spend_file), exist_ok=True)
+        last_week = datetime(2030, 5, 5, 23, 0, 0, tzinfo=timezone.utc).timestamp()
+        this_week = datetime(2030, 5, 6, 8, 0, 0, tzinfo=timezone.utc).timestamp()
+        with open(spend_file, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"at": int(last_week), "slot": "anthropic-1", "cost_usd": 42.0}) + "\n")
+            fh.write(json.dumps({"at": int(this_week), "slot": "anthropic-1", "cost_usd": 7.5}) + "\n")
+        self.runner().business_digest()
+        self.assertIn("Weekly cap: $100.00; spent this week: $7.50.", self.digest_body())
+
