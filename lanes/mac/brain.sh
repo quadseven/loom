@@ -40,7 +40,8 @@
 # set, are where the wrapper reads the handoff packet. LOOM_BRAIN_FABRIC_ASK,
 # when set and non-empty, opts the tick into one Fabric question (asked by
 # this wrapper, with LOOM_FABRIC_KEY_SSM); unset or empty, no question is
-# asked.
+# asked. LOOM_BUZZ_BIN, when set, is the absolute path of the buzz CLI the
+# Step 0 direct-thread read runs; unset, it is the buzz on PATH.
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -416,6 +417,10 @@ esac
 # documented direct-thread reader before continuing the tick. When buzz is
 # absent or fails, log the exact command and error and pass them into the
 # prompt so the tick journal reports the unavailable reader (loom#3707).
+# LOOM_BUZZ_BIN, an absolute path, names the CLI before PATH does, and its
+# folder goes first on PATH so the agent's own reads find the same one
+# (loom#3798). An absent CLI is named once, and the prompt tells the agent
+# not to run the read again, so the tick does not repeat the same error.
 DIRECT_THREAD_CHANNEL="${LOOM_DIRECT_THREAD_CHANNEL:-116b0815-4938-4486-a5b6-e213f6a24d1f}"
 DIRECT_THREAD_EVENT="${LOOM_DIRECT_THREAD_EVENT:-4835ea7e5bd9abda0b1c28934e8e91d98ad4a417ef541737478e6f1275c5a70d}"
 DIRECT_THREAD_NOTE=""
@@ -431,24 +436,31 @@ check_direct_thread() {
     DIRECT_THREAD_NOTE="Direct-thread reader unavailable before the tick: $out. Report this configuration error in the tick journal before continuing the rest of the tick."
     return 0
   fi
-  if ! command -v buzz > /dev/null 2>&1; then
-    out="buzz: command not found (not on PATH)"
+  local buzz="${LOOM_BUZZ_BIN:-buzz}"
+  if [ -n "${LOOM_BUZZ_BIN:-}" ]; then
+    if [ -f "$buzz" ] && [ -x "$buzz" ]; then
+      PATH="$(dirname "$buzz"):$PATH"
+    else
+      out="LOOM_BUZZ_BIN=$buzz is not an executable file"
+      rc=127
+    fi
+  elif ! command -v buzz > /dev/null 2>&1; then
+    out="buzz: command not found (not on PATH; set LOOM_BUZZ_BIN)"
     rc=127
-  elif command -v timeout > /dev/null 2>&1; then
-    out="$(timeout "${LOOM_NET_TIMEOUT:-30}" buzz messages thread \
-      --channel "$DIRECT_THREAD_CHANNEL" \
-      --event "$DIRECT_THREAD_EVENT" 2>&1)" || rc=$?
-  else
-    out="$(buzz messages thread \
+  fi
+  if [ "$rc" -eq 0 ]; then
+    local bound=""
+    command -v timeout > /dev/null 2>&1 && bound="timeout ${LOOM_NET_TIMEOUT:-30}"
+    out="$($bound "$buzz" messages thread \
       --channel "$DIRECT_THREAD_CHANNEL" \
       --event "$DIRECT_THREAD_EVENT" 2>&1)" || rc=$?
   fi
   if [ "$rc" -ne 0 ]; then
     out="$(printf '%s' "$out" | tr '\r\n' '  ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' | head -c 300)"
     [ -n "$out" ] || out="exited with status $rc"
-    cmd="buzz messages thread --channel $DIRECT_THREAD_CHANNEL --event $DIRECT_THREAD_EVENT"
+    cmd="$buzz messages thread --channel $DIRECT_THREAD_CHANNEL --event $DIRECT_THREAD_EVENT"
     say "direct-thread reader unavailable: command \`$cmd\` failed: $out"
-    DIRECT_THREAD_NOTE="Direct-thread reader unavailable before the tick: \`$cmd\` failed with: $out. Report this exact command and error in the tick journal before continuing the rest of the tick."
+    DIRECT_THREAD_NOTE="Direct-thread reader unavailable before the tick: \`$cmd\` failed with: $out. Report this exact command and error in the tick journal before continuing the rest of the tick. The wrapper already ran this Step 0 read: do not run it again this tick."
   fi
   return 0
 }

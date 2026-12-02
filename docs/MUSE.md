@@ -16,7 +16,10 @@ verify that VM installation.
 
 For the direct channel, the tick's read command is the `buzz messages thread`
 command in Step 0 below, using the channel and event IDs shown there. If it
-fails, record the exact command and complete error. A private-channel
+fails, record the exact command and complete error. On the lane machine,
+`lanes/mac/brain.sh` runs this read before the tick, with `LOOM_BUZZ_BIN` or
+the `buzz` on `PATH` (docs/LANES.md, The brain tick); when its prompt says
+the read already failed, report that and do not run it again. A private-channel
 membership or permission error requires an operator to add Muse's existing
 public key to that channel; do not generate or give Muse another credential.
 This checkout cannot determine whether the failure is membership, permission,
