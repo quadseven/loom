@@ -407,6 +407,20 @@ class FakeGitHub:
             self.created.append(data)
             self.digest_issues = [{"number": 900, "labels": [{"name": "loom:digest"}]}]
             return reply(201, {"number": 900})
+        if method == "POST" and rest == "issues" and data["labels"] == ["loom:business-digest"]:
+            self.created.append(data)
+            number = max(self.issues.keys(), default=0) + 1
+            made = {"number": number, "id": 1000 + number, "title": data["title"],
+                    "body": data["body"], "state": "open",
+                    "labels": [{"name": label} for label in data["labels"]],
+                    "user": {"login": "alice-example"},
+                    "html_url": "https://github.com/%s/issues/%d" % (REPO, number)}
+            self.issues[number] = made
+            self.events[number] = []
+            self.comments[number] = []
+            self.digest_issues = [{"number": number,
+                                   "labels": [{"name": "loom:business-digest"}]}]
+            return reply(201, made)
         if method == "POST" and rest == "issues":
             if (data.get("title") == "Add the repository validation contract"
                     or data.get("title", "").startswith(("Land or supersede #", "Epic: ",
@@ -492,7 +506,7 @@ class FakeGitHub:
             return reply(200, list(getattr(self, "epics", [])))
         if "loom:lanes" in query:
             return reply(200, self.lanes_issues)
-        if "loom:digest" in query:
+        if "loom:business-digest" in query or "loom:digest" in query:
             return reply(200, self.digest_issues)
         if "sort=created&direction=asc" in query and "page=" in query:
             # A field a test set on open_issues (assignees) holds; labels
@@ -17987,3 +18001,130 @@ class HumanClaimTest(Base):
         self.fake.issues[12]["assignees"] = [{"login": self.LOGIN}]
         self.quiet(self.run_pass)
         self.assertEqual(self.listing(), [])
+
+
+MONDAY = datetime(2030, 5, 6, 9, 0, 0, tzinfo=timezone.utc).timestamp()
+
+
+class BusinessDigestTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.settings.business_repos = [REPO]
+        self.settings.business_weekly_usd = 100.0
+
+    def runner(self, now=MONDAY):
+        gh = GitHub("token", transport=self.fake)
+        return station.Station(gh, self.settings, now=now)
+
+    def digest_number(self):
+        return self.fake.digest_issues[0]["number"]
+
+    def digest_body(self):
+        return self.fake.issues[self.digest_number()]["body"]
+
+    def fixture(self):
+        self.fake.pulls = [
+            {"number": 10, "state": "closed", "merged_at": "2030-05-06T08:00:00Z",
+             "merge_commit_sha": "a" * 40, "head": {"ref": "main"},
+             "title": "The market study", "body": "confidence: high\n",
+             "labels": [{"name": "kind:study"}]},
+            {"number": 11, "state": "closed", "merged_at": "2030-05-05T08:00:00Z",
+             "merge_commit_sha": "b" * 40, "head": {"ref": "main"},
+             "title": "Last week's study", "body": "confidence: medium\n",
+             "labels": [{"name": "kind:study"}]},
+            {"number": 20, "state": "open", "title": "Waiting outreach draft",
+             "body": "", "labels": [{"name": "kind:memo"}]},
+            {"number": 21, "state": "open", "title": "Waiting fact check",
+             "body": "the fact check failed on this one\n",
+             "labels": []},
+            {"number": 22, "state": "open", "title": "Waiting dead source",
+             "body": "a source no longer loads here\n",
+             "labels": []},
+        ]
+        self.fake.epics = [
+            {"number": 30, "title": "Which manufacturers could make product X",
+             "body": "Done-when: a decision memo is merged\n",
+             "state": "open", "labels": [{"name": "epic"}]},
+        ]
+        self.fake.issues[31] = {"number": 31, "title": "Child one",
+                                "body": "Part of #30\n",
+                                "state": "open", "labels": [{"name": "loom:ticket"}]}
+        self.fake.issues[32] = {"number": 32, "title": "Child two",
+                                "body": "Part of #30\n",
+                                "state": "open", "labels": [{"name": "loom:ticket"}]}
+
+    def test_business_digest_lists_each_section_and_edits_same_issue(self):
+        self.fixture()
+        st = self.runner()
+        st.business_digest()
+        body = self.digest_body()
+        for section in ("## Documents merged this week",
+                        "## Pull requests waiting for the owner",
+                        "## Open disagreements",
+                        "## Fact check failures",
+                        "## Sources that no longer load",
+                        "## Spend against the weekly cap",
+                        "## Next epic questions"):
+            self.assertIn(section, body)
+        self.assertIn("#10 The market study", body)
+        self.assertIn("kind study, confidence high", body)
+        documents = body[body.index("## Documents merged this week"):body.index("## Pull requests waiting")]
+        self.assertIn("#10", documents)
+        self.assertNotIn("#11", documents)
+        self.assertIn("#20 Waiting outreach draft", body)
+        self.assertIn("#21 Waiting fact check", body)
+        self.assertIn("#22 Waiting dead source", body)
+        self.assertEqual(1, len([c for c in self.fake.created
+                                 if c.get("labels") == ["loom:business-digest"]]))
+        number = self.digest_number()
+        first = self.fake.issues[number]["body"]
+        self.fake.pulls.append({
+            "number": 12, "state": "closed", "merged_at": "2030-05-06T08:30:00Z",
+            "merge_commit_sha": "c" * 40, "head": {"ref": "main"},
+            "title": "Follow-up memo", "body": "confidence: high\n",
+            "labels": [{"name": "kind:memo"}],
+        })
+        st2 = self.runner()
+        st2.business_digest()
+        # The same issue is edited in place: no second issue is created.
+        self.assertEqual(1, len([c for c in self.fake.created
+                                 if c.get("labels") == ["loom:business-digest"]]))
+        self.assertEqual(number, self.digest_number())
+        self.assertIn("#12 Follow-up memo", self.fake.issues[number]["body"])
+        self.assertNotEqual(first, self.fake.issues[number]["body"])
+
+    def test_business_digest_body_names_no_other_repo_or_hostname(self):
+        self.fixture()
+        self.runner().business_digest()
+        body = self.digest_body()
+        self.assertIsNone(re.search(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#\d+", body))
+        self.assertNotIn("://", body)
+
+    def test_business_digest_epic_rollup_shows_done_when_and_children_states(self):
+        self.fixture()
+        self.runner().business_digest()
+        body = self.digest_body()
+        start = body.index("## Which manufacturers could make product X")
+        tail = body[start:]
+        self.assertIn("Done-when: a decision memo is merged", tail)
+        self.assertIn("#31 Child one - open", tail)
+        self.assertIn("#32 Child two - open", tail)
+
+    def test_business_digest_skips_on_a_non_monday(self):
+        self.fixture()
+        sunday = datetime(2030, 5, 4, 9, 0, 0, tzinfo=timezone.utc).timestamp()
+        self.runner(now=sunday).business_digest()
+        self.assertEqual([], self.fake.digest_issues)
+
+    def test_business_digest_spend_counts_only_current_week(self):
+        self.fixture()
+        spend_file = os.path.join(self.settings.home, spend.REPORT_PATH)
+        os.makedirs(os.path.dirname(spend_file), exist_ok=True)
+        last_week = datetime(2030, 5, 5, 23, 0, 0, tzinfo=timezone.utc).timestamp()
+        this_week = datetime(2030, 5, 6, 8, 0, 0, tzinfo=timezone.utc).timestamp()
+        with open(spend_file, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"at": int(last_week), "slot": "anthropic-1", "cost_usd": 42.0}) + "\n")
+            fh.write(json.dumps({"at": int(this_week), "slot": "anthropic-1", "cost_usd": 7.5}) + "\n")
+        self.runner().business_digest()
+        self.assertIn("Weekly cap: $100.00; spent this week: $7.50.", self.digest_body())
+

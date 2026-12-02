@@ -135,6 +135,7 @@ LABELS: Dict[str, Dict[str, str]] = {
     "loom:human": {"color": "b60205", "description": "Old name of needs:human"},
     "loom:lanes": {"color": "ededed", "description": "The issue holding lane status"},
     "loom:digest": {"color": "ededed", "description": "The issue holding the daily asks digest"},
+    "loom:business-digest": {"color": "ededed", "description": "The issue holding the weekly business digest"},
     "loom:invariant": {"color": "b60205", "description": "Filed by the station: one of the factory's own invariants broke"},
     "loom:runaway": {"color": "b60205", "description": "Held for brain review after repeated or regressive attempts"},
     "loom:recurring": {"color": "fbca04", "description": "Invariant breached repeatedly; keep open for a fix"},

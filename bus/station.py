@@ -309,6 +309,11 @@ IN_FLIGHT_ONLY_RE = re.compile(r"\A\d+ in flight( since the last report)?\.?\Z",
 DIGEST_LABEL = "loom:digest"
 DIGEST_TITLE = "Loom asks digest"
 DIGEST_MARKER = "<!-- loom:digest v1 -->"
+# The weekly business digest: one issue per business repo, edited in place
+# each Monday (docs/BUSINESS-MODE.md, section 14).
+BUSINESS_DIGEST_LABEL = "loom:business-digest"
+BUSINESS_DIGEST_TITLE = "Weekly business digest"
+BUSINESS_DIGEST_MARKER = "<!-- loom:business-digest v1 -->"
 # Room kept for the mention, which _send adds in front.
 MENTION_ROOM = 40
 # The hourly grug:idle search: GitHub search serves at most 100 per page and
@@ -1217,6 +1222,8 @@ class Settings:
                  bot_token_ssm: str = "", default_goal: str = "",
                  anthropic: Optional[spend.Budget] = None,
                  factory_on: bool = False,
+                 business_repos: Sequence[str] = (),
+                 business_weekly_usd: Optional[float] = None,
                  review_check: str = factory.DEFAULT_REVIEW_CHECK,
                  review_bot: str = factory.DEFAULT_REVIEW_BOT,
                  no_test_repos: Sequence[str] = (),
@@ -1399,6 +1406,8 @@ class Settings:
         self.brain_holders = list(brain_holders)
         self.mention = mention
         self.digest_hour = digest_hour
+        self.business_repos = list(business_repos)
+        self.business_weekly_usd = business_weekly_usd
         self.region = region
         self.retry_max = retry_max
         self.channel_id = channel_id
@@ -1466,6 +1475,8 @@ class Settings:
                    webhook_ssm=env.get("LOOM_DISCORD_WEBHOOK_SSM", "").strip(),
                    mention=env.get("LOOM_DISCORD_MENTION", "").strip(),
                    digest_hour=hour,
+                   business_repos=words("LOOM_BUSINESS_REPOS"),
+                   business_weekly_usd=_money(env.get("LOOM_BUSINESS_WEEKLY_USD", "")),
                    report_digest=report_digest,
                    region=env.get("LOOM_AWS_REGION", "").strip() or "us-east-1",
                    retry_max=retry_max,
@@ -1838,6 +1849,17 @@ def _int_or_default(raw: str, default: int) -> int:
         return int(raw.strip())
     except ValueError:
         return default
+
+
+def _money(raw: str) -> Optional[float]:
+    raw = raw.strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if value >= 0 else None
 
 
 def _is_work_attempt(reason: str) -> bool:
@@ -7349,7 +7371,8 @@ class Station:
                      # The move first, so the invariants read a goal whose
                      # tickets sit under an epic.
                      self.move_outside_tickets, self.check_invariants,
-                     self.release_factory_held, self.apply_decision_defaults)
+                     self.release_factory_held, self.apply_decision_defaults,
+                     self.business_digest)
 
     def _run_rotation(self) -> None:
         """Run the step rotation from where the last pass stopped, until the
@@ -12533,6 +12556,193 @@ class Station:
             sent["pages"] = {r: p["url"] for r, p in (plan.get("pages") or {}).items()}
             del sent["pending"]
             _write_json(path, sent)
+
+    def business_digest(self) -> None:
+        """Once a week on Monday, edit one loom:business-digest issue per
+        business repo, in place (docs/BUSINESS-MODE.md, section 14)."""
+        if self._deferred():
+            return
+        if not self._business_digest_due():
+            return
+        for repo in self.s.business_repos:
+            try:
+                self._business_digest_repo(repo)
+            except RateLimited:
+                raise
+            except (GitHubError, OSError) as err:
+                _say("business digest failed: %s" % err)
+
+    def _business_digest_due(self) -> bool:
+        """Whether this pass is a Monday, so the weekly digest runs."""
+        return datetime.fromtimestamp(self.now, tz=timezone.utc).weekday() == 0
+
+    def _business_digest_repo(self, repo: str) -> None:
+        found = self._paginate("/repos/%s/issues?labels=%s&state=open&per_page=100"
+                               % (repo, BUSINESS_DIGEST_LABEL))
+        numbers = sorted(int(i["number"]) for i in found
+                         if isinstance(i, dict) and "pull_request" not in i
+                         and "number" in i)
+        if numbers:
+            number = numbers[0]
+        else:
+            made = self.gh.rest("POST", "/repos/%s/issues" % repo, {
+                "title": BUSINESS_DIGEST_TITLE, "labels": [BUSINESS_DIGEST_LABEL],
+                "body": BUSINESS_DIGEST_MARKER + "\n"}).data
+            if not isinstance(made, dict) or "number" not in made:
+                raise GitHubError("no digest issue was created in %s" % repo)
+            number = int(made["number"])
+        self.gh.rest("PATCH", "/repos/%s/issues/%d" % (repo, number),
+                     {"body": self._business_digest_body(repo)})
+
+    def _business_digest_body(self, repo: str) -> str:
+        since = self._business_week_start()
+        out = [BUSINESS_DIGEST_MARKER, "# %s" % BUSINESS_DIGEST_TITLE,
+               "Week of %s." % self._business_week_label(since), ""]
+        out += self._business_merged_documents(repo, since)
+        out += self._business_pulls_waiting(repo)
+        out += self._business_open_disagreements(repo)
+        out += self._business_fact_check_failures(repo)
+        out += self._business_sources_dead(repo)
+        out += self._business_spend_cap(since)
+        out += self._business_next_epic_questions(repo)
+        return "\n".join(out).rstrip() + "\n"
+
+    def _business_week_start(self) -> float:
+        now = datetime.fromtimestamp(self.now, tz=timezone.utc)
+        start = (now - timedelta(days=now.weekday())).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+        return start.timestamp()
+
+    def _business_week_label(self, since: float) -> str:
+        return time.strftime("%Y-%m-%d", time.gmtime(since))
+
+    def _business_merged_documents(self, repo: str, since: float) -> List[str]:
+        lines = ["## Documents merged this week", ""]
+        found = False
+        for pr in self._closed_pulls(repo):
+            merged_at = metrics.stamp(str(pr.get("merged_at") or ""))
+            if not merged_at or merged_at < since:
+                continue
+            lines.append("- #%d %s - kind %s, confidence %s" % (
+                pr["number"], pr["title"], self._business_kind(pr),
+                self._business_confidence(pr)))
+            found = True
+        if not found:
+            lines.append("- none")
+        lines.append("")
+        return lines
+
+    @staticmethod
+    def _business_kind(pr: Dict[str, Any]) -> str:
+        for label in pr.get("labels") or []:
+            name = str(label.get("name") or "")
+            if name.startswith("kind:"):
+                return name[len("kind:"):]
+        return "none"
+
+    @staticmethod
+    def _business_confidence(pr: Dict[str, Any]) -> str:
+        match = re.search(r"(?m)^confidence:\s*(\S+)", str(pr.get("body") or ""))
+        return match.group(1) if match else "none"
+
+    def _business_pulls_waiting(self, repo: str) -> List[str]:
+        lines = ["## Pull requests waiting for the owner", ""]
+        found = False
+        for pr in self._open_pulls(repo):
+            lines.append("- #%d %s" % (pr["number"], pr["title"]))
+            found = True
+        if not found:
+            lines.append("- none")
+        lines.append("")
+        return lines
+
+    def _business_open_disagreements(self, repo: str) -> List[str]:
+        lines = ["## Open disagreements", ""]
+        found = False
+        for pr in self._open_pulls(repo):
+            if any(str(lbl.get("name") or "") == "kind:memo" for lbl in pr.get("labels") or []):
+                lines.append("- #%d %s" % (pr["number"], pr["title"]))
+                found = True
+        if not found:
+            lines.append("- none")
+        lines.append("")
+        return lines
+
+    def _business_fact_check_failures(self, repo: str) -> List[str]:
+        lines = ["## Fact check failures", ""]
+        found = False
+        for pr in self._open_pulls(repo):
+            if "fact check failed" in str(pr.get("body") or "").lower():
+                lines.append("- #%d %s" % (pr["number"], pr["title"]))
+                found = True
+        if not found:
+            lines.append("- none")
+        lines.append("")
+        return lines
+
+    def _business_sources_dead(self, repo: str) -> List[str]:
+        lines = ["## Sources that no longer load", ""]
+        found = False
+        for pr in self._open_pulls(repo):
+            if "source no longer loads" in str(pr.get("body") or "").lower():
+                lines.append("- #%d %s" % (pr["number"], pr["title"]))
+                found = True
+        if not found:
+            lines.append("- none")
+        lines.append("")
+        return lines
+
+    def _business_spend_cap(self, since: float) -> List[str]:
+        lines = ["## Spend against the weekly cap", ""]
+        cap = self.s.business_weekly_usd
+        summary = spend.summarize(self.s.home, spend.Budget(usd=cap, since=since), self.now)
+        if cap is None:
+            lines.append("- No weekly spend cap set (LOOM_BUSINESS_WEEKLY_USD).")
+        else:
+            lines.append("- Weekly cap: $%.2f; spent this week: $%.2f." % (cap, summary.spent))
+        lines.append("")
+        return lines
+
+    def _business_next_epic_questions(self, repo: str) -> List[str]:
+        lines = ["## Next epic questions", ""]
+        epics = self._business_open_epics(repo)
+        if not epics:
+            lines.append("- none")
+            lines.append("")
+            return lines
+        for epic in epics:
+            lines.append("## %s" % epic["title"])
+            done_when = self._business_done_when(epic)
+            lines.append("Done-when: %s" % (done_when or "not set"))
+            children = self._business_epic_children(repo, epic["number"])
+            if children:
+                lines.append("Children:")
+                for child in children:
+                    lines.append("  - #%d %s - %s" % (
+                        child["number"], child["title"], child.get("state") or "open"))
+            else:
+                lines.append("Children: none")
+            lines.append("")
+        return lines
+
+    def _business_open_epics(self, repo: str) -> List[Dict[str, Any]]:
+        found = self._paginate("/repos/%s/issues?labels=epic&state=open&per_page=100" % repo)
+        return [i for i in found
+                if isinstance(i, dict) and "pull_request" not in i
+                and isinstance(i.get("number"), int)]
+
+    def _business_done_when(self, epic: Dict[str, Any]) -> Optional[str]:
+        match = re.search(r"(?m)^done-when:\s*(.+)$", str(epic.get("body") or ""), re.I)
+        return match.group(1).strip() if match else None
+
+    def _business_epic_children(self, repo: str, epic: int) -> List[Dict[str, Any]]:
+        found = self._paginate("/repos/%s/issues?labels=loom:ticket&state=open&per_page=100"
+                               % repo)
+        prefix = "Part of #%d" % epic
+        pattern = re.compile(r"(?m)^%s(?!\d)" % re.escape(prefix))
+        return [i for i in found
+                if isinstance(i, dict) and "pull_request" not in i
+                and pattern.search(str(i.get("body") or ""))]
 
     def forward_asks(self) -> None:
         if not self.s.webhook_ssm:
