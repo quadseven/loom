@@ -78,7 +78,6 @@ import re
 import subprocess
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Container, List, Mapping, Optional, Sequence, Tuple
-from urllib.parse import quote
 
 from . import change_class, history, status
 from .github_lite import GitHubError
@@ -340,6 +339,7 @@ def revert_refusal(gh: Any, repo: str, pr: Mapping[str, Any], ticket: Mapping[st
         if len(set(shas)) != 1:
             return "its body does not name exactly one reverted commit"
         base = str((pr.get("base") or {}).get("ref") or "")
+        from urllib.parse import quote
         compared = gh.rest("GET", "/repos/%s/compare/%s...%s"
                            % (repo, shas[0], quote(base, safe=""))).data or {}
         if not base or compared.get("status") not in ("ahead", "identical"):
@@ -711,6 +711,7 @@ def _head_text(gh: Any, repo: str, sha: str, path: str) -> Optional[str]:
     send it."""
     if not path:
         return None
+    from urllib.parse import quote
     try:
         data = gh.rest("GET", "/repos/%s/contents/%s?ref=%s"
                        % (repo, quote(path, safe="/"), quote(sha, safe=""))).data
@@ -759,6 +760,7 @@ def _since(now: datetime) -> str:
 def merged_last_hour(gh: Any, owner: str, now: datetime, repo: str = "") -> int:
     """loom/ pull requests merged in the hour before `now`, across the owner
     or in one repo, from GitHub's search. Raises when GitHub will not say."""
+    from urllib.parse import quote
     scope = "repo:%s" % repo if repo else "user:%s" % owner
     query = "is:pr is:merged head:loom/ merged:>=%s %s" % (_since(now), scope)
     data = gh.rest("GET", "/search/issues?q=%s&per_page=1" % quote(query, safe="")).data

@@ -5,7 +5,6 @@ import os
 import re
 import sys
 from typing import TYPE_CHECKING, Collection, Dict, Iterable, List
-from urllib.parse import quote
 
 from .stale_claims import OVERFLOW_CLAIM
 
@@ -238,6 +237,7 @@ def ensure_labels(gh: GitHub, repo: str) -> List[str]:
         same = (str(have.get("color") or "").lower() == want["color"]
                 and (have.get("description") or "") == want["description"])
         if not same:
+            from urllib.parse import quote
             gh.rest("PATCH", "/repos/%s/labels/%s" % (repo, quote(name, safe="")),
                     {"color": want["color"], "description": want["description"]})
             changed.append(name)

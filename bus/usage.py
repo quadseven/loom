@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 import json
 import math
 import os
@@ -40,6 +39,7 @@ def _utc_epoch(value: Any, now: float, relative: bool = True) -> Optional[str]:
             try:
                 return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc).isoformat()
             except ValueError:
+                from email.utils import parsedate_to_datetime
                 try:
                     return parsedate_to_datetime(value).astimezone(timezone.utc).isoformat()
                 except (TypeError, ValueError, OverflowError):
