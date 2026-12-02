@@ -11275,6 +11275,42 @@ class SpendTest(Base):
         bad = station.Settings.from_env({"LOOM_ANTHROPIC_BUDGET_USD": "lots"})
         self.assertIsNone(bad.anthropic.usd)
 
+    def test_import_report_appends_once_per_run_id_and_validates_rows(self):
+        row = {"slot": "anthropic", "ticket": "o/r#1", "at": 100.0, "cost_usd": 0.25}
+        data = (json.dumps(row) + "\n").encode("utf-8")
+
+        spend.import_report(self.home, b"", "anthropic", "o/r#1", "run-0")
+        self.assertEqual(spend.load(self.home), [])
+
+        spend.import_report(self.home, data, "anthropic", "o/r#1", "run-1")
+        spend.import_report(self.home, data, "anthropic", "o/r#1", "run-1")
+        loaded = spend.load(self.home)
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(loaded[0]["run_id"], "run-1")
+
+        spend.import_report(
+            self.home,
+            (json.dumps(dict(row, cost_usd=None)) + "\n").encode("utf-8"),
+            "anthropic",
+            "o/r#1",
+            "run-2",
+        )
+        self.assertEqual(len(spend.load(self.home)), 2)
+
+        invalid_payloads = [
+            b"[]\n",
+            json.dumps(dict(row, slot="other")).encode("utf-8"),
+            json.dumps(dict(row, ticket="o/r#2")).encode("utf-8"),
+            json.dumps(dict(row, at=-1)).encode("utf-8"),
+            json.dumps({k: v for k, v in row.items() if k != "cost_usd"}).encode("utf-8"),
+            json.dumps(dict(row, cost_usd="bad")).encode("utf-8"),
+        ]
+        for payload in invalid_payloads:
+            with self.subTest(payload=payload):
+                with self.assertRaises(ValueError):
+                    spend.import_report(self.home, payload, "anthropic", "o/r#1", "run-bad")
+        self.assertEqual(len(spend.load(self.home)), 2)
+
 
 class AsksTest(Base):
     def setUp(self):
