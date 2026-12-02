@@ -11133,6 +11133,59 @@ class SpendTest(Base):
         return station.Station(GitHub("token", transport=self.fake), self.settings,
                                now=self.NOW if now is None else now)
 
+    def spend_report(self, *rows):
+        return "".join(json.dumps(row) + "\n" for row in rows).encode()
+
+    def spend_row(self, **override):
+        row = {"at": 1000, "slot": "anthropic", "ticket": "t", "model": "claude-test",
+               "cost_usd": 1.5}
+        row.update(override)
+        return row
+
+    def imported(self):
+        return [(row["run_id"], row["at"], row["cost_usd"]) for row in spend.load(self.home)]
+
+    def test_a_pods_report_is_imported_once_even_when_the_station_replays_it(self):
+        data = self.spend_report(self.spend_row(), self.spend_row(at=2000, cost_usd=None))
+        spend.import_report(self.home, data, "anthropic", "t", "run-1")
+        spend.import_report(self.home, data, "anthropic", "t", "run-1")
+        # An unknown cost (None) is a valid row; each row carries the run id.
+        self.assertEqual(self.imported(), [("run-1", 1000, 1.5), ("run-1", 2000, None)])
+
+    def test_a_second_run_is_imported_beside_the_first(self):
+        spend.import_report(self.home, self.spend_report(self.spend_row()),
+                            "anthropic", "t", "run-1")
+        spend.import_report(self.home, self.spend_report(self.spend_row(at=2000)),
+                            "anthropic", "t", "run-2")
+        self.assertEqual(self.imported(), [("run-1", 1000, 1.5), ("run-2", 2000, 1.5)])
+
+    def test_an_empty_report_writes_nothing(self):
+        spend.import_report(self.home, b"", "anthropic", "t", "run-1")
+        self.assertFalse(os.path.exists(spend.spend_path(self.home)))
+
+    def test_a_report_row_that_is_not_this_runs_is_refused_whole(self):
+        refused = {
+            "another slot": self.spend_row(slot="anthropic-2"),
+            "another ticket": self.spend_row(ticket="other"),
+            "no time": {k: v for k, v in self.spend_row().items() if k != "at"},
+            "a time that is not a number": self.spend_row(at="soon"),
+            "a negative time": self.spend_row(at=-1),
+            "no cost field": {k: v for k, v in self.spend_row().items() if k != "cost_usd"},
+            "a cost that is not a number": self.spend_row(cost_usd="3"),
+            "a negative cost": self.spend_row(cost_usd=-0.5),
+        }
+        for name, row in refused.items():
+            with self.subTest(name):
+                # A good row first: a refused report imports none of it.
+                data = self.spend_report(self.spend_row(at=500), row)
+                with self.assertRaises(ValueError):
+                    spend.import_report(self.home, data, "anthropic", "t", "run-1")
+                self.assertEqual(self.imported(), [])
+        with self.subTest("a row that is not an object"):
+            with self.assertRaises(ValueError):
+                spend.import_report(self.home, b"[1, 2]\n", "anthropic", "t", "run-1")
+            self.assertEqual(self.imported(), [])
+
     def test_the_status_line_shows_spent_remaining_burn_and_projection(self):
         self.runs((24 * 6, "anthropic", 40.0),   # before the budget was counted
                   (30, "anthropic-2", 20.0),     # since, but not in the last 24h
