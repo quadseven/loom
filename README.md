@@ -2,7 +2,7 @@
 
 Loom is a software factory that turns a goal issue into tickets, has AI coding lanes build them, reviews and merges the pull requests, ships them, and checks the result.
 
-Last checked against the code: 2026-12-29.
+Last checked against the code: 2026-12-02.
 
 ## Status
 
