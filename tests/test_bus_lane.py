@@ -31,7 +31,7 @@ from urllib.parse import quote, unquote
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from bus import lane, tickets  # noqa: E402
-from bus.github import GitHubError  # noqa: E402
+from bus.github import GitHub, GitHubError  # noqa: E402
 
 REPO = "example/repo"  # leak-guard-allow: fixture repo
 NUMBER = 42
@@ -320,6 +320,82 @@ class PushBranchTest(unittest.TestCase):
                 self.assertEqual(gh.writes(), [])
                 self.assertEqual(gh.refs[EXACT], self.base)
 
+
+class GuardedGitHub(FakeGitHub):
+    """The fake with the real client's commit message guard on it."""
+
+    app = "an-app"
+    guard_commit_messages = GitHub.guard_commit_messages
+
+    def __init__(self, repo_dir, refs, private=(), target_private=False):
+        super().__init__(repo_dir, refs)
+        self.private = set(private)
+        self.target_private = target_private
+
+    def _repo_is_private_for_post(self, repo):
+        return True if repo in self.private else (
+            self.target_private if repo == REPO else False)
+
+    def _deny_terms_for_public_post(self):
+        return ["zorblatt"]
+
+
+class CommitMessageGuardTest(unittest.TestCase):
+    """A commit message is permanent once pushed, so a hit refuses the whole
+    push before anything is uploaded (loom#3847)."""
+
+    HIDDEN = "example/hidden"  # leak-guard-allow: fixture repo
+    setUp = PushBranchTest.setUp
+    _git = PushBranchTest._git
+    _write = PushBranchTest._write
+
+    def commit(self, message, name):
+        self._write(name, name + "\n")
+        self._git("add", name)
+        self._git("-c", "user.name=Lane Test", "-c", "user.email=lane-test@example.com",
+                  "commit", "-q", "-m", message)
+
+    def push(self, gh):
+        return lane.push_branch(gh, REPO, NUMBER)
+
+    def refused(self, message, rule, **kw):
+        self.commit("An ordinary change", "one.txt")
+        self.commit(message, "two.txt")
+        bad = self._git("rev-parse", "HEAD")
+        gh = GuardedGitHub(self.dir, {}, **kw)
+        with self.assertRaises(GitHubError) as caught:
+            self.push(gh)
+        said = str(caught.exception)
+        self.assertIn(bad[:12], said)
+        self.assertIn(rule, said)
+        self.assertEqual(gh.writes(), [])
+        return said
+
+    def test_a_deny_listed_term_refuses_the_push_and_is_not_echoed(self):
+        said = self.refused("Rename the Zorblatt path", "deny-listed identifier")
+        self.assertNotIn("zorblatt", said.lower())
+
+    def test_a_private_issue_reference_refuses_the_push(self):
+        said = self.refused("Refs %s#7" % self.HIDDEN, "private repo reference",
+                            private=[self.HIDDEN])
+        self.assertNotIn(self.HIDDEN, said)
+
+    def test_a_clean_range_pushes_as_before(self):
+        self.commit("An ordinary change", "one.txt")
+        gh = GuardedGitHub(self.dir, {})
+        self.assertEqual(self.push(gh), gh.refs[EXACT])
+
+    def test_a_private_target_is_not_scanned(self):
+        self.commit("Rename the zorblatt path", "one.txt")
+        gh = GuardedGitHub(self.dir, {}, target_private=True)
+        self.assertEqual(self.push(gh), gh.refs[EXACT])
+
+    def test_unknown_target_visibility_refuses(self):
+        self.commit("An ordinary change", "one.txt")
+        gh = GuardedGitHub(self.dir, {}, target_private=None)
+        with self.assertRaises(GitHubError):
+            self.push(gh)
+        self.assertEqual(gh.writes(), [])
 
 if __name__ == "__main__":
     unittest.main()
