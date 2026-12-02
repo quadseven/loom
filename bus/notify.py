@@ -19,11 +19,13 @@ any direct post to an issue's comments outside this module and its allowlist.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import re
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -199,15 +201,24 @@ def posted_before(path: str, key: str, now: float | None = None) -> bool:
 def remember(path: str, key: str, now: float | None = None) -> None:
     """Record a posted note, keeping the newest LEDGER_LINES rows."""
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        rows = []
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as handle:
-                rows = handle.readlines()[-(LEDGER_LINES - 1):]
-        rows.append(json.dumps({"key": key, "at": time.time() if now is None else now}) + "\n")
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            handle.writelines(rows)
-        os.replace(tmp, path)
+        folder = os.path.dirname(path)
+        os.makedirs(folder, exist_ok=True)
+        # One writer at a time, each through its own temp file: two passes that
+        # share LOOM_HOME neither mix rows nor drop each other's.
+        with open(path + ".lock", "a", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            rows = []
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as handle:
+                    rows = handle.readlines()[-(LEDGER_LINES - 1):]
+            rows.append(json.dumps({"key": key, "at": time.time() if now is None else now}) + "\n")
+            fd, tmp = tempfile.mkstemp(dir=folder, prefix=".notify-posted.")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.writelines(rows)
+                os.replace(tmp, path)
+            except BaseException:
+                os.unlink(tmp)
+                raise
     except OSError as err:
         print("notify: could not record a posted note (%s)" % err, file=sys.stderr)

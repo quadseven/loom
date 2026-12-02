@@ -79,6 +79,19 @@ class NoRepeat(unittest.TestCase):
             notify.post(gh, "example-owner/repo", 5, STOP, notify.NOTE)
         self.assertEqual(len(gh.posts), 2)
 
+    def test_concurrent_writers_keep_every_row(self):
+        import threading
+        path = notify.ledger_path()
+        keys = ["k%d" % i for i in range(40)]
+        threads = [threading.Thread(target=notify.remember, args=(path, k)) for k in keys]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        for k in keys:
+            self.assertTrue(notify.posted_before(path, k))
+        self.assertEqual([n for n in os.listdir(self.home + "/state") if n.startswith(".notify-posted.")], [])
+
 
 class StopOnce(unittest.TestCase):
     def _station(self, names):
