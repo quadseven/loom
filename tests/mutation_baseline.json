@@ -134,11 +134,8 @@
       "boolean: home = os.environ.get(\"LOOM_HOME\") or os.path.join(os.path.expanduser(\"~\"), \"loom\")",
       "boolean: if (isinstance(row, dict) and _number(row.get(\"at\")) is not None",
       "boolean: if isinstance(obj, dict) and obj.get(\"type\") == \"result\":",
-      "boolean: if not replaced and line.strip().startswith(\"{\") and find_result(line) is not None:",
-      "boolean: os.makedirs(os.path.dirname(path), exist_ok=True)",
       "boolean: replaced = False",
       "boolean: replaced = True",
-      "boolean: return value if math.isfinite(value) and value >= 0 else None",
       "boolean: s.add_argument(\"--model\", required=True)",
       "boolean: s.add_argument(\"--output\", required=True)",
       "boolean: s.add_argument(\"--slot\", required=True)",
@@ -165,7 +162,6 @@
       "return-value: return default",
       "return-value: return line",
       "return-value: return line",
-      "return-value: return obj",
       "return-value: return text"
     ]
   }
