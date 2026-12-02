@@ -37,15 +37,27 @@ class NoRepeat(unittest.TestCase):
     def test_the_same_note_twice_is_posted_once(self):
         gh = FakeGitHub()
         notify.post(gh, "example-owner/repo", 5, STOP, notify.NOTE)
-        self.assertIsNone(notify.post(gh, "example-owner/repo", 5, STOP, notify.NOTE))
+        skipped = notify.post(gh, "example-owner/repo", 5, STOP, notify.NOTE)
+        self.assertEqual(skipped.data, {})
         self.assertEqual(len(gh.posts), 1)
 
     def test_a_different_footer_is_still_the_same_note(self):
         gh = FakeGitHub()
         notify.post(gh, "example-owner/repo", 5, STOP, notify.NOTE)
-        notify.post(gh, "example-owner/repo", 5, STOP.replace("run unknown", "run 41") + "\n<!-- m -->",
-                    notify.NOTE)
+        notify.post(gh, "example-owner/repo", 5, STOP.replace("run unknown", "run 41"), notify.NOTE)
         self.assertEqual(len(gh.posts), 1)
+
+    def test_a_record_repeats_by_design_and_always_posts(self):
+        gh = FakeGitHub()
+        notify.post(gh, "example-owner/repo", 5, "Claimed.\n<!-- loom:claim x -->", notify.RECORD)
+        notify.post(gh, "example-owner/repo", 5, "Claimed.\n<!-- loom:claim x -->", notify.RECORD)
+        self.assertEqual(len(gh.posts), 2)
+
+    def test_a_different_marker_is_a_different_note(self):
+        gh = FakeGitHub()
+        notify.post(gh, "example-owner/repo", 5, STOP + "\n<!-- a -->", notify.NOTE)
+        notify.post(gh, "example-owner/repo", 5, STOP + "\n<!-- b -->", notify.NOTE)
+        self.assertEqual(len(gh.posts), 2)
 
     def test_the_same_note_on_another_issue_is_posted(self):
         gh = FakeGitHub()

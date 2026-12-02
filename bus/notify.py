@@ -130,14 +130,14 @@ def post(gh: Any, repo: str, number: Any, body: str, kind: str) -> Any:
         raise UnknownKind("%r is not a comment kind (%s); a routine event is a status "
                           "event, see bus/notify.py" % (kind, ", ".join(sorted(KINDS))))
     check_visible(body, "a %s comment on %s#%s" % (kind, repo, number))
-    ledger = ledger_path()
+    ledger = ledger_path() if kind in REPEAT_KINDS else ""
     key = note_key(repo, int(number), body)
     if ledger and posted_before(ledger, key):
         # The same note is already on this issue: another copy only emails the
         # operator again (one stop note went out 19 times in 16 hours, 2026-12-01).
         print("notify: %s#%s already has this %s comment; not posting it again"
               % (repo, number, kind), file=sys.stderr)
-        return None
+        return Skipped()
     resp = gh.rest("POST", "/repos/%s/issues/%d/comments" % (repo, int(number)),
                    {"body": body})
     if ledger:
@@ -146,8 +146,21 @@ def post(gh: Any, repo: str, number: Any, body: str, kind: str) -> Any:
 
 
 REPEAT_WINDOW = 7 * 86400
+# Only notes a person reads are checked. Records, journals, evidence, proofs and
+# other machine-read comments repeat by design and their callers need the new
+# comment, so they always post.
+REPEAT_KINDS = frozenset((NOTE, FAILURE, HELD, RUNAWAY, PROOF_REFUSED))
+
+
+class Skipped:
+    """The response for a note not posted again: no comment was made."""
+    data: dict = {}
+    status = 0
+
+    def __bool__(self) -> bool:
+        return False
 LEDGER_LINES = 20000
-_FOOTER = re.compile(r"^\s*(Posted by:.*|<!--.*?-->)\s*$", re.M)
+_FOOTER = re.compile(r"^\s*Posted by:.*$", re.M)
 
 
 def ledger_path() -> str:
@@ -158,7 +171,7 @@ def ledger_path() -> str:
 
 
 def note_key(repo: str, number: int, body: str) -> str:
-    """One note on one issue, footer and marker lines aside, whitespace collapsed."""
+    """One note on one issue, the "Posted by:" footer aside, whitespace collapsed."""
     text = " ".join(_FOOTER.sub("", body or "").split())
     return hashlib.sha256(("%s#%d\n%s" % (repo, number, text)).encode()).hexdigest()
 
