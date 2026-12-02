@@ -1216,14 +1216,14 @@ def repo_open_pr_caps(raw: str) -> Dict[str, int]:
 class Settings:
     def __init__(self, home: str, repos: List[str], authors: List[str],
                  owners: List[str], status_repo: str = "", webhook_ssm: str = "",
-             mention: str = "", digest_hour: int = 9,
-             region: str = "us-east-1", retry_max: int = RETRY_MAX,
-             channel_id: str = "",
-             bot_token_ssm: str = "", default_goal: str = "",
-             anthropic: Optional[spend.Budget] = None,
-             factory_on: bool = False,
-             business_repos: Sequence[str] = (),
-             business_weekly_usd: Optional[float] = None,
+                 mention: str = "", digest_hour: int = 9,
+                 region: str = "us-east-1", retry_max: int = RETRY_MAX,
+                 channel_id: str = "",
+                 bot_token_ssm: str = "", default_goal: str = "",
+                 anthropic: Optional[spend.Budget] = None,
+                 factory_on: bool = False,
+                 business_repos: Sequence[str] = (),
+                 business_weekly_usd: Optional[float] = None,
                  review_check: str = factory.DEFAULT_REVIEW_CHECK,
                  review_bot: str = factory.DEFAULT_REVIEW_BOT,
                  no_test_repos: Sequence[str] = (),
@@ -12577,11 +12577,8 @@ class Station:
         return datetime.fromtimestamp(self.now, tz=timezone.utc).weekday() == 0
 
     def _business_digest_repo(self, repo: str) -> None:
-        import sys as _sys
-        print("BD find repo", repo, "digest_before", getattr(self.gh.transport, "digest_issues", None), file=_sys.stderr)
         found = self._paginate("/repos/%s/issues?labels=%s&state=open&per_page=100"
                                % (repo, BUSINESS_DIGEST_LABEL))
-        print("BD found", found, file=_sys.stderr)
         numbers = sorted(int(i["number"]) for i in found
                          if isinstance(i, dict) and "pull_request" not in i
                          and "number" in i)
@@ -12663,7 +12660,7 @@ class Station:
         lines = ["## Open disagreements", ""]
         found = False
         for pr in self._open_pulls(repo):
-            if any(str(l.get("name") or "") == "kind:memo" for l in pr.get("labels") or []):
+            if any(str(lbl.get("name") or "") == "kind:memo" for lbl in pr.get("labels") or []):
                 lines.append("- #%d %s" % (pr["number"], pr["title"]))
                 found = True
         if not found:

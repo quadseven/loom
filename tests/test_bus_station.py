@@ -506,7 +506,7 @@ class FakeGitHub:
             return reply(200, list(getattr(self, "epics", [])))
         if "loom:lanes" in query:
             return reply(200, self.lanes_issues)
-        if "loom:digest" in query:
+        if "loom:business-digest" in query or "loom:digest" in query:
             return reply(200, self.digest_issues)
         if "sort=created&direction=asc" in query and "page=" in query:
             # A field a test set on open_issues (assignees) holds; labels
@@ -18025,16 +18025,19 @@ class BusinessDigestTest(Base):
                                  if c.get("labels") == ["loom:business-digest"]]))
         number = self.digest_number()
         first = self.fake.issues[number]["body"]
-        import sys
-        print("DEBUG after run1 created:", self.fake.created, "digest:", self.fake.digest_issues, file=sys.stderr)
+        self.fake.pulls.append({
+            "number": 12, "state": "closed", "merged_at": "2030-05-06T08:30:00Z",
+            "merge_commit_sha": "c" * 40, "head": {"ref": "main"},
+            "title": "Follow-up memo", "body": "confidence: high\n",
+            "labels": [{"name": "kind:memo"}],
+        })
         st2 = self.runner()
-        print("DEBUG before run2 digest:", self.fake.digest_issues, file=sys.stderr)
         st2.business_digest()
-        print("DEBUG after run2 created:", self.fake.created, "digest:", self.fake.digest_issues, file=sys.stderr)
         # The same issue is edited in place: no second issue is created.
         self.assertEqual(1, len([c for c in self.fake.created
                                  if c.get("labels") == ["loom:business-digest"]]))
         self.assertEqual(number, self.digest_number())
+        self.assertIn("#12 Follow-up memo", self.fake.issues[number]["body"])
         self.assertNotEqual(first, self.fake.issues[number]["body"])
 
     def test_business_digest_body_names_no_other_repo_or_hostname(self):
