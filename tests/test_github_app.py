@@ -90,7 +90,7 @@ def app_client(tokens, clock, signed=None, lifetime=3600, mint_status=201):
 class AppTokenClientTests(unittest.TestCase):
     def test_key_file_read_errors_report_errno_without_key_contents(self):
         def fail_read():
-            raise PermissionError(13, "permission denied")
+            raise PermissionError(13, "permission denied " + KEY_MARK, "/example/app-key.pem")
 
         app = AppToken("123", "456", fail_read, clock=Clock())
         app.key_source, app.key_file = "file", "/example/app-key.pem"
@@ -100,8 +100,11 @@ class AppTokenClientTests(unittest.TestCase):
 
         self.assertIn("key file", str(raised.exception))
         self.assertIn("errno 13", str(raised.exception))
-        self.assertNotIn("permission denied", str(raised.exception))
+        self.assertIn("readable by the Loom process", str(raised.exception))
+        self.assertIn("parent directories", str(raised.exception))
+        self.assertNotIn("/example/app-key.pem", str(raised.exception))
         self.assertNotIn(KEY_MARK, str(raised.exception))
+        self.assertIsNone(raised.exception.__context__)
 
     def test_the_app_client_sends_the_installation_token_and_refreshes_before_expiry(self):
         clock, signed = Clock(), []

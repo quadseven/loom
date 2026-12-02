@@ -567,6 +567,8 @@ class AppToken:
                 detail = "key file read failed"
                 if err.errno is not None:
                     detail += " (errno %d)" % err.errno
+                detail += (". Check that %s points to an existing file readable by the Loom "
+                           "process and that it can traverse the parent directories" % APP_KEY_FILE)
                 failure = "could not read the GitHub App private key: %s" % detail
             else:
                 failure = "could not read the GitHub App private key: %s" % secret_read_reason(err)
