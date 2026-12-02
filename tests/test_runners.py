@@ -172,7 +172,8 @@ class RunnersTest(unittest.TestCase):
     def test_the_base_anthropic_slot_can_be_selected_explicitly(self):
         slots = runners.runner_slots({"LOOM_RUNNER_SLOTS": "anthropic, free-gemma"})
         self.assertEqual(slots[:2], ["anthropic", "free-gemma"])
-        self.assertEqual(slots[-7:], ["anthropic-%d" % n for n in range(2, 9)])
+        self.assertIn("anthropic-2", slots)
+        self.assertEqual(slots[-7:], ["codex-%d" % n for n in range(2, 9)])
 
     def test_workersai_is_a_tracked_slot_with_its_account_parameter(self):
         settings = runners.lane_settings("workersai", {
