@@ -96,8 +96,8 @@ Read these first: `docs/OVERVIEW.md`, `docs/SDLC.md`, `docs/BRAIN.md`,
 | The base and final check run tests | `.loom/validation.conf`, `bus/contract.py` | The repo's `check` is a prose check script (section 8). The contract is unchanged. |
 | Changed Python tests must fail on the base | the runner's changed-test check | Skipped: it only runs for Python tests, and a business repo has none. A fix round is instead tied to the finding that sent it back. |
 | "A test that fails without the fix" at merge | merge gate, `bus/factory.py` | Applies to the `logic` class. Business documents are class `docs`, which merge on green checks and a review pass. The kit's own scripts are `logic` and keep the rule. |
-| The code reviewer bot reads a diff of code | `Grug - Elder`, one global `LOOM_REVIEW_CHECK` | A per-repo review check name (#3062) names a station-posted fact check for the business repo. |
-| One review check name for every repo | `review_check_name(env)` | Becomes a per-repo map. |
+| The code reviewer bot reads a diff of code | `Grug - Elder`, the global `LOOM_REVIEW_CHECK` | A per-repo review check name (#3062) names a station-posted fact check for the business repo. |
+| One review check name for every repo | `review_check_name(env, repo)` | Done: `LOOM_REVIEW_CHECKS` maps a repo to its own check; a repo not in it keeps the global one. |
 | Tickets restate each criterion as a proof check a lane or a live run can observe | `bus/brief_check.py`, `## Proof checks` | Kind-specific required sections and criteria (section 6). |
 | Lanes have no web | sandbox, `lanes/agent_sandbox.sh` | A fetch broker (section 9). Without it research cannot happen. |
 | A private repo may use any lane that does not train | `needs_public_repo` | A fail-closed allowlist per confidential repo (section 12). |
@@ -183,7 +183,15 @@ Rules:
 A kind is a label (`kind:research`, `kind:study`, `kind:memo`, `kind:outreach`,
 `kind:plan`) plus a `Kind:` brief header (#3069). A ticket of a kind must carry
 its question, its output path and the kind's criteria before the brief check
-lets it run. A ticket with no kind behaves as today.
+lets it run. A ticket with no `Kind:` header (or an unknown one) behaves as
+today. The brief check (`bus/brief_check.py`) enforces the required sections per
+the table below: the factory parks a kind ticket whose brief lacks a required
+section with `needs-brain`, the station refuses the claim, and the lane refuses
+to take it. A ticket held for this reason goes back to the queue with the
+section named, and goes on once its body carries the missing sections. The one
+exception is a memo's `Owner decision` section, which must be present and
+empty: the brain files the brief with the section present and left blank, the
+owner fills it in after review.
 
 Front matter every document carries:
 

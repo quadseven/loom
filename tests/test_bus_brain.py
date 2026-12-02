@@ -446,7 +446,7 @@ class SensitiveResumeTests(unittest.TestCase):
                 sha = path.split("/")[-2]
                 n = int(sha[3:])
                 passed = next(row[3] for row in entries if row[0] == n)
-                runs = [{"name": brain.review_check_name({}), "status": "completed",
+                runs = [{"name": brain.review_check_name({}, REPO), "status": "completed",
                          "conclusion": "success" if passed else "failure"}] if passed else []
                 return reply(200, {"check_runs": runs})
             if path.startswith("/repos/%s/issues/" % REPO):
@@ -1489,7 +1489,7 @@ class SensitiveResumeTests(unittest.TestCase):
                   ("GET", "/repos/%s/pulls" % REPO): reply(200, [self._ticketless_pr()]),
                   ("POST", "/graphql"): reply(200, {"data": {"repository": {"p6": node}}}),
                   ("GET", "/repos/%s/commits/head1/check-runs" % REPO):
-                      reply(200, {"check_runs": [{"name": brain.review_check_name(),
+                      reply(200, {"check_runs": [{"name": brain.review_check_name(repo=REPO),
                                                   "status": "completed",
                                                   "conclusion": "success"}]})}
         routes.update(lanes_routes(()))
@@ -2760,7 +2760,7 @@ class SensitiveResumeTests(unittest.TestCase):
                                     "details": details})
 
     def _passing_check(self):
-        return reply(200, {"check_runs": [{"name": brain.review_check_name(),
+        return reply(200, {"check_runs": [{"name": brain.review_check_name(repo=REPO),
                                            "status": "completed", "conclusion": "success"}]})
 
     def test_merge_refuses_a_sensitive_pr_with_an_open_high_finding(self):
@@ -2969,6 +2969,44 @@ class SensitiveResumeTests(unittest.TestCase):
         env = dict(self.TRUSTED, LOOM_REVIEW_CHECK="My Review")
         brain.merge(GitHub("t", transport=fake), REPO, 8, adopt=True, env=env)
         self.assertEqual(fake.calls[-1][0], "POST")
+
+    def test_adopt_holds_a_mapped_repo_for_its_own_review_check(self):
+        # LOOM_REVIEW_CHECKS names this repo's own check: the global
+        # Grug - Elder on the head is not enough, its own check is.
+        env = dict(self.TRUSTED, LOOM_REVIEW_CHECKS="%s=Fact_check" % REPO)
+        for name, merges in (("Grug - Elder", False), ("Fact check", True)):
+            with self.subTest(check=name):
+                runs = [{"name": name, "status": "completed", "conclusion": "success"}]
+                fake = Fake(*self._merge_replies_for_adopt({"runs": runs}))
+                if merges:
+                    brain.merge(GitHub("t", transport=fake), REPO, 8, adopt=True, env=env)
+                    self.assertEqual(fake.calls[-1][0], "POST")
+                else:
+                    with self.assertRaises(ValueError):
+                        brain.merge(GitHub("t", transport=fake), REPO, 8, adopt=True, env=env)
+                    self.assertFalse(any("/merge" in call[1] for call in fake.calls))
+
+    def test_adopt_holds_a_repo_not_in_the_map_for_the_global_review_check(self):
+        env = dict(self.TRUSTED, LOOM_REVIEW_CHECKS="example-owner/other=Fact_check")
+        for name, merges in (("Fact check", False), ("Grug - Elder", True)):
+            with self.subTest(check=name):
+                runs = [{"name": name, "status": "completed", "conclusion": "success"}]
+                fake = Fake(*self._merge_replies_for_adopt({"runs": runs}))
+                if merges:
+                    brain.merge(GitHub("t", transport=fake), REPO, 8, adopt=True, env=env)
+                    self.assertEqual(fake.calls[-1][0], "POST")
+                else:
+                    with self.assertRaises(ValueError):
+                        brain.merge(GitHub("t", transport=fake), REPO, 8, adopt=True, env=env)
+
+    def test_review_check_name_reads_the_per_repo_map(self):
+        env = {"LOOM_REVIEW_CHECK": "My Review",
+               "LOOM_REVIEW_CHECKS": "Example-Owner/Example-Repo=Fact__check  junk =x y="}
+        self.assertEqual(brain.review_check_name(env, REPO), "Fact check")
+        self.assertEqual(brain.review_check_name(env, "example-owner/other"), "My Review")
+        self.assertEqual(brain.review_check_name(env), "My Review")
+        self.assertEqual(brain.review_check_name({}, REPO), "Grug - Elder")
+        self.assertEqual(brain.review_checks(env), {REPO: "Fact check"})
 
     def test_review_check_passed_reads_past_the_first_page(self):
         first = [{"name": "check-%d" % i, "status": "completed", "conclusion": "success"}
@@ -4791,7 +4829,7 @@ class EscalateTests(unittest.TestCase):
             pr["head"] = dict(pr["head"], repo={"full_name": "someone-else/" + REPO.split("/")[1]})
         routes[("GET", "/pulls/8")] = reply(200, pr)
         routes[("GET", "/commits/abc123/check-runs")] = reply(200, {"check_runs": [
-            {"name": brain.review_check_name({}), "status": "completed", "conclusion": review}]})
+            {"name": brain.review_check_name({}, REPO), "status": "completed", "conclusion": review}]})
         return routes
 
     def test_escalate_refuses_a_ticket_whose_pull_request_has_nothing_to_fix(self):
@@ -6009,6 +6047,20 @@ class OnboardTests(unittest.TestCase):
                       env={"LOOM_REVIEW_CHECK": "My Review"})
         checked = [c[1] for c in fake.calls if "/check-runs?" in c[1]]
         self.assertTrue(checked and "check_name=My%20Review" in checked[0])
+
+    def test_prints_the_review_checks_line_for_a_check_other_than_the_global_one(self):
+        fake = FakeRepo(prs=[pr(9, "s9")], runs={"s9": 1})
+        fake.assertIn_ = lambda part, whole: None
+        lines = brain.onboard(GitHub("t", transport=fake), REPO, review_check="Fact check",
+                              env={"LOOM_REVIEW_CHECKS": "example-owner/other=Prose %s=Old" % REPO})
+        self.assertEqual(lines[-1], 'LOOM_REVIEW_CHECKS="example-owner/other=Prose %s=Fact_check"'
+                         % REPO)
+
+    def test_prints_no_review_checks_line_for_the_global_check(self):
+        fake = FakeRepo(prs=[pr(9, "s9")], runs={"s9": 1})
+        lines = brain.onboard(GitHub("t", transport=fake), REPO, review_check="Grug - Elder",
+                              env={})
+        self.assertFalse(any(l.startswith("LOOM_REVIEW_CHECKS=") for l in lines))
 
     def test_prints_loom_repos_with_the_repo_added_once(self):
         lines = self.run_onboard(FakeRepo())

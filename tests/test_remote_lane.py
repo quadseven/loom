@@ -434,6 +434,15 @@ class ClaimRejectionTests(unittest.TestCase):
         self.assertIn(self.rejection_line("no acceptance criteria"), err)
         self.assertIn("loom:queued", [x["name"] for x in gh.issues[4]["labels"]])
 
+    def test_a_kind_ticket_missing_a_required_section_is_not_claimed(self):
+        # loom#3069: a lane claim on a kind ticket whose brief lacks the
+        # kind's required sections returns the reason, not a bare failure.
+        body = "Kind: memo\n" + BODY
+        gh = FakeGitHub(body=body)
+        got, err = self.claim_err(gh)
+        self.assertIsNone(got)
+        self.assertIn("memo ticket missing required sections", err)
+
     def test_a_two_platform_ticket_is_rejected_with_the_split_reason(self):
         # loom#2929: the split hold at the lane's own claim check.
         gh = FakeGitHub(body=BODY.replace("Add the feature.", "Build it on iOS and on Android."))

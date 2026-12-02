@@ -9,8 +9,9 @@ and stuck tickets. Queue assignment runs on every station pass after claims.
 Neither needs a model:
 
 - A lane pull request whose checks have all finished, whose review check
-  (LOOM_REVIEW_CHECK) has run on its head commit, and that is mergeable,
-  green and free of unresolved threads is merged with bus.brain.merge (all
+  (the repo's LOOM_REVIEW_CHECKS entry, else LOOM_REVIEW_CHECK) has run on
+  its head commit, and that is mergeable, green and free of unresolved
+  threads is merged with bus.brain.merge (all
   of that function's own checks apply), and its ticket moves to loom:merged.
   Without the review check on its head commit it is never merged: every
   change is reviewed (the operator's rule), so it waits for the brain.
@@ -751,6 +752,15 @@ NO_AREA_NOTE = (
     "Held for the brain (needs-brain): this repo files every ticket under an area of "
     "play, and this ticket carries no `area:` label. Add the one `area:` label that "
     "names its area; no lane takes it until then.")
+
+# The note on a ticket of a kind whose brief lacks that kind's required sections
+# (Factory._no_kind_sections, brief_check.kind_required_sections).
+NO_KIND_NOTE = (
+    "Held for the brain (needs-brain): this ticket is of a kind (research, study, memo, "
+    "outreach or plan) and its brief lacks that kind's required sections. Add the missing "
+    "sections (docs/BUSINESS-MODE.md's Ticket kinds table); no lane takes it until then. "
+    "A memo's Owner decision section must be present and empty - the owner fills it in "
+    "after review.")
 
 REVIEW_FAILED_RUNG = "<!-- loom:review-failed-rung %d -->"
 REVIEW_FAILED_RUNG_RE = re.compile(r"<!-- loom:review-failed-rung (\d+) -->")
@@ -1990,6 +2000,7 @@ class Factory:
                  briefers: Sequence[str] = (),
                  review_check: str = DEFAULT_REVIEW_CHECK,
                  review_bot: str = DEFAULT_REVIEW_BOT,
+                 review_checks: Optional[Dict[str, str]] = None,
                  merge: Callable[..., Any] = brain.merge,
                  fix: Callable[..., Any] = brain.fix,
                  move: Callable[..., Any] = brain.move,
@@ -2023,6 +2034,9 @@ class Factory:
         # their comments and pull requests are not trusted.
         self.briefers = {b.lower() for b in briefers}
         self.review_check = review_check
+        # LOOM_REVIEW_CHECKS (brain.review_checks): a repo's own review check,
+        # keyed by the lower-cased repo; a repo not in it reads review_check.
+        self.review_checks = {k.lower(): v for k, v in (review_checks or {}).items()}
         self.review_bot = review_bot
         # The lint re-check for settled findings (merge_tier.run_ruff).
         self.lint_run = lint_run
@@ -2386,20 +2400,26 @@ class Factory:
         runs = self._runs[sha] = self._check_runs(repo, sha)
         if any(r.get("status") != "completed" for r in runs):
             return "wait"
-        if any(r.get("name") == self.review_check for r in runs):
+        if any(r.get("name") == self.check_for(repo) for r in runs):
             return "reviewed"
         if self.now - pushed_at <= REVIEW_GRACE:
             # A fresh push: its checks and review may not have started yet,
             # and the open threads still belong to the last head.
             return "wait"
         _say("%s#%d has no %s on its head commit; it waits for the brain"
-             % (repo, number, self.review_check))
+             % (repo, number, self.check_for(repo)))
         return "unreviewed"
 
-    def _reviewed_since(self, sha: str, since: float) -> bool:
+    def _reviewed_since(self, repo: str, sha: str, since: float) -> bool:
         """Has the review check finished on this commit at or after `since`?"""
-        return any(r.get("name") == self.review_check and _ts(r.get("completed_at")) >= since
+        check = self.check_for(repo)
+        return any(r.get("name") == check and _ts(r.get("completed_at")) >= since
                    for r in self._runs.get(sha, []))
+
+    def check_for(self, repo: str) -> str:
+        """The review check `repo` is held for: its own from review_checks,
+        else the global review_check."""
+        return self.review_checks.get(repo.lower()) or self.review_check
 
     # -- writes ----------------------------------------------------------
     def _threads(self, repo: str, number: int) -> List[Dict[str, Any]]:
@@ -2959,7 +2979,7 @@ class Factory:
         box_budget = no_change.active(comments) and bool(unproven_criteria(str(issue.get("body") or ""), ""))
         threads = self._trusted_open(repo, pr, open_threads)
         review_stuck = (not conflict_only and not box_budget
-                        and self._review_stuck(pr, _last_fix(comments), threads))
+                        and self._review_stuck(repo, pr, _last_fix(comments), threads))
         if review_stuck and self.hold_review_split(repo, issue, comments):
             return
         if checks_failing and not box_budget and self._past_no_change(repo, issue, comments):
@@ -2976,7 +2996,7 @@ class Factory:
         if (not conflict_only and not box_budget
                 and (review_stuck or stuck(comments, open_threads, checks_failing, age, self.now,
                                            no_test, tuple(unticked) + tuple(unproven), threads,
-                                           self.review_check, failing_names))
+                                           self.check_for(repo), failing_names))
                 and not self._climb_or_stop(repo, pr, issue, comments, why)):
             return
         notes = TEST_NOTES if no_test else FIX_NOTES
@@ -3070,12 +3090,13 @@ class Factory:
         self._hand_off_failed(repo, issue)
         return False
 
-    def _review_stuck(self, pr: Dict[str, Any], last: str,
+    def _review_stuck(self, repo: str, pr: Dict[str, Any], last: str,
                       threads: Sequence[Dict[str, Any]]) -> bool:
         sha = str((pr.get("head") or {}).get("sha") or "")
+        check = self.check_for(repo)
         output = next((r.get("output") or {} for r in self._runs.get(sha, [])
-                       if r.get("name") == self.review_check and r.get("conclusion") == "failure"), {})
-        return review_findings_remain(last, threads, self.review_check, "\n".join(
+                       if r.get("name") == check and r.get("conclusion") == "failure"), {})
+        return review_findings_remain(last, threads, check, "\n".join(
             str(output.get(field) or "") for field in ("title", "summary", "text")))
 
     def hold_review_split(self, repo: str, issue: Dict[str, Any],
@@ -3380,7 +3401,7 @@ class Factory:
             return
         comments = self._comments(repo, int(issue["number"]))
         ended = no_change_at(comments)
-        if (ended and not self._reviewed_since(sha, ended)
+        if (ended and not self._reviewed_since(repo, sha, ended)
                 and self.now - ended <= REVIEW_GRACE):
             return  # the review the lane asked for has not answered yet
         self._judge(repo, number, full, issue, comments, review, sensitive)
@@ -3635,13 +3656,13 @@ class Factory:
         elif review == "reviewed":
             self._land_or_ask_test(repo, number, full, issue, comments, sensitive)
 
-    def _split_summary(self, issue: Dict[str, Any], sha: str) -> Optional[str]:
+    def _split_summary(self, repo: str, issue: Dict[str, Any], sha: str) -> Optional[str]:
         """The review check's summary when it is the only failing check and
         failed on a note asking for a split (bus/split.py), else None."""
         if needs_human(_labels(issue)):
             return None
         failed = [r for r in self._runs.get(sha, []) if r.get("conclusion") not in GREEN]
-        if len(failed) != 1 or failed[0].get("name") != self.review_check:
+        if len(failed) != 1 or failed[0].get("name") != self.check_for(repo):
             return None
         output = failed[0].get("output") or {}
         title, summary = str(output.get("title") or ""), str(output.get("summary") or "")
@@ -3714,7 +3735,7 @@ class Factory:
         that cannot split it (loom#1218). Any other failing check or finding
         goes back as before. False leaves the pull request to the usual
         paths, as does a note that leaves nothing to split on."""
-        summary = self._split_summary(issue, sha)
+        summary = self._split_summary(repo, issue, sha)
         if summary is None:
             return False
         ticket = int(issue["number"])
@@ -4577,7 +4598,7 @@ class Factory:
         re-run and fix round follow. The update moves the head, so every
         check and the review run again before it can land."""
         failed = [r for r in self._runs.get(sha, []) if r.get("conclusion") not in GREEN]
-        if not failed or any(r.get("name") == self.review_check for r in failed):
+        if not failed or any(r.get("name") == self.check_for(repo) for r in failed):
             return False
         if not self._behind(repo, full) or not self._green_on_base(repo, full, failed):
             return False
@@ -4616,7 +4637,7 @@ class Factory:
         not an Actions job, or when the jobs already had their second run."""
         failed = [r for r in self._runs.get(sha, [])
                   if r.get("conclusion") in ("failure", "timed_out", "cancelled")]
-        if not failed or any(r.get("name") == self.review_check for r in failed):
+        if not failed or any(r.get("name") == self.check_for(repo) for r in failed):
             return False
         ids = set()
         for run in failed:
@@ -4643,7 +4664,7 @@ class Factory:
         usual paths, as it did before this re-run existed."""
         runs = self._runs.get(sha, [])
         try:
-            names = flake.flaky_names(self.gh, repo, runs, (self.review_check, self.plan_check))
+            names = flake.flaky_names(self.gh, repo, runs, (self.check_for(repo), self.plan_check))
             if not names or not flake.rerun_once(self.gh, repo, runs, names):
                 return False
         except GitHubOutage:
@@ -4665,7 +4686,7 @@ class Factory:
         the pull request (a second partial result goes to the usual paths)."""
         failed = [r for r in self._runs.get(sha, [])
                   if r.get("conclusion") not in GREEN]
-        review = [r for r in failed if r.get("name") == self.review_check]
+        review = [r for r in failed if r.get("name") == self.check_for(repo)]
         if len(review) != 1 or len(failed) != 1:
             return False
         output = review[0].get("output") or {}
@@ -4719,17 +4740,17 @@ class Factory:
         runs = self._runs.get(sha)
         if runs is None:
             runs = self._runs[sha] = self._check_runs(repo, sha)
-        return any(r.get("name") == self.review_check and r.get("conclusion") == "failure"
+        return any(r.get("name") == self.check_for(repo) and r.get("conclusion") == "failure"
                    and degraded_review(str((r.get("output") or {}).get("title") or ""),
                                        str((r.get("output") or {}).get("summary") or ""))
                    for r in runs)
 
-    def _review_degraded(self, sha: str) -> bool:
+    def _review_degraded(self, repo: str, sha: str) -> bool:
         """True when the only non-green run on this head is the review check
         and its output is a degraded review, not a verdict."""
         failed = [r for r in self._runs.get(sha, [])
                   if r.get("conclusion") not in GREEN]
-        if len(failed) != 1 or failed[0].get("name") != self.review_check:
+        if len(failed) != 1 or failed[0].get("name") != self.check_for(repo):
             return False
         output = failed[0].get("output") or {}
         return degraded_review(str(output.get("title") or ""),
@@ -4743,7 +4764,7 @@ class Factory:
         (2026-11-16): nothing stands in for the check, so the pull request
         waits for the check to rerun instead of going back to a fix round.
         True when it holds."""
-        if not self._review_degraded(sha):
+        if not self._review_degraded(repo, sha):
             return False
         _say("%s#%d waits for the review check to rerun on head %s: its review "
              "was degraded and it was already asked again" % (repo, number, sha[:12]))
@@ -5036,7 +5057,7 @@ class Factory:
         and the merge was refused every pass (2026-10-21). A person's change
         request, another bot's, and one newer than the passing check stay."""
         passed = [_ts(r.get("completed_at")) for r in self._runs.get(sha, [])
-                  if r.get("name") == self.review_check and r.get("conclusion") in GREEN]
+                  if r.get("name") == self.check_for(repo) and r.get("conclusion") in GREEN]
         if not sha or not passed:
             return False
         cleared = max(passed)
@@ -5053,7 +5074,7 @@ class Factory:
                          {"event": "DISMISS", "message":
                           "Superseded: %s passed on this head commit after this review. "
                           "The factory dismisses the review bot's change request that "
-                          "its own later review cleared." % self.review_check})
+                          "its own later review cleared." % self.check_for(repo)})
             dismissed += 1
         if dismissed:
             self.actions += 1
@@ -6000,12 +6021,14 @@ class Factory:
             # claimed over the cap, so it is not held here.
             self._waiting(repo, issue["number"], CAP_WAIT)
             return "waits: " + CAP_WAIT
-        held = (self._brief_wait(repo, issue) or self._no_criteria(repo, issue)
-                or self._live_only_wait(repo, issue) or self._no_test(repo, issue)
-                or self._no_split(repo, issue)
-                or self._no_area(repo, issue) or self._superseded_or_blocked(repo, issue))
-        if held:
-            return "waits: " + held
+        # AI-REVIEW 2026-12-01 [static analyzer] 0322d894 (PR #3813):
+        # Keep the hold order without adding a branch for each new rule.
+        for check in (self._brief_wait, self._no_criteria, self._no_kind_sections,
+                      self._live_only_wait, self._no_test, self._no_split,
+                      self._no_area, self._superseded_or_blocked):
+            held = check(repo, issue)
+            if held:
+                return "waits: " + held
         barred = labels.no_lane_runs(_labels(issue))
         if barred:
             # Placed on a lane it would hold that slot busy for hours: the
@@ -6078,6 +6101,25 @@ class Factory:
         reason = "names no test in an acceptance box"
         self._waiting(repo, number, reason)
         return reason
+
+    def _no_kind_sections(self, repo: str, issue: Dict[str, Any]) -> str:
+        """Why a queued kind ticket whose brief lacks required sections gets no lane,
+        or "" (brief_check.kind_required_sections, the station's claim refusal).
+        Like _no_criteria it gains needs-brain and one note naming the missing
+        sections, once."""
+        verdict = brief_check.kind_required_sections(str(issue.get("body") or ""))
+        if verdict is None:
+            return ""
+        number = int(issue["number"])
+        if "needs-brain" not in _labels(issue):
+            self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
+                         {"labels": ["needs-brain"]})
+            issue["labels"] = list(issue.get("labels") or []) + [{"name": "needs-brain"}]
+            notify.post(self.gh, repo, number, NO_KIND_NOTE, notify.HELD)
+            self.actions += 1
+            _say("held queued %s#%d for the brain: %s" % (repo, number, verdict.reason))
+        self._waiting(repo, number, verdict.reason)
+        return verdict.reason
 
     def _live_only_wait(self, repo: str, issue: Dict[str, Any]) -> str:
         """Keep a live-only brief in the queue and record its hold once."""
