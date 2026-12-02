@@ -27,6 +27,8 @@ Neither needs a model:
   alone is sent back however old the pull request is (loom#1963). The station's
   hand-back (bus/station.py _post_fix_or_escalate), which usually sends a
   round before this pass sees the pull request, applies the same test.
+- A stale, unclaimed fix-round ticket whose current pull request is ready
+  returns to loom:pr instead of being sent to another lane.
 - Landing keeps the default branch green and nothing stale. A ready pull
   request behind its base lands as it stands when GitHub reports it
   mergeable, no rule on the base requires up-to-date branches (loom#2482,
@@ -212,7 +214,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import quote
 
 from . import bug_refs, human_claims, no_change
-from . import already_done, answer, bench, brain, brain_hold, brief_check, change_class, claimed, closing, comment_findings, converge, criteria_gate, flake, history, hold_boxes, hunk_overlap, hunt_plan, labels, landing, merge_tier, merge_verdict, naming, notify, operator_hold, pr_repair, scope_fit, split, stale_claims, status, tickets, vacuous
+from . import already_done, answer, bench, brain, brain_hold, brief_check, change_class, claimed, closing, comment_findings, converge, criteria_gate, fixrounds, flake, history, hold_boxes, hunk_overlap, hunt_plan, labels, landing, merge_tier, merge_verdict, naming, notify, operator_hold, pr_repair, scope_fit, split, stale_claims, status, tickets, vacuous
 from .github import GitHub, GitHubError, GitHubOutage, RateLimited, ShadowHeld, rest_login
 from .labels import HUMAN_LABELS, NEEDS_HUMAN, REMOTE_LANES, needs_human
 from . import ready_wait, runners
@@ -5476,10 +5478,19 @@ class Factory:
         if any(CLAIM_RE.match(str(c.get("body") or "")) and _ts(c.get("created_at")) >= since
                for c in comments):
             return
-        if self._move_capped(repo, issue, comments):
-            return
         if "%s#%d" % (repo, number) in self.in_inbox:
             return  # its brief is written and the run is starting
+        if self._ready_fix_round(repo, issue, comments):
+            old = _lane(issue)
+            self.move(self.gh, repo, number, "pr")
+            issue["labels"] = [{"name": label} for label in brain._moved_labels(
+                _labels(issue), "pr", None)]
+            self.load[old] = self.load.get(old, 0) - 1
+            self.actions += 1
+            _say("returned ready fix round %s#%d to loom:pr" % (repo, number))
+            return
+        if self._move_capped(repo, issue, comments):
+            return
         old = _lane(issue)
         rung = current_rung(issue)
         lanes = self._stall_lanes(repo, issue, rung)
@@ -5501,6 +5512,35 @@ class Factory:
                           "%s waits as long" % (hours, old, lane))
             return
         self._move_stalled(repo, issue, lane, hours, rung)
+
+    def _ready_fix_round(self, repo: str, issue: Dict[str, Any],
+                         comments: Sequence[Dict[str, Any]]) -> bool:
+        """Whether this unclaimed fix round's linked pull request is ready."""
+        fix = next((comment for comment in reversed(comments)
+                    if brain._is_brain_fix(comment, self.trusted)), {})
+        reference = fixrounds.pull_of(str(fix.get("body") or ""))
+        if reference is None or reference[0].lower() != repo.lower():
+            return False
+        number, ticket = reference[1], int(issue["number"])
+        pr = next((item for item in self._open_pull_requests(repo)
+                   if int(item.get("number") or 0) == number), None)
+        if (pr is None or not self._is_lane_pr(pr)
+                or ((pr.get("head") or {}).get("repo") or {}).get("full_name") != repo
+                or self._association(repo, pr) != (repo, ticket)):
+            return False
+        return self._fix_round_head_ready(repo, number)
+
+    def _fix_round_head_ready(self, repo: str, number: int) -> bool:
+        """Check readiness after confirming both APIs report the same open head."""
+        full = self.gh.rest("GET", "/repos/%s/pulls/%d" % (repo, number)).data or {}
+        sha = str((full.get("head") or {}).get("sha") or "")
+        if (full.get("state") != "open" or full.get("merged_at")
+                or full.get("mergeable") is not True or not sha):
+            return False
+        details = brain._pr_graphql(self.gh, repo, number)
+        if str(details.get("headRefOid") or "") != sha:
+            return False
+        return merge_verdict.ready_verdict(details, self.review_bot).ready
 
     def _requeue(self, repo: str, issue: Dict[str, Any], why: str, counted: bool = True) -> None:
         """Return a briefed ticket no lane will run to loom:queued with no lane
