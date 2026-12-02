@@ -87,7 +87,7 @@ def _valid_pin(pin: Any) -> bool:
     kind = pin.get("kind", "env")
     if kind == "env":
         return bool(KEY.fullmatch(str(pin.get("key", ""))))
-    if kind == "dict_dev":
+    if kind in ("dict_dev", "json_dev"):
         return bool(KEY.fullmatch(str(pin.get("entry", ""))))
     return kind == "gitlink"
 
@@ -150,9 +150,22 @@ def _replace_dev(text: str, entry: str, revision: str) -> str:
     return text[:start] + revision + text[start + 40:]
 
 
+def _replace_json_dev(text: str, entry: str, revision: str) -> str:
+    """Update one JSON drift entry's `dev` SHA while preserving formatting."""
+    data = json.loads(text)
+    if not isinstance(data, dict) or not isinstance(data.get(entry), dict):
+        raise ValueError("drift entry %s must occur exactly once" % entry)
+    if not SHA.fullmatch(str(data[entry].get("dev", ""))):
+        raise ValueError("drift dev field must occur exactly once with a SHA")
+    return _replace_dev(text, entry, revision)
+
+
 def _replace_text(text: str, pin: dict[str, str], revision: str) -> str:
-    if pin.get("kind", "env") == "dict_dev":
+    kind = pin.get("kind", "env")
+    if kind == "dict_dev":
         return _replace_dev(text, pin["entry"], revision)
+    if kind == "json_dev":
+        return _replace_json_dev(text, pin["entry"], revision)
     return _replace_pin(text, pin["key"], revision)
 
 
