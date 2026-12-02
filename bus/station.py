@@ -10074,7 +10074,13 @@ class Station:
                          failures: List[str]) -> None:
         """No more fix rounds: the ticket goes to loom:failed with one note
         naming what still fails, and into the hand-off pool
-        (labels.HANDOFF). Another round would repeat the last one."""
+        (labels.HANDOFF). Another round would repeat the last one. A ticket
+        already failed and in the hand-off pool was stopped before: it gets no
+        second note (one ticket got 19 on 2026-12-01)."""
+        names = _label_names(self._issue(repo, number))
+        if "loom:failed" in names and labels.HANDOFF in names:
+            _say("%s#%d: fix rounds already stopped; no second note" % (repo, number))
+            return
         note = FIX_STOP_TEXT % (pr_number, why, converge.summary(failures) or "see the last "
                                 "fix round", labels.HANDOFF)
         try:

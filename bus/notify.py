@@ -19,8 +19,12 @@ any direct post to an issue's comments outside this module and its allowlist.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import re
 import sys
+import time
 from typing import Any
 
 # Outcomes a person reads.
@@ -126,5 +130,69 @@ def post(gh: Any, repo: str, number: Any, body: str, kind: str) -> Any:
         raise UnknownKind("%r is not a comment kind (%s); a routine event is a status "
                           "event, see bus/notify.py" % (kind, ", ".join(sorted(KINDS))))
     check_visible(body, "a %s comment on %s#%s" % (kind, repo, number))
-    return gh.rest("POST", "/repos/%s/issues/%d/comments" % (repo, int(number)),
+    ledger = ledger_path()
+    key = note_key(repo, int(number), body)
+    if ledger and posted_before(ledger, key):
+        # The same note is already on this issue: another copy only emails the
+        # operator again (one stop note went out 19 times in 16 hours, 2026-12-01).
+        print("notify: %s#%s already has this %s comment; not posting it again"
+              % (repo, number, kind), file=sys.stderr)
+        return None
+    resp = gh.rest("POST", "/repos/%s/issues/%d/comments" % (repo, int(number)),
                    {"body": body})
+    if ledger:
+        remember(ledger, key)
+    return resp
+
+
+REPEAT_WINDOW = 7 * 86400
+LEDGER_LINES = 20000
+_FOOTER = re.compile(r"^\s*(Posted by:.*|<!--.*?-->)\s*$", re.M)
+
+
+def ledger_path() -> str:
+    """The station's record of posted notes, $LOOM_HOME/state/notify-posted.jsonl;
+    "" when LOOM_HOME is unset (tests, a bare CLI), which turns the check off."""
+    home = os.environ.get("LOOM_HOME", "")
+    return os.path.join(home, "state", "notify-posted.jsonl") if home else ""
+
+
+def note_key(repo: str, number: int, body: str) -> str:
+    """One note on one issue, footer and marker lines aside, whitespace collapsed."""
+    text = " ".join(_FOOTER.sub("", body or "").split())
+    return hashlib.sha256(("%s#%d\n%s" % (repo, number, text)).encode()).hexdigest()
+
+
+def posted_before(path: str, key: str, now: float | None = None) -> bool:
+    """Whether `key` was posted within REPEAT_WINDOW. An unreadable ledger
+    answers False, so a note is never lost to it."""
+    cutoff = (time.time() if now is None else now) - REPEAT_WINDOW
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if row.get("key") == key and float(row.get("at", 0)) >= cutoff:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def remember(path: str, key: str, now: float | None = None) -> None:
+    """Record a posted note, keeping the newest LEDGER_LINES rows."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        rows = []
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as handle:
+                rows = handle.readlines()[-(LEDGER_LINES - 1):]
+        rows.append(json.dumps({"key": key, "at": time.time() if now is None else now}) + "\n")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.writelines(rows)
+        os.replace(tmp, path)
+    except OSError as err:
+        print("notify: could not record a posted note (%s)" % err, file=sys.stderr)
