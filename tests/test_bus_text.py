@@ -84,9 +84,12 @@ class ScrubMentionsTest(unittest.TestCase):
             text.scrub_mentions("cc @Trusted-One and @stranger", allow=("trusted-one",)),
             "cc @Trusted-One and `@stranger`")
 
-    def test_the_environment_allowlist_is_read_at_each_call(self):
+    def test_the_environment_allowlist_is_only_used_when_a_caller_scopes_it(self):
         with mock.patch.dict(os.environ, {text.MENTION_ALLOW_ENV: " alpha , Beta "}):
             self.assertEqual(text.scrub_mentions("@alpha @beta @gamma"),
+                             "`@alpha` `@beta` `@gamma`")
+            self.assertEqual(text.scrub_mentions("@alpha @beta @gamma",
+                                                 allow=text.mention_allowlist()),
                              "@alpha @beta `@gamma`")
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop(text.MENTION_ALLOW_ENV, None)

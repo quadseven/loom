@@ -36,7 +36,7 @@ import zlib
 from urllib.parse import urlsplit
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple, Union
 
 from . import fixrounds, notify, proof, provenance, shadow, status, text as _text
 from .github_lite import GitHubError, rest_login  # noqa: F401 - re-exported: callers import them from here
@@ -756,13 +756,20 @@ class GitHub:
 
     def rest(self, method: str, path: str, body: Any = None,
              etag: Optional[str] = None, ok: Tuple[int, ...] = (),
-             issue: Optional[Callable[[str], Response]] = None) -> Response:
+             issue: Optional[Callable[[str], Response]] = None,
+             mention_allow: Optional[Iterable[str]] = None) -> Response:
         """One request. `issue`, when given, answers the single-issue read a
         ticket's first comments page makes for its body's status section
         (_with_body_events), so a caller that already holds that issue
         (bus/issue_reads.py) does not read it again (loom#2078)."""
         self._check_outage(method, path)
-        body = self._without_mentions(method, body)
+        scoped_allow = ()
+        if (method in ("POST", "PATCH")
+                and re.fullmatch(r"/repos/[^/]+/[^/]+/issues(?:/\d+)?", path)
+                and isinstance(body, dict)
+                and str(body.get("body") or "").startswith(_text.BUSINESS_DIGEST_MARKER)):
+            scoped_allow = mention_allow or ()
+        body = self._without_mentions(method, body, scoped_allow)
         body = self._keep_status_section(method, path, body)
         body = self._guard_public_write(method, path, body)
         self._refuse_empty_comment(method, path, body)
@@ -980,7 +987,7 @@ class GitHub:
         return dict(variables, body=cleaned)
 
     @staticmethod
-    def _without_mentions(method: str, body: Any) -> Any:
+    def _without_mentions(method: str, body: Any, allow: Iterable[str] = ()) -> Any:
         """A write's text with every would-be mention wrapped in backticks. A
         decorator or a CSS at-rule in plain text is a mention of whoever owns
         that login, and a mention cannot be undone (loom#1394). Every
@@ -992,7 +999,7 @@ class GitHub:
         found = body
         for holder in (body, body.get("variables")):
             if isinstance(holder, dict) and isinstance(holder.get("body"), str):
-                clean = _text.scrub_mentions(holder["body"])
+                clean = _text.scrub_mentions(holder["body"], allow=allow)
                 if clean != holder["body"]:
                     if found is body:
                         found = copy.copy(body)

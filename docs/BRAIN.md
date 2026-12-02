@@ -1071,10 +1071,11 @@ a code span or fenced block in backticks (`bus/text.py`, `scrub_mentions`);
 a GraphQL reply is scrubbed the same way, and so is the body `bus.pr_repair`
 writes. Text already in a code span or fence, email addresses, and words after
 a slash (URLs, `provider/@org/model`) are left as they are. Loom mentions
-nobody by default; `LOOM_MENTION_ALLOW` (comma separated logins) names the few
-it may. The check that refuses the review bot's short name after an at-sign
-still runs first and is not weakened by the scrub. Text written by the lane
-runner shell scripts does not pass through here.
+nobody by default. The station reads `LOOM_MENTION_ALLOW` only when it writes
+the weekly business digest issue; other issue, pull request and comment writes
+keep every mention wrapped. The check that refuses the review bot's short name
+after an at-sign still runs first and is not weakened by the scrub. Text
+written by the lane runner shell scripts does not pass through here.
 
 ## Claim and outcome
 

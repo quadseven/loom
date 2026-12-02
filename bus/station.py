@@ -309,6 +309,30 @@ IN_FLIGHT_ONLY_RE = re.compile(r"\A\d+ in flight( since the last report)?\.?\Z",
 DIGEST_LABEL = "loom:digest"
 DIGEST_TITLE = "Loom asks digest"
 DIGEST_MARKER = "<!-- loom:digest v1 -->"
+BUSINESS_DIGEST_LABEL = "loom:business-digest"
+BUSINESS_DIGEST_TITLE = "Business weekly digest"
+BUSINESS_DIGEST_STATE = "business-digests.json"
+BUSINESS_DIGEST_MARKER = _text.BUSINESS_DIGEST_MARKER
+BUSINESS_DIGEST_HEADINGS = (
+    "Documents merged this week",
+    "Pull requests and drafts waiting for the owner",
+    "Open disagreements",
+    "Claims the fact check failed",
+    "Sources that no longer load",
+    "Spend against the weekly cap",
+    "Next epic questions",
+)
+BUSINESS_KINDS = ("research", "study", "memo", "outreach", "plan")
+BUSINESS_CHILD_STATES = frozenset(("loom:triage", "loom:queued", "loom:briefed", "loom:running",
+                                   "loom:pr", "loom:merged", "loom:shipped", "loom:verified",
+                                   "loom:failed"))
+BUSINESS_HOST_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"[A-Za-z]{2,}(?![A-Za-z0-9_-])")
+BUSINESS_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+BUSINESS_URL_RE = re.compile(r"(?i)(?:https?://|www\.)\S+")
+BUSINESS_REPO_REF_RE = re.compile(r"\b[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+\b")
+BUSINESS_ISSUE_REF_RE = re.compile(r"#\d+\b")
 # Room kept for the mention, which _send adds in front.
 MENTION_ROOM = 40
 # The hourly grug:idle search: GitHub search serves at most 100 per page and
@@ -1208,6 +1232,28 @@ def repo_open_pr_caps(raw: str) -> Dict[str, int]:
     return caps
 
 
+def _money_setting(raw: str, name: str) -> Optional[float]:
+    """A non-negative dollar cap, or None when the setting is blank."""
+    if not str(raw or "").strip():
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError("%s is not a dollar amount" % name) from None
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("%s is not a non-negative dollar amount" % name)
+    return value
+
+
+def _business_weekly_cap(env: Dict[str, str]) -> Optional[float]:
+    try:
+        return _money_setting(env.get("LOOM_BUSINESS_WEEKLY_USD", ""),
+                              "LOOM_BUSINESS_WEEKLY_USD")
+    except ValueError as err:
+        _say("ignoring the business weekly cap: %s" % err)
+        return None
+
+
 class Settings:
     def __init__(self, home: str, repos: List[str], authors: List[str],
                  owners: List[str], status_repo: str = "", webhook_ssm: str = "",
@@ -1276,7 +1322,9 @@ class Settings:
                  log_capture_hours: float = log_capture.DEFAULT_RETENTION_HOURS,
                  metrics_reserve: int = metrics.REQUEST_RESERVE,
                  metrics_seconds: float = metrics.STEP_SECONDS,
-                 host_load_gate: bool = False) -> None:
+                 host_load_gate: bool = False,
+                 business_repos: Sequence[str] = (),
+                 business_weekly_usd: Optional[float] = None) -> None:
         self.home = home
         # The host load check before a local claim (lanes/host_load.sh,
         # loom#3303): off for a Settings built in code, so a test never
@@ -1382,6 +1430,10 @@ class Settings:
         # reports; empty forwards each report as it is posted.
         self.report_digest = tuple(report_digest)
         self.repos = repos
+        # Confidential business repos receive one in-place digest each week.
+        # from_env maps the existing enrollment list to this narrower station step.
+        self.business_repos = list(business_repos)
+        self.business_weekly_usd = business_weekly_usd
         self.authors = authors
         # LOOM_TRUSTED_BRIEFERS: another operator's logins whose loom:ticket
         # briefs this Loom builds (tickets.brief_author_trusted). Ownership,
@@ -1460,6 +1512,7 @@ class Settings:
         except ValueError as err:
             _say("ignoring the anthropic budget: %s" % err)
             budget = spend.Budget()
+        business_weekly_usd = _business_weekly_cap(env)
         return cls(home, words("LOOM_REPOS"), words("LOOM_BRIEF_AUTHORS"),
                    words("LOOM_REPO_OWNERS"),
                    status_repo=env.get("LOOM_STATUS_REPO", "").strip() or _origin_repo(),
@@ -1545,6 +1598,8 @@ class Settings:
                    urgency_config=urgency.Config.from_env(env),
                    pass_deadline=_pass_deadline(env.get("LOOM_PASS_DEADLINE", "")),
                    decision_window_days=_decision_window_days(env.get("LOOM_DECISION_WINDOW_DAYS", "")),
+                   business_repos=words("LOOM_CONFIDENTIAL_REPOS"),
+                   business_weekly_usd=business_weekly_usd,
                    host_load_gate=True)
 
 
@@ -7357,7 +7412,7 @@ class Station:
         loop_started = time.monotonic()
         steps = self._loop_steps()
         self._note_every_pass()
-        paused = self._paused_steps((*steps, self.post_metrics))
+        paused = self._paused_steps((*steps, self.weekly_business_digest, self.post_metrics))
         self._run_due_steps(paused)
         rotation_path = os.path.join(self.state, STEP_ROTATION_FILE)
         rotation = _read_json(rotation_path, {}, strict=False)
@@ -7533,6 +7588,18 @@ class Station:
         # The rewrite step: finished jobs every pass, new jobs hourly (loom#3791).
         if not self._deferred():
             self._rewrite_due(paused)
+
+        # The business digest has a weekly deadline and should not wait for a
+        # full turn of the ordinary step rotation to come around.
+        if "weekly_business_digest" in paused:
+            _say("step weekly_business_digest paused (LOOM_PAUSED_STEPS)")
+        elif not self._deferred():
+            try:
+                self._timed(self.weekly_business_digest)
+            except RateLimited:
+                raise
+            except (GitHubError, OSError, ValueError) as err:
+                _say("weekly_business_digest failed: %s" % err)
 
         if not self.s.metrics_goal:
             return
@@ -12264,6 +12331,270 @@ class Station:
         local = time.localtime(self.now)
         today = time.strftime("%Y-%m-%d", local)
         return today, local.tm_hour >= self.s.digest_hour and sent.get("digest") != today
+
+    def weekly_business_digest(self) -> None:
+        """Edit each enrolled business repo's digest once, on Monday."""
+        local = time.localtime(self.now)
+        enrolled = {repo.lower() for repo in self.s.business_repos}
+        repos = [repo for repo in self.s.repos
+                 if repo.lower() in enrolled and tickets.REPO_RE.fullmatch(repo)]
+        if not repos or local.tm_wday != 0 or local.tm_hour < self.s.digest_hour:
+            return
+        week = time.strftime("%G-W%V", local)
+        start = (datetime.fromtimestamp(self.now).replace(hour=0, minute=0, second=0,
+                                                          microsecond=0)
+                 - timedelta(days=local.tm_wday)).timestamp()
+        path = os.path.join(self.state, BUSINESS_DIGEST_STATE)
+        saved = _read_json(path, {}, strict=False)
+        saved = saved if isinstance(saved, dict) else {}
+        for repo in repos:
+            if saved.get(repo) == week:
+                continue
+            body = self._business_digest_body(repo, start)
+            number = self._business_digest_issue(repo, body)
+            saved[repo] = week
+            _write_json(path, saved)
+            _say("updated weekly business digest in %s issue #%d" % (repo, number))
+
+    def _business_digest_issue(self, repo: str, body: str) -> int:
+        found = self._paginate("/repos/%s/issues?labels=%s&state=all&per_page=100"
+                               % (repo, BUSINESS_DIGEST_LABEL))
+        issues = sorted((i for i in found if isinstance(i, dict)
+                         and "pull_request" not in i and str(i.get("number", "")).isdigit()),
+                        key=lambda i: int(i["number"]))
+        if issues:
+            number = int(issues[0]["number"])
+            if str(issues[0].get("state") or "open").lower() != "open":
+                closing.reopen(self.gh, repo, number,
+                               "The weekly business digest has been updated.")
+            self.gh.rest("PATCH", "/repos/%s/issues/%d" % (repo, number),
+                         {"body": body},
+                         mention_allow=_text.mention_allowlist())
+            return number
+        made = self.gh.rest("POST", "/repos/%s/issues" % repo, {
+            "title": BUSINESS_DIGEST_TITLE, "labels": [BUSINESS_DIGEST_LABEL], "body": body},
+                            mention_allow=_text.mention_allowlist()).data
+        if not isinstance(made, dict) or not str(made.get("number", "")).isdigit():
+            raise GitHubError("no business digest issue was created in %s" % repo)
+        return int(made["number"])
+
+    def _business_digest_body(self, repo: str, start: float) -> str:
+        merged = self._business_merged_pulls(repo, start)
+        opened = self._business_open_pulls(repo)
+        relevant = merged + opened
+        checks = {int(pr["number"]): self._business_check_runs(repo, pr)
+                  for pr in relevant if str(pr.get("number", "")).isdigit()}
+        sections = {
+            BUSINESS_DIGEST_HEADINGS[0]: self._business_document_lines(repo, merged),
+            BUSINESS_DIGEST_HEADINGS[1]: self._business_waiting_lines(opened),
+            BUSINESS_DIGEST_HEADINGS[2]: self._business_disagreement_lines(repo, opened),
+            BUSINESS_DIGEST_HEADINGS[3]: self._business_fact_lines(opened, checks),
+            BUSINESS_DIGEST_HEADINGS[4]: self._business_source_lines(relevant, checks),
+            BUSINESS_DIGEST_HEADINGS[5]: [self._business_spend_line(start)],
+            BUSINESS_DIGEST_HEADINGS[6]: self._business_epic_lines(repo),
+        }
+        lines = [BUSINESS_DIGEST_MARKER, ""]
+        for heading in BUSINESS_DIGEST_HEADINGS:
+            lines.append("## " + heading)
+            lines.extend(sections[heading] or ["- None."])
+            lines.append("")
+        body = "\n".join(lines).rstrip() + "\n"
+        return _text.scrub_mentions(body, allow=_text.mention_allowlist())
+
+    def _business_merged_pulls(self, repo: str, start: float) -> List[Dict[str, Any]]:
+        """Merged pull requests in the current business week."""
+        found = self.gh.paginate("/repos/%s/pulls?state=closed&sort=updated"
+                                 "&direction=desc&per_page=100" % repo)
+        return [pr for pr in found if isinstance(pr, dict) and pr.get("merged_at")
+                and start <= (self._epoch(str(pr.get("merged_at"))) or 0) <= self.now]
+
+    def _business_open_pulls(self, repo: str) -> List[Dict[str, Any]]:
+        """Open pull requests the business owner may need to review."""
+        found = self.gh.paginate("/repos/%s/pulls?state=open&per_page=100" % repo)
+        return [pr for pr in found if isinstance(pr, dict)
+                and str(pr.get("state") or "open") == "open"
+                and str(pr.get("number", "")).isdigit()]
+
+    def _business_pull_text(self, repo: str, pull: Dict[str, Any]) -> Tuple[str, List[Any]]:
+        """The pull request body and changed Markdown needed for its digest rows."""
+        number = int(pull["number"])
+        files = self.gh.paginate("/repos/%s/pulls/%d/files?per_page=100" % (repo, number))
+        parts = [str(pull.get("body") or "")]
+        head = pull.get("head") if isinstance(pull.get("head"), dict) else {}
+        sha = str(head.get("sha") or "")
+        for item in files:
+            if not isinstance(item, dict):
+                continue
+            patch = item.get("patch")
+            if isinstance(patch, str):
+                parts.append(patch)
+            if str(item.get("filename") or "").lower().endswith(".md") and sha:
+                path = quote(str(item["filename"]), safe="/")
+                response = self.gh.rest("GET", "/repos/%s/contents/%s?ref=%s" %
+                                        (repo, path, quote(sha, safe="")), ok=(404,))
+                data = response.data
+                if (response.status != 404 and isinstance(data, dict)
+                        and data.get("encoding") == "base64" and isinstance(data.get("content"), str)):
+                    parts.append(base64.b64decode(data["content"]).decode("utf-8", "replace"))
+        return "\n".join(parts), files if isinstance(files, list) else []
+
+    @staticmethod
+    def _business_clean(value: Any) -> str:
+        """Remove URLs, hostnames and repo-qualified tickets from digest text."""
+        clean = " ".join(str(value or "").split())
+        clean = BUSINESS_URL_RE.sub("[link]", clean)
+        clean = BUSINESS_REPO_REF_RE.sub("[issue]", clean)
+        clean = BUSINESS_ISSUE_REF_RE.sub("[issue]", clean)
+        clean = _text.SECRET_RE.sub("[redacted]", clean)
+        clean = _text.scrub_paths(clean)
+        clean = BUSINESS_IPV4_RE.sub("[address]", clean)
+        clean = BUSINESS_HOST_RE.sub("[host]", clean)
+        return clean[:300]
+
+    def _business_document_lines(self, repo: str, pulls: List[Dict[str, Any]]) -> List[str]:
+        lines = []
+        for pull in pulls:
+            content, files = self._business_pull_text(repo, pull)
+            if not any(str(f.get("filename") or "").lower().endswith(".md")
+                       for f in files if isinstance(f, dict)):
+                continue
+            labels_found = [str(x.get("name") if isinstance(x, dict) else x)
+                            for x in pull.get("labels", [])]
+            match = re.search(r"(?im)^\s*\+?\s*kind:\s*(research|study|memo|outreach|plan)\b",
+                              content)
+            kind = match.group(1).lower() if match else next(
+                (name.split(":", 1)[1].lower() for name in labels_found
+                 if name.startswith("kind:") and name.split(":", 1)[1].lower() in BUSINESS_KINDS),
+                "unknown")
+            confidence_match = re.search(r"(?im)^\s*\+?\s*confidence:\s*(low|medium|high)\b",
+                                         content)
+            confidence = confidence_match.group(1).lower() if confidence_match else "unknown"
+            title = self._business_clean(pull.get("title")) or "Untitled document"
+            lines.append("- PR #%d: %s; %s: %s confidence" %
+                         (int(pull["number"]), title, kind, confidence))
+        return lines
+
+    def _business_waiting_lines(self, pulls: List[Dict[str, Any]]) -> List[str]:
+        lines = []
+        for pull in pulls:
+            names = [str(x.get("name") if isinstance(x, dict) else x)
+                     for x in pull.get("labels", [])]
+            owner = next((name.split(":", 1)[1] for name in names
+                          if name.startswith("needs:") and name != NEEDS_HUMAN), "")
+            kind = next((name.split(":", 1)[1] for name in names if name.startswith("kind:")), "")
+            subject = self._business_clean(pull.get("title")) or "Untitled pull request"
+            status = "; kind %s" % kind if kind in BUSINESS_KINDS else ""
+            if owner:
+                status += "; waiting for @%s" % owner
+            lines.append("- PR #%d: %s%s" % (int(pull["number"]), subject, status))
+        return lines
+
+    def _business_disagreement_lines(self, repo: str, pulls: List[Dict[str, Any]]) -> List[str]:
+        lines = []
+        for pull in pulls:
+            content, _ = self._business_pull_text(repo, pull)
+            section = re.search(r"(?ims)^\s*#+\s*Disagreements\b(.*?)(?=^\s*#+\s|\Z)", content)
+            if section and re.search(r"(?i)\bopen\b", section.group(1)):
+                lines.append("- PR #%d: one or more disagreements remain open." % int(pull["number"]))
+        return lines
+
+    def _business_check_runs(self, repo: str, pull: Dict[str, Any]) -> List[Dict[str, Any]]:
+        head = pull.get("head") if isinstance(pull.get("head"), dict) else {}
+        sha = str(head.get("sha") or "")
+        if not sha:
+            return []
+        data = self.gh.rest("GET", "/repos/%s/commits/%s/check-runs?per_page=100" %
+                            (repo, quote(sha, safe=""))).data
+        runs = data.get("check_runs") if isinstance(data, dict) else None
+        return [run for run in runs if isinstance(run, dict)] if isinstance(runs, list) else []
+
+    def _business_fact_lines(self, pulls: List[Dict[str, Any]],
+                             checks: Dict[int, List[Dict[str, Any]]]) -> List[str]:
+        lines = []
+        for pull in pulls:
+            number = int(pull["number"])
+            for run in checks.get(number, []):
+                if ("fact check" in str(run.get("name") or "").lower()
+                        and str(run.get("conclusion") or "").lower() in
+                        ("failure", "timed_out", "action_required")):
+                    summary = run.get("output") or {}
+                    detail = self._business_clean(summary.get("summary") if isinstance(summary, dict)
+                                                  else "")
+                    lines.append("- PR #%d: fact check failed%s" %
+                                 (number, ("; " + detail) if detail else "."))
+        return lines
+
+    def _business_source_lines(self, pulls: List[Dict[str, Any]],
+                               checks: Dict[int, List[Dict[str, Any]]]) -> List[str]:
+        lines = []
+        for pull in pulls:
+            number = int(pull["number"])
+            failed = False
+            for run in checks.get(number, []):
+                output = run.get("output") or {}
+                summary = output.get("summary") if isinstance(output, dict) else ""
+                if (re.search(r"(?i)\bsource\b", str(summary or ""))
+                        and re.search(r"(?i)(failed|unavailable|not load|404|unreachable)",
+                                      str(summary or ""))):
+                    failed = True
+                    break
+            if failed:
+                lines.append("- PR #%d: a cited source no longer loads." % number)
+        return lines
+
+    def _business_spend_line(self, start: float) -> str:
+        rows = [row for row in spend.load(self.s.home)
+                if start <= float(row.get("at") or 0) <= self.now]
+        costs = [spend._number(row.get("cost_usd")) for row in rows]
+        total = sum(value or 0.0 for value in costs)
+        unknown = sum(value is None for value in costs)
+        if self.s.business_weekly_usd is None:
+            line = "- $%.2f spent; LOOM_BUSINESS_WEEKLY_USD is not configured." % total
+        else:
+            line = "- $%.2f of $%.2f spent." % (total, self.s.business_weekly_usd)
+        if unknown:
+            line += " %d run%s have unknown cost." % (unknown, "s" if unknown != 1 else "")
+        return line
+
+    def _business_epic_lines(self, repo: str) -> List[str]:
+        found = self._paginate("/repos/%s/issues?labels=epic&state=open&per_page=100" % repo)
+        lines = []
+        for epic in found:
+            if (not isinstance(epic, dict) or "pull_request" in epic
+                    or not str(epic.get("number", "")).isdigit()
+                    or str(epic.get("title") or "").startswith("Epic:")):
+                continue
+            number = int(epic["number"])
+            title = self._business_clean(epic.get("title")) or "Untitled question"
+            done = self._business_done_when(str(epic.get("body") or ""))
+            children = self._paginate("/repos/%s/issues/%d/sub_issues?per_page=100" %
+                                      (repo, number))
+            states = []
+            for child in children:
+                if not isinstance(child, dict) or not str(child.get("number", "")).isdigit():
+                    continue
+                labels_found = [str(x.get("name") if isinstance(x, dict) else x)
+                                for x in child.get("labels", [])]
+                state = next((name for name in labels_found if name in BUSINESS_CHILD_STATES),
+                             str(child.get("state") or "open"))
+                states.append("#%d %s" % (int(child["number"]), state))
+            lines.append("- #%d %s; Done when: %s; children: %s" %
+                         (number, title, done, ", ".join(states) or "none"))
+        return lines
+
+    @staticmethod
+    def _business_done_when(body: str) -> str:
+        lines = body.splitlines()
+        for index, line in enumerate(lines):
+            match = re.match(r"^\s*(?:#+\s*)?Done when\s*:?\s*(.*)$", line, re.I)
+            if not match:
+                continue
+            value = match.group(1).strip()
+            if not value:
+                value = next((candidate.strip() for candidate in lines[index + 1:]
+                              if candidate.strip() and not candidate.lstrip().startswith("#")), "not stated")
+            return Station._business_clean(value) or "not stated"
+        return "not stated"
 
     def _send_urgent(self, url: str, todo: List[Tuple[str, Dict[str, Any]]],
                      ledger: Tuple[str, Dict[str, Any], List[str]]) -> None:

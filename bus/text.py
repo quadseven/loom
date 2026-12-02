@@ -89,6 +89,7 @@ def undated_outage(text: str) -> str:
 
 # The logins Loom is meant to mention, comma separated. Nobody by default.
 MENTION_ALLOW_ENV = "LOOM_MENTION_ALLOW"
+BUSINESS_DIGEST_MARKER = "<!-- loom:business-digest v1 -->"
 
 
 def mention_allowlist() -> Tuple[str, ...]:
@@ -116,9 +117,8 @@ def _wrap_outside_spans(prose: str, allow: Iterable[str]) -> str:
 def scrub_mentions(text: str, allow: Optional[Iterable[str]] = None) -> str:
     """The text with every would-be GitHub mention wrapped in backticks, so it
     renders as code and notifies nobody. Code spans, fenced blocks and the
-    logins in `allow` (default: LOOM_MENTION_ALLOW) are left as they are."""
-    allowed = frozenset(w.lstrip("@").lower() for w in (
-        mention_allowlist() if allow is None else allow))
+    explicitly supplied logins in `allow` are left as they are."""
+    allowed = frozenset(w.lstrip("@").lower() for w in (allow or ()))
     out: list = []
     prose: list = []
     fence = ""

@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from bus import __main__ as cli  # noqa: E402
 from bus import answer, audit, brain, factory, fixrounds, invariants, proof, spend, station, status, tickets  # noqa: E402
+from bus import text as text_module  # noqa: E402
 from bus import ask_block, incident_probe, lock, rebuttal, urgency  # noqa: E402
 from bus import quiet as quiet_rule  # noqa: E402
 from bus import github as github_module  # noqa: E402
@@ -93,6 +94,7 @@ class FakeGitHub:
         self.asks = []
         self.humans = []
         self.digest_issues = []
+        self.business_digest_issues = []
         self.pages = []
         self.page_error = False
         self.page_reply = None
@@ -403,6 +405,19 @@ class FakeGitHub:
     def _issues_and_status(self, method, rest, query, headers, data):
         if method == "GET" and rest == "issues":
             return self._get_issues(query, headers)
+        if method == "POST" and rest == "issues" \
+                and "loom:business-digest" in data.get("labels", []):
+            number = max(self.issues.keys(), default=0) + 1
+            made = {"number": number, "id": 1000 + number, "title": data["title"],
+                    "body": data["body"], "state": "open",
+                    "labels": [{"name": label} for label in data["labels"]],
+                    "user": {"login": "station-example"}}
+            self.issues[number] = made
+            self.comments[number] = []
+            self.events[number] = []
+            self.business_digest_issues = [made]
+            self.created.append(data)
+            return reply(201, made)
         if method == "POST" and rest == "issues" and data["labels"] == ["loom:digest"]:
             self.created.append(data)
             self.digest_issues = [{"number": 900, "labels": [{"name": "loom:digest"}]}]
@@ -438,6 +453,9 @@ class FakeGitHub:
 
     def _get_issues(self, query, headers):
         query = unquote(query)
+        if "labels=loom:business-digest&" in query:
+            return reply(200, [i for i in self.issues.values()
+                               if "loom:business-digest" in self.names(i["number"])])
         for label in ("closed-unproven", "loom:proof-due"):
             if "labels=%s&" % label in query:
                 return reply(200, [i for i in self.issues.values() if i["state"] == "open"
@@ -681,6 +699,91 @@ class Base(unittest.TestCase):
             return sorted(os.listdir(self.inbox(lane)))
         except OSError:
             return []
+
+
+class BusinessDigestTest(Base):
+    def test_mention_allowlist_does_not_apply_to_other_issue_writes(self):
+        gh = GitHub("token", transport=self.fake)
+        gh._repo_private_cache[REPO] = True
+        with mock.patch.dict(os.environ, {"LOOM_MENTION_ALLOW": "owner-example"}):
+            gh.rest("POST", "/repos/%s/issues" % REPO,
+                    {"title": "Regular issue", "labels": [], "body": "@owner-example"})
+        self.assertEqual(self.fake.created[-1]["body"], "`@owner-example`")
+
+    def test_business_enrollment_and_weekly_cap_are_read_from_env(self):
+        configured = station.Settings.from_env({
+            "LOOM_HOME": self.home, "LOOM_REPOS": REPO,
+            "LOOM_CONFIDENTIAL_REPOS": REPO, "LOOM_BUSINESS_WEEKLY_USD": "25.50",
+        })
+        self.assertEqual(configured.business_repos, [REPO])
+        self.assertEqual(configured.business_weekly_usd, 25.5)
+
+    def test_weekly_digest_lists_business_sections_and_edits_one_issue(self):
+        self.settings.business_repos = [REPO]
+        self.settings.business_weekly_usd = 25.0
+        monday = datetime(2026, 12, 7, 10, tzinfo=timezone.utc).timestamp()
+        merged = {"number": 71, "title": "Research brief", "state": "closed",
+                  "merged_at": "2026-12-07T09:00:00Z", "head": {"sha": "a" * 40}}
+        waiting = {"number": 72, "title": "Outreach draft at example.com 192.0.2.44", "state": "open",
+                   "body": ("## Disagreements\n| id | author | critic | evidence | status |\n"
+                            "| 1 | draft | critic | source failed to load | open |"),
+                   "labels": [{"name": "kind:outreach"}, {"name": "needs:owner-example"}],
+                   "head": {"sha": "b" * 40}}
+        self.fake.pulls = [merged, waiting]
+        self.fake.pull_files[71] = [{
+            "filename": "research/brief.md",
+            "patch": ("+---\n+kind: research\n+title: Market brief\n"
+                      "+confidence: high\n+---\n") }]
+        self.fake.check_runs["b" * 40] = [{"name": "Loom - Fact check", "conclusion": "failure",
+                                           "output": {"summary": "Unsupported claim; source failed to load."}}]
+        epic = {"number": 80, "title": "Which option should the owner choose?",
+                "body": "Done when: a decision memo or plan is merged.", "state": "open",
+                "labels": [{"name": "epic"}]}
+        self.fake.issues[80] = epic
+        self.fake.epics = [epic]
+        self.fake.comments[80] = []
+        self.fake.events[80] = []
+        self.fake.sub_issues[80] = [{"number": 81, "title": "Compare options", "state": "open",
+                                     "labels": [{"name": "loom:ticket"},
+                                                {"name": "loom:running"}]}]
+        os.makedirs(os.path.dirname(spend.spend_path(self.home)), exist_ok=True)
+        with open(spend.spend_path(self.home), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"at": int(monday), "slot": "anthropic-1", "ticket": "71",
+                                 "cost_usd": 3.25}) + "\n")
+        runner = station.Station(GitHub("token", transport=self.fake), self.settings, now=monday)
+
+        with mock.patch.dict(os.environ, {"LOOM_MENTION_ALLOW": "owner-example"}):
+            runner.weekly_business_digest()
+
+        body = self.fake.business_digest_issues[0]["body"]
+        for heading in ("Documents merged this week", "Pull requests and drafts waiting for the owner",
+                        "Open disagreements", "Claims the fact check failed",
+                        "Sources that no longer load", "Spend against the weekly cap",
+                        "Next epic questions"):
+            self.assertIn("## " + heading, body)
+        self.assertIn("research: high", body)
+        self.assertIn("#72", body)
+        self.assertIn("@owner-example", body)
+        self.assertIn("PR #72", body)
+        self.assertIn("$3.25 of $25.00", body)
+        self.assertIn("Done when: a decision memo or plan is merged", body)
+        self.assertIn("#81", body)
+        self.assertIn("loom:running", body)
+        self.assertNotRegex(body, r"(?i)https?://|\b[A-Za-z0-9.-]+\.(?:com|net|org)\b")
+        self.assertNotRegex(body, r"\b[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+\b")
+        self.assertNotRegex(body, r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+        text_module.check(body)
+
+        issue_number = self.fake.business_digest_issues[0]["number"]
+        self.fake.issues[issue_number]["state"] = "closed"
+        next_monday = monday + 7 * 86400
+        runner = station.Station(GitHub("token", transport=self.fake), self.settings,
+                                 now=next_monday)
+        runner.weekly_business_digest()
+        self.assertEqual(len(self.fake.created), 1)
+        self.assertEqual(self.fake.paths("PATCH").count("/repos/%s/issues/%s" % (
+            REPO, issue_number)), 2)
+        self.assertEqual(self.fake.issues[issue_number]["state"], "open")
 
 
 class ReadinessPassTest(Base):
