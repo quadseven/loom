@@ -82,7 +82,6 @@ import sys
 import time
 import traceback
 from typing import Any, Dict, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Tuple
-from urllib.parse import quote, unquote
 
 from . import text
 
@@ -303,6 +302,7 @@ def api_path(path: Any) -> str:
     path = str(path or "")
     if "://" in path:
         path = "/" + path.split("://", 1)[1].partition("/")[2]
+    from urllib.parse import unquote
     path = unquote(path.split("#", 1)[0].split("?", 1)[0])
     return re.sub(r"/{2,}", "/", path).rstrip("/")
 
@@ -908,6 +908,7 @@ def _fetch_reverts(gh: Any, repo: str, first: str) -> Optional[List[Dict[str, An
     (the earliest would-merge's: nothing older can undo one), or None when
     they cannot all be read: a partial list would pass a reverted merge as
     clean."""
+    from urllib.parse import quote
     from . import revert
     query = "repo:%s is:pr is:merged revert in:title,body merged:>=%s" % (repo, first)
     data = _read_json(gh, "/search/issues?q=%s&per_page=100" % quote(query, safe=""))
@@ -933,6 +934,7 @@ def _verdict_for(verdicts: Sequence[Mapping[str, Any]], repo: str, number: int) 
 def merge_outcome(would_merge: Mapping[str, Any], pr: Optional[PROutcome],
                   reverts: Optional[Sequence[Mapping[str, Any]]]) -> str:
     """What finally happened to the would-merge's pull request."""
+    from urllib.parse import quote
     from . import revert
     if pr is None:
         return UNKNOWN

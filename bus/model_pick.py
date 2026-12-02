@@ -23,12 +23,12 @@ import os
 import re
 import sys
 import time
-import urllib.error
-import urllib.request
-from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+
+if TYPE_CHECKING:
+    import urllib.request
 
 GO_LIST = "https://opencode.ai/zen/go/v1/models"
 ZEN_LIST = "https://opencode.ai/zen/v1/models"
@@ -106,11 +106,10 @@ FREE_ORDER = ("beam-free", "deepseek-v4.1-flash-free", "glm-5.3-flash-free",
 GONE_RE = re.compile(r"ProviderModelNotFound|model not found|model is unavailable|deprecated", re.I)
 LIMIT_RE = re.compile(r"\b429\b|rate.?limit|too many requests|usage.?limit", re.I)
 
-Opener = Callable[[urllib.request.Request, int], Optional[Tuple[int, Mapping[str, str], bytes]]]
+Opener = Callable[["urllib.request.Request", int], Optional[Tuple[int, Mapping[str, str], bytes]]]
 
 
-@dataclass(frozen=True)
-class Pick:
+class Pick(NamedTuple):
     """The model of a run, or None with the time to ask again."""
     model: Optional[str]
     kind: str = ""
@@ -164,6 +163,9 @@ def _write_json(path: Path, data: Mapping[str, Any]) -> None:
 
 def _open(request: urllib.request.Request, timeout: int) -> Optional[Tuple[int, Mapping[str, str], bytes]]:
     """The answer to a request; a refusal is an answer, silence is None."""
+    import urllib.error
+    import urllib.request
+
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - _request checks the scheme
             return response.getcode() or 200, dict(response.headers), response.read()
@@ -179,6 +181,8 @@ def _request(url: str, headers: Mapping[str, str], data: Optional[bytes] = None
     come from settings, and urllib would open a local file."""
     if not url.startswith(("https://", "http://")):
         return None
+    import urllib.request
+
     return urllib.request.Request(url, data=data, headers=dict(headers))  # noqa: S310 - scheme checked above
 
 

@@ -6,10 +6,12 @@ import os
 import re
 import sys
 import time
-from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, NamedTuple, Optional
 
-from . import incident_probe, labels, spend, state_store
+from . import incident_probe, state_store
+
+if TYPE_CHECKING:
+    from . import spend
 
 HEARTBEAT_MAX_AGE = 600
 LIMIT = "limit:"
@@ -51,8 +53,7 @@ def fresh(at: float, now: float, window: float = HEARTBEAT_MAX_AGE) -> bool:
     return now - at <= window and at - max(now, time.time()) <= 60
 
 
-@dataclass(frozen=True)
-class State:
+class State(NamedTuple):
     state: str
     reason: str
     at: Optional[float]
@@ -119,13 +120,15 @@ def heartbeat_fields(slot: str, beat: Dict[str, Any], home: str) -> Dict[str, An
     now = beat["at"]
     credit = None
     parked = ""
-    if labels.base_lane(slot) == "anthropic" and os.environ.get("LOOM_ANTHROPIC_BUDGET_USD"):
-        try:
-            budget = spend.Budget.from_env(os.environ)
-        except ValueError:
-            parked = "Invalid Anthropic budget"
-        else:
-            credit = spend.summarize(home, budget, now)
+    if os.environ.get("LOOM_ANTHROPIC_BUDGET_USD"):
+        from . import labels, spend
+        if labels.base_lane(slot) == "anthropic":
+            try:
+                budget = spend.Budget.from_env(os.environ)
+            except ValueError:
+                parked = "Invalid Anthropic budget"
+            else:
+                credit = spend.summarize(home, budget, now)
     state = evaluate(beat, now, credit=credit, parked=parked)
     if beat["available"] and not state.available:
         beat = {**beat, "available": False, "reason": state.reason}

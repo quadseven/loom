@@ -8,16 +8,24 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# module -> bus modules it must not load at import
+# module -> stdlib or bus modules it must not load at import
 KEPT_OUT = {
     "bus.operator_hold": ("bus.brief_check", "bus.criteria_gate", "bus.tickets"),
-    "bus.pr_repair": ("bus.tickets", "bus.criteria_gate"),
+    "bus.pr_repair": ("bus.tickets", "bus.criteria_gate", "tempfile"),
     "bus.evidence": ("bus.log_capture",),
     "bus.risk_line": ("bus.tickets", "bus.criteria_gate", "bus.brief_check"),
     # The runner's heartbeat reads the host incarnation from bus.incident_probe;
     # only the repair header needs the ticket reader.
-    "bus.lane_state": ("bus.tickets", "bus.criteria_gate", "bus.brief_check"),
+    "bus.lane_state": ("bus.tickets", "bus.criteria_gate", "bus.brief_check",
+                       "bus.labels", "bus.spend", "dataclasses"),
     "bus.incident_probe": ("bus.tickets",),
+    "bus.labels": ("urllib.parse",),
+    "bus.merge_tier": ("urllib.parse",),
+    "bus.shadow": ("urllib.parse",),
+    "bus.usage": ("email.utils",),
+    "bus.live_cluster": ("dataclasses",),
+    "bus.model_pick": ("dataclasses", "urllib.request", "urllib.error"),
+    "bus.usage_cap": ("dataclasses", "urllib.request", "urllib.error"),
 }
 
 
@@ -31,8 +39,7 @@ def run(code: str) -> str:
 
 
 def loaded(module: str) -> set:
-    return set(run("import sys, %s; print('\\n'.join(m for m in sys.modules "
-                   "if m.startswith('bus.')))" % module).split())
+    return set(run("import sys, %s; print('\\n'.join(sys.modules))" % module).split())
 
 
 # Each call reaches one lazy import from a fresh interpreter, so a lazy import
@@ -46,6 +53,9 @@ CALLS = (
     "import pathlib; from bus import evidence; print(evidence.lines_since("
     "pathlib.Path('/nonexistent/capture'), 'ready', 0.0, 1.0, 1.0))",
     "from bus import incident_probe; print(incident_probe.with_repairs_header('# T1: x', 7))",
+    "from bus import model_pick; print(model_pick._request('https://example.com', {}))",
+    "from bus import shadow; print(shadow.api_path('/repos/o/r/issues%2F1'))",
+    "from bus import usage; print(usage._utc_epoch('Wed, 21 Oct 2015 07:28:00 GMT', 0.0))",
 )
 
 
