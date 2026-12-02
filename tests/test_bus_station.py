@@ -11009,23 +11009,23 @@ class StatusTest(Base):
         self.assertRegex(body, r"\| codex-4 \| off \| [^|]+ \| Heartbeat is stale \|")
 
     def test_launchd_station_prunes_only_stale_heartbeats_without_jobs(self):
-        self.heartbeat("codex-4", age=3600)
+        self.heartbeat("claude", age=3600)
         self.heartbeat("codex-5", age=3600)
         self.heartbeat("free-openrouter", age=3600)
         self.heartbeat("muse", age=3600)
         st = station.Station(GitHub("token", transport=self.fake), self.settings)
         usage = os.path.join(self.home, "state", "usage")
-        for name in ("codex-4", "codex-5", "free-openrouter", "muse"):
+        for name in ("claude", "codex-5", "free-openrouter", "muse"):
             os.utime(os.path.join(usage, name + ".json"), (st.now - 3600, st.now - 3600))
         jobs = "PID\tStatus\tLabel\n%d\t0\tcom.loom.station\n-\t0\tcom.loom.codex-5\n" % os.getpid()
         with mock.patch.object(station.sys, "platform", "darwin"), \
                 mock.patch.object(station.subprocess, "run", return_value=mock.Mock(stdout=jobs)), \
                 mock.patch.dict(os.environ, {"LOOM_RUNNER_SLOTS": "free-openrouter"}):
             st._refresh_lane_jobs()
-        self.assertFalse(os.path.exists(os.path.join(usage, "codex-4.json")))
+        self.assertFalse(os.path.exists(os.path.join(usage, "claude.json")))
         for name in ("codex", "codex-5", "free-openrouter", "muse"):
             self.assertTrue(os.path.isfile(os.path.join(usage, name + ".json")))
-        self.assertEqual(st._lane_state("codex-4").reason, "No lane job")
+        self.assertEqual(st._lane_state("claude").reason, "No lane job")
 
     def test_existing_issue_is_reused(self):
         self.fake.lanes_issues = [{"number": 1}]
