@@ -124,7 +124,9 @@ def post(gh: Any, repo: str, number: Any, body: str, kind: str) -> Any:
 
     `kind` must be a key of KINDS: any other raises UnknownKind and nothing is
     sent. A body with no visible text raises EmptyComment and nothing is sent.
-    Returns the GitHub client's response.
+    Returns the GitHub client's response, or a falsy Skipped() with empty
+    data when a person-read note is already on the issue. Read the result
+    as ``(resp.data or {})`` or check ``if not resp`` first.
     """
     if kind not in KINDS:
         raise UnknownKind("%r is not a comment kind (%s); a routine event is a status "
