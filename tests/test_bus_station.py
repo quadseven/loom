@@ -17605,6 +17605,42 @@ class RunnerSlotClaimTest(Base):
         self.assertEqual(len(self.listing("free-gemma")), 1)
 
 
+class RunnerSlotCodexTest(Base):
+    """A codex slot on cluster runners takes public repos only."""
+
+    MEDIUM = ("Difficulty: medium\n\n## Why\nBecause.\n\n## What\nDo it.\n\n"
+              "## Acceptance criteria\n- [ ] A test fails without the fix and passes with it.\n")
+
+    def claim_codex(self, slot="codex-2"):
+        with mock.patch.dict(os.environ, {"LOOM_RUNNER_SLOTS": slot}):
+            self.heartbeat(slot)
+            self.fake.add(12, lane=slot, body=self.MEDIUM)
+            self.run_pass()
+
+    def test_a_private_ticket_labeled_for_codex_slot_is_not_briefed_there(self):
+        self.fake.private = True
+        self.claim_codex("codex-2")
+        self.assertEqual(self.listing("codex-2"), [])
+        names = self.fake.names(12)
+        self.assertNotIn("lane:codex-2", names)
+        self.assertNotIn("loom:running", names)
+        self.assertIn("loom:queued", names)
+
+    def test_a_public_ticket_labeled_for_codex_slot_is_claimed_there(self):
+        self.fake.private = False
+        self.claim_codex("codex-2")
+        self.assertEqual(len(self.listing("codex-2")), 1)
+        self.assertIn("lane:codex-2", self.fake.names(12))
+
+    def test_runner_slots_includes_codex_slots(self):
+        with mock.patch.dict(os.environ, {"LOOM_RUNNER_SLOTS": "codex-2 codex-5 codex-8"}):
+            from bus import runners
+            slots = runners.runner_slots()
+            self.assertIn("codex-2", slots)
+            self.assertIn("codex-5", slots)
+            self.assertIn("codex-8", slots)
+
+
 class ReviewPostFake(FakeGitHub):
     """FakeGitHub plus the pulls/<n>/comments POSTs an anchored finding
     would use, so a test sees any review thread posted."""

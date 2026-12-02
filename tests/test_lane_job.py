@@ -279,6 +279,26 @@ class LaneJobTest(unittest.TestCase):
         self.assertEqual(capture.read_text(), "oauth-placeholder")
         self.assertNotIn("oauth-placeholder", result.stdout + result.stderr)
 
+    def test_codex_session_stays_out_of_job_log_and_sealed_report(self):
+        self.inputs(slot="codex-2", settings="LOOM_CODEX_SESSION_SSM=/lane/codex/session\n")
+        self.assertEqual(self.step("prepare").returncode, 0)
+        auth_path = self.job / "home" / "run" / "codex-auth.json"
+        auth_path.parent.mkdir(parents=True, exist_ok=True)
+        auth = json.dumps({"auth": {"tokens": {"access_token": "access-placeholder"}}}) + "\n"
+        auth_path.write_text(auth)
+        ordinary = "".join(line for line in auth.splitlines(True))
+        self.assertIn("access_token", auth)
+        self.assertNotIn("refresh_token", auth)
+        env = self.job / "runner.env"
+        self.assertEqual(self.step("run").returncode, 0)
+        env_text = env.read_text()
+        self.assertIn("LOOM_CODEX_AUTH_FILE=" + str(auth_path), env_text)
+        self.assertNotIn(auth.strip(), env_text)
+        report_files = load_job_files(self.job)
+        self.assertIn("briefs/codex-2/done/owner.app-7.md", report_files)
+        self.assertIn("logs/codex-2/owner.app-7.log", report_files)
+        self.assertIn("logs/codex-2/owner.app-7.image", report_files)
+
     def test_the_cluster_claude_lane_hands_the_brief_over_stdin(self):
         # --allowedTools takes a list, so a brief written after it was read as
         # one more tool name and the CLI exited "Input must be provided either
