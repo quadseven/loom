@@ -1957,6 +1957,89 @@ lift_provider_limit() {
   done
 }
 
+# A codex lane held by its own run's usage limit has no provider endpoint to
+# ask, so it waited for the reset the run recorded even when the account was
+# reset early: on 2026-11-29 all four codex slots sat on "lane waits until
+# 2026-12-04" after a reset and were freed by hand (loom#3747). While a codex
+# slot is held that way, the runner asks codex itself at most every
+# LIMIT_RECHECK seconds: one `codex exec` with a one-line prompt, the lane's
+# model at the lowest reasoning effort, read-only, in an empty folder and a
+# lane home of its own (codex_lane_home), so it touches no repository and no
+# ticket. An answer lifts the hold on every codex slot held by the same limit.
+# A usage limit again keeps the hold and records the reset the probe states.
+# Anything else (a time-out, a lapsed sign-in, the network) keeps the hold
+# as it was and is no lift. The probe stamp is shared by the codex slots, so
+# one probe speaks for all of them in each window.
+CODEX_LIMIT_PROBE_TIMEOUT=120
+CODEX_LIMIT_REASON="limit: provider limit reached"
+CODEX_LIMIT_PROMPT="Reply with the single word ok."
+# The codex slots whose heartbeat holds the codex usage limit.
+codex_limit_held_slots() {
+  local beat slot
+  for beat in "$LOOM_HOME"/state/usage/codex.json "$LOOM_HOME"/state/usage/codex-[0-9]*.json; do
+    [ -f "$beat" ] || continue
+    slot="$(basename "$beat" .json)"
+    [[ "$slot" =~ ^codex(-[0-9]+)?$ ]] || continue
+    case "$(sed -nE 's/.*"reason": *"([^"]*)".*/\1/p' "$beat" 2>/dev/null | head -1)" in
+      "$CODEX_LIMIT_REASON"*) printf '%s\n' "$slot" ;;
+    esac
+  done
+}
+# Whether the codex usage limit has lifted: 0 when the probe answered and every
+# held codex slot was freed; 1 otherwise, with the hold kept (and, on a limit
+# again, moved to the reset the probe states).
+codex_limit_lifted() {
+  local reason stamp at now model dir out status until slot
+  [ "${LANE:-}" = codex ] || return 1
+  reason="$(sed -nE 's/.*"reason": *"([^"]*)".*/\1/p' "$BEAT" 2>/dev/null | head -1)"
+  case "$reason" in "$CODEX_LIMIT_REASON"*) ;; *) return 1 ;; esac
+  stamp="$LOOM_HOME/state/usage/codex.limit-probe"
+  now="$(date +%s)"
+  at="$(cat "$stamp" 2>/dev/null)"
+  # The first held pass only starts the window: the run that recorded the
+  # limit has just been refused, so asking again at once tells nothing.
+  if ! [[ "$at" =~ ^[0-9]+$ ]]; then
+    mkdir -p "$LOOM_HOME/state/usage" && printf '%s\n' "$now" > "$stamp"
+    return 1
+  fi
+  [ "$(( now - at ))" -ge "$LIMIT_RECHECK" ] || return 1
+  printf '%s\n' "$now" > "$stamp" || return 1
+  # The model goes to codex as one argument after --model; a value that is not
+  # a plain model name (one that starts with a dash would read as a flag) is
+  # not probed with, and codex uses its configured model instead.
+  model="$(lane_setting MODEL)"
+  [[ "$model" =~ ^[A-Za-z0-9._:@][A-Za-z0-9._:/@-]*$ ]] || model=""
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/codex-limit-probe.XXXXXX")" || return 1
+  status=0
+  out="$(cd "$dir" && AGENT_HOME="$dir/home" && mkdir -p "$AGENT_HOME" &&
+    home="$(codex_lane_home)" &&
+    CODEX_HOME="$home" timeout "$CODEX_LIMIT_PROBE_TIMEOUT" codex exec --skip-git-repo-check \
+      --sandbox read-only ${model:+--model "$model"} -c 'model_reasoning_effort="minimal"' \
+      "$CODEX_LIMIT_PROMPT" < /dev/null 2>&1)" || status=$?
+  rm -rf "$dir"
+  if [ "$status" -eq 0 ]; then
+    for slot in $(codex_limit_held_slots); do
+      write_beat "$slot" true ""
+    done
+    rm -f "$stamp"
+    echo "[$(date -u +%FT%TZ)] lane $SLOT: codex answered the limit probe, so the codex usage-limit hold ends" >&2
+    return 0
+  fi
+  classify_failure "$status" "$out" ""
+  if [ "$FAIL_CLASS" = limit ]; then
+    until="${STATED_RETRY_AT:-$RETRY_AT}"
+    if [[ "$until" =~ ^[0-9]+$ ]]; then
+      for slot in $(codex_limit_held_slots); do
+        write_beat "$slot" false "$CODEX_LIMIT_REASON; lane waits until $(utc "$until")" "$until"
+      done
+    fi
+    echo "[$(date -u +%FT%TZ)] lane $SLOT: the codex limit probe hit the usage limit again; the hold stands" >&2
+    return 1
+  fi
+  echo "[$(date -u +%FT%TZ)] lane $SLOT: the codex limit probe failed (exit $status, ${FAIL_CLASS:-unknown}); the hold stands" >&2
+  return 1
+}
+
 # A free lane whose provider has a read-only meter (openrouter: the key's
 # free-model requests today; workersai: today's Neurons) records it for the
 # Usage view through bus/meter.py, at most every five minutes. The key and the
@@ -5502,7 +5585,7 @@ if [ -z "$CONFIGURED_MODELS" ] && [ -n "$LIMIT_UNTIL" ] &&
   # The provider's allowance refills while the lane sleeps, so the lane asks
   # it again rather than waiting out the whole window (opencode-go,
   # 2026-10-20: the lane sat idle for days while the provider served it).
-  if ! provider_limit_lifted; then
+  if ! provider_limit_lifted && ! codex_limit_lifted; then
     # The re-check may have found a reset of its own: the beat the group hold
     # wrote says how long the lane waits now.
     NEW_UNTIL="$(sed -nE 's/.*"retry_at": *([0-9]+).*/\1/p' "$BEAT" 2>/dev/null | head -1)"

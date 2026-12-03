@@ -6697,6 +6697,138 @@ printf '%s\\n%s' "$FAKE_BODY" "$FAKE_STATUS"
                                    "FAKE_KEY": "fake-go-key", **env},
                               capture_output=True, text=True)
 
+    # A codex lane held by its own run's usage limit asks codex again (loom#3747).
+    FAKE_CODEX_PROBE = """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$FAKE_CODEX_ARGS"
+printf 'pwd=%s home=%s\\n' "$PWD" "$CODEX_HOME" >> "$FAKE_CODEX_ARGS"
+case "$FAKE_CODEX" in
+  ok) echo ok; exit 0 ;;
+  limit) echo "ERROR: You've hit your usage limit. Try again in 3 hours." >&2; exit 1 ;;
+  signin) echo "error: authentication failed" >&2; exit 1 ;;
+esac
+exit 1
+"""
+    CODEX_SLOTS = ["codex", "codex-2", "codex-3", "codex-4"]
+
+    def hold_codex(self, slots=None, probed_at=None):
+        usage = self.loom / "state" / "usage"
+        usage.mkdir(parents=True, exist_ok=True)
+        until = int(time.time()) + 5 * 86400
+        for slot in slots or self.CODEX_SLOTS:
+            (usage / (slot + ".json")).write_text(json.dumps(
+                {"lane": slot, "at": int(time.time()), "available": False,
+                 "reason": "limit: provider limit reached; lane waits until 2026-12-08T19:32:00Z",
+                 "retry_at": until}) + "\n")
+        if probed_at is not None:
+            (usage / "codex.limit-probe").write_text("%d\n" % probed_at)
+        return until
+
+    def codex_probe(self, outcome, slot="codex", model=None):
+        self.write_tool(self.bin / "codex", self.FAKE_CODEX_PROBE)
+        args = self.home / "codex-args"
+        (self.home / ".codex").mkdir(parents=True, exist_ok=True)
+        (self.home / ".codex" / "auth.json").write_text("{}")
+        script = (RUNNER.parent / "agent_cli.sh").read_text() + self.source_functions(
+            "codex_limit_held_slots", "codex_limit_lifted",
+            "write_beat", "limited_models_json", "utc",
+            "setting_var", "lane_var", "lane_setting") + (
+            'LIMIT_RECHECK=1800 CODEX_LIMIT_PROBE_TIMEOUT=20\n'
+            'CODEX_LIMIT_REASON="limit: provider limit reached"\n'
+            'CODEX_LIMIT_PROMPT="Reply with the single word ok."\n'
+            'LOOM_ROOT=' + str(RUNNER.parent.parent) + '\n'
+            'SLOT=' + slot + ' LANE=codex BEAT="$LOOM_HOME/state/usage/$SLOT.json"\n'
+            'codex_limit_lifted; echo "rc=$?"')
+        result = subprocess.run(["bash", "-c", script, "bash"],
+                                env={**self.lane_env(), "LOOM_HOME": str(self.loom),
+                                     "TMPDIR": str(self.home), "FAKE_CODEX": outcome,
+                                     **({"LOOM_CODEX_MODEL": model} if model is not None else {}),
+                                     "FAKE_CODEX_ARGS": str(args)},
+                                capture_output=True, text=True)
+        calls = args.read_text() if args.exists() else ""
+        return result, calls
+
+    def test_a_codex_lane_held_by_a_usage_limit_comes_back_when_codex_answers_again(self):
+        # 2026-11-29: after an early reset all four codex slots sat on "lane
+        # waits until 2026-12-04" and were freed by hand.
+        self.hold_codex(probed_at=int(time.time()) - 1801)
+        result, calls = self.codex_probe("ok", slot="codex-3")
+        self.assertEqual(result.stdout.strip(), "rc=0", result.stderr)
+        for slot in self.CODEX_SLOTS:
+            beat = self.beat(slot)
+            self.assertTrue(beat["available"], slot)
+            self.assertEqual(beat["reason"], "", slot)
+        # One minimal call: read-only, no repository, the lowest effort, the
+        # one-line prompt, in an empty folder with a lane home of its own.
+        self.assertEqual(calls.count("exec "), 1, calls)
+        self.assertIn("--skip-git-repo-check --sandbox read-only", calls)
+        self.assertIn("--model gpt-test-default", calls)
+        self.assertIn('model_reasoning_effort="minimal"', calls)
+        self.assertIn("Reply with the single word ok.", calls)
+        self.assertIn("pwd=" + str(self.home) + "/codex-limit-probe.", calls)
+        self.assertNotIn("home=" + str(self.home / ".codex") + "\n", calls)
+        self.assertFalse(list(self.home.glob("codex-limit-probe.*")), "the probe folder is left behind")
+        # The next hold starts its own window.
+        self.assertFalse((self.loom / "state/usage/codex.limit-probe").exists())
+
+    def test_a_codex_probe_that_hits_the_limit_again_keeps_the_hold_at_the_stated_reset(self):
+        self.hold_codex(probed_at=int(time.time()) - 1801)
+        before = int(time.time())
+        result, _ = self.codex_probe("limit")
+        self.assertEqual(result.stdout.strip(), "rc=1", result.stderr)
+        for slot in self.CODEX_SLOTS:
+            beat = self.beat(slot)
+            self.assertFalse(beat["available"], slot)
+            self.assertTrue(beat["reason"].startswith("limit: provider limit reached; lane waits until"), beat)
+            self.assertGreaterEqual(beat["retry_at"], before + 3 * 3600 - 5)
+            self.assertLessEqual(beat["retry_at"], before + 3 * 3600 + 120)
+
+    def test_a_codex_probe_that_fails_another_way_keeps_the_hold_as_it_was(self):
+        until = self.hold_codex(probed_at=int(time.time()) - 1801)
+        result, _ = self.codex_probe("signin")
+        self.assertEqual(result.stdout.strip(), "rc=1", result.stderr)
+        for slot in self.CODEX_SLOTS:
+            beat = self.beat(slot)
+            self.assertFalse(beat["available"], slot)
+            self.assertEqual(beat["retry_at"], until, slot)
+
+    def test_a_codex_lane_asks_again_only_once_per_recheck_window(self):
+        self.hold_codex(probed_at=int(time.time()) - 60)
+        result, calls = self.codex_probe("ok")
+        self.assertEqual(result.stdout.strip(), "rc=1", result.stderr)
+        self.assertEqual(calls, "")
+        self.assertFalse(self.beat("codex")["available"])
+
+    def test_a_codex_hold_that_is_not_the_usage_limit_is_never_probed(self):
+        usage = self.loom / "state" / "usage"
+        usage.mkdir(parents=True, exist_ok=True)
+        (usage / "codex.json").write_text(json.dumps(
+            {"lane": "codex", "at": int(time.time()), "available": False,
+             "reason": "limit: model gpt-x not found by the agent CLI; lane waits until 2026-12-08T19:32:00Z",
+             "retry_at": int(time.time()) + 3600}) + "\n")
+        result, calls = self.codex_probe("ok")
+        self.assertEqual(result.stdout.strip(), "rc=1", result.stderr)
+        self.assertEqual(calls, "")
+
+    def test_a_codex_probe_never_passes_a_model_that_reads_as_a_flag(self):
+        self.hold_codex(probed_at=int(time.time()) - 1801)
+        self.write_tool(self.bin / "codex", self.FAKE_CODEX_PROBE)
+        result, calls = self.codex_probe("ok", model="--sandbox=danger-full-access")
+        self.assertEqual(result.stdout.strip(), "rc=0", result.stderr)
+        self.assertNotIn("danger-full-access", calls)
+        self.assertNotIn("--model", calls)
+
+    def test_the_first_held_pass_only_starts_the_codex_recheck_window(self):
+        self.hold_codex()
+        result, calls = self.codex_probe("ok")
+        self.assertEqual(result.stdout.strip(), "rc=1", result.stderr)
+        self.assertEqual(calls, "")
+        self.assertFalse(self.beat("codex")["available"])
+        stamp = int((self.loom / "state/usage/codex.limit-probe").read_text())
+        self.assertLessEqual(abs(stamp - int(time.time())), 5)
+
+    def test_the_held_pass_asks_codex_when_no_provider_probe_applies(self):
+        self.assertIn("if ! provider_limit_lifted && ! codex_limit_lifted; then", RUNNER.read_text())
+
     def hold_the_group(self, checked_at):
         """The group held by a provider limit, as the runner leaves it."""
         usage = self.loom / "state" / "usage"
