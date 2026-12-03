@@ -1536,6 +1536,10 @@ class SensitiveResumeTests(unittest.TestCase):
         # repositories must not end the whole status run (#3754). Its
         # repo's section is still printed, the pull request is reported
         # blocked, and the other repos in the run are still read and printed.
+        # The fix is already on main: _pull_request_line turns the
+        # InvalidTicketAssociation into a blocker, which this test guards
+        # (it errors with that catch removed). _loom_head_ok reading the
+        # ticket through _safe_ticket_association is guarded in test_brain.py.
         other = "other-owner/other-repo"
         routes = {("GET", "/repos/%s/issues" % REPO): reply(200, []),
                   ("GET", "/repos/%s/pulls" % REPO): reply(200, [
