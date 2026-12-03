@@ -690,6 +690,7 @@ class GitHub:
         # reread repository metadata or SSM for every write.
         self._repo_private_cache: Dict[str, Optional[bool]] = {}
         self._public_deny_terms: Optional[List[str]] = None
+        self._private_tracker_terms: Optional[List[str]] = None
         # What the budget lines name: an App installation or a personal token.
         self.auth = "app" if self.app is not None else "token"
         self._app_login: Optional[str] = None
@@ -894,6 +895,51 @@ class GitHub:
             self._public_deny_terms = terms
         return self._public_deny_terms
 
+    def _private_tracker_terms_for_public_post(self) -> List[str]:
+        """Read private tracker names from the App installation itself.
+
+        The shared leak-scan list is not a repository catalogue: adding short
+        repository names to it would make ordinary prose look like a leak.
+        The installation API is the production source for repositories the
+        writer can see. Keep these names in memory and fail closed if the
+        installation cannot provide a non-empty private repository list.
+        """
+        if self._private_tracker_terms is not None:
+            return self._private_tracker_terms
+        if self.app is None:
+            raise GitHubError(
+                "refusing public write: could not read private tracker list")
+
+        terms = set()
+        path = "/installation/repositories?per_page=100"
+        while path:
+            response = self.rest("GET", path)
+            data = response.data
+            repositories = data.get("repositories") if isinstance(data, dict) else None
+            if not isinstance(repositories, list):
+                raise GitHubError(
+                    "refusing public write: could not read private tracker list")
+            for repository in repositories:
+                if not isinstance(repository, dict) or repository.get("private") is not True:
+                    continue
+                full_name = repository.get("full_name")
+                if not isinstance(full_name, str) or full_name.count("/") != 1:
+                    raise GitHubError(
+                        "refusing public write: could not read private tracker list")
+                owner, name = full_name.lower().split("/", 1)
+                if owner and name:
+                    terms.add(owner + "/" + name)
+                    terms.add(name)
+            link = response.headers.get("Link", "")
+            next_link = re.search(r'<([^>]+)>;\s*rel="next"', link)
+            path = next_link.group(1) if next_link else ""
+
+        if not terms:
+            raise GitHubError(
+                "refusing public write: private tracker list is empty")
+        self._private_tracker_terms = sorted(terms)
+        return self._private_tracker_terms
+
     def _scrub_public_payload(self, value: Any, target_repo: str,
                               private_repos: set, deny_terms: List[str]) -> Any:
         if isinstance(value, dict):
@@ -961,7 +1007,9 @@ class GitHub:
             raise GitHubError("refusing public write: could not determine target repository visibility")
 
         deny_terms = self._deny_terms_for_public_post()
-        self._refuse_tracker_references(self._body_texts(body, ("body", "title")), deny_terms)
+        tracker_terms = self._private_tracker_terms_for_public_post()
+        self._refuse_tracker_references(
+            self._body_texts(body, ("body", "title")), deny_terms + tracker_terms)
         private_repos = set()
         for value in self._body_texts(body):
             for ref in _text._PUBLIC_ISSUE_REF.finditer(value):
