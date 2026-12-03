@@ -39,12 +39,12 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: quadseven/grug
-          ref: 111c5fceedd7d95f22024ca796b3b2778d2da490
+          ref: 49bad913c15ae1961ac80966fc8966b56b9db207
           path: .engine
           persist-credentials: false
       # No token here: this step runs mutated code.
       - name: Spot mutation run
-        run: python -B -m bus.mutation_run --engine .engine/services/_shared/personas/smasher/mutate.py --engine-sha 111c5fceedd7d95f22024ca796b3b2778d2da490 --report mutation-report.json
+        run: python -B -m bus.mutation_run --engine .engine/services/_shared/personas/smasher/mutate.py --engine-sha 49bad913c15ae1961ac80966fc8966b56b9db207 --report mutation-report.json
       - name: Rolling issue
         if: ${{ !cancelled() && hashFiles('mutation-report.json') != '' }}
         env:
