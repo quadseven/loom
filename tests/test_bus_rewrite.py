@@ -417,6 +417,16 @@ class RewriteIssueTest(Base):
         self.assertIn("write no Live checkbox", prompt)
         self.assertNotIn("A Live criterion, if you write one", prompt)
 
+    def test_the_prompt_offers_every_live_form_the_check_accepts(self):
+        # loom#3866: the validator accepted a `sql:` step or a SELECT that the
+        # prompt never offered, so tickets that wanted a database read wrote Live boxes it refused.
+        from bus import live_proof
+
+        prompt = rewrite.build_prompt({"title": "t", "body": "b", "labels": []}, [], "FORMAT")
+        for form in live_proof.RUNNABLE_FORMS:
+            self.assertIn(form, prompt)
+        self.assertIn("`SELECT`", prompt)
+
     def test_a_rewrite_whose_live_line_names_no_runnable_check_is_refused_with_the_forms(self):
         quoted = BODY.replace("- [ ] ", "- [ ] Live: the station log shows `deployed`\n- [ ] ", 1)
         with self.assertRaises(rewrite.Invalid) as caught:
