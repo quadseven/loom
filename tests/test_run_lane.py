@@ -6723,7 +6723,7 @@ exit 1
             (usage / "codex.limit-probe").write_text("%d\n" % probed_at)
         return until
 
-    def codex_probe(self, outcome, slot="codex"):
+    def codex_probe(self, outcome, slot="codex", model=None):
         self.write_tool(self.bin / "codex", self.FAKE_CODEX_PROBE)
         args = self.home / "codex-args"
         (self.home / ".codex").mkdir(parents=True, exist_ok=True)
@@ -6741,6 +6741,7 @@ exit 1
         result = subprocess.run(["bash", "-c", script, "bash"],
                                 env={**self.lane_env(), "LOOM_HOME": str(self.loom),
                                      "TMPDIR": str(self.home), "FAKE_CODEX": outcome,
+                                     **({"LOOM_CODEX_MODEL": model} if model is not None else {}),
                                      "FAKE_CODEX_ARGS": str(args)},
                                 capture_output=True, text=True)
         calls = args.read_text() if args.exists() else ""
@@ -6805,6 +6806,14 @@ exit 1
         result, calls = self.codex_probe("ok")
         self.assertEqual(result.stdout.strip(), "rc=1", result.stderr)
         self.assertEqual(calls, "")
+
+    def test_a_codex_probe_never_passes_a_model_that_reads_as_a_flag(self):
+        self.hold_codex(probed_at=int(time.time()) - 1801)
+        self.write_tool(self.bin / "codex", self.FAKE_CODEX_PROBE)
+        result, calls = self.codex_probe("ok", model="--sandbox=danger-full-access")
+        self.assertEqual(result.stdout.strip(), "rc=0", result.stderr)
+        self.assertNotIn("danger-full-access", calls)
+        self.assertNotIn("--model", calls)
 
     def test_the_held_pass_asks_codex_when_no_provider_probe_applies(self):
         self.assertIn("if ! provider_limit_lifted && ! codex_limit_lifted; then", RUNNER.read_text())

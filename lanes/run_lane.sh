@@ -1980,7 +1980,9 @@ codex_limit_held_slots() {
     [ -f "$beat" ] || continue
     slot="$(basename "$beat" .json)"
     [[ "$slot" =~ ^codex(-[0-9]+)?$ ]] || continue
-    grep -q "\"reason\": *\"$CODEX_LIMIT_REASON" "$beat" 2>/dev/null && printf '%s\n' "$slot"
+    case "$(sed -nE 's/.*"reason": *"([^"]*)".*/\1/p' "$beat" 2>/dev/null | head -1)" in
+      "$CODEX_LIMIT_REASON"*) printf '%s\n' "$slot" ;;
+    esac
   done
 }
 # Whether the codex usage limit has lifted: 0 when the probe answered and every
@@ -1998,7 +2000,11 @@ codex_limit_lifted() {
     return 1
   fi
   mkdir -p "$LOOM_HOME/state/usage" && printf '%s\n' "$now" > "$stamp" || return 1
+  # The model goes to codex as one argument after --model; a value that is not
+  # a plain model name (one that starts with a dash would read as a flag) is
+  # not probed with, and codex uses its configured model instead.
   model="$(lane_setting MODEL)"
+  [[ "$model" =~ ^[A-Za-z0-9._:@][A-Za-z0-9._:/@-]*$ ]] || model=""
   dir="$(mktemp -d "${TMPDIR:-/tmp}/codex-limit-probe.XXXXXX")" || return 1
   status=0
   out="$(cd "$dir" && AGENT_HOME="$dir/home" && mkdir -p "$AGENT_HOME" &&
