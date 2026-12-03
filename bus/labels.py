@@ -15,6 +15,9 @@ if TYPE_CHECKING:
 # NO_LANE_HANDOFF) carries it, leaves its goal's in-flight count, and waits
 # for the second operator's session to claim it (docs/BRAIN.md).
 HANDOFF = "handoff:claude"
+# Standing intake queue for routine cross-agent hand-offs. This is separate
+# from HANDOFF, which routes unclaimed work to the second operator's session.
+HANDOFF_QUEUE = "handoff:queue"
 
 RUN_OUTCOME_HOLDS = frozenset(("wait:incident", "wait:no-change"))
 
@@ -180,6 +183,7 @@ LABELS: Dict[str, Dict[str, str]] = {
     # The hand-off pool (docs/BRAIN.md): tickets this Loom's lanes do not
     # take, for the second operator's session to claim.
     HANDOFF: {"color": "d876e3", "description": "In the hand-off pool for the second operator's session; out of the goal's in-flight count"},
+    HANDOFF_QUEUE: {"color": "5319e7", "description": "Standing hand-off intake queue; maintain entries in the issue body"},
 }
 for _lane in LANES:
     LABELS["lane:" + _lane] = {"color": "bfdadc",
