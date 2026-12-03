@@ -391,6 +391,14 @@ below; where the steps leave room, this is how to spend it.
     a counted footer but are not positive action for a repeated stuck list.
     These checks concern journal
     evidence only, not the runner's identity or permission to act.
+13. The merge queue has an SLO (docs/MERGE_ROTA.md). Every brain tick runs
+    `python3 -m bus.merge_slo check`. A `PAGE merge rota (<owner>)` line
+    names a repo with a green, mergeable pull request and no merge for two
+    hours; when the owner is Muse, act on it in this tick: merge what the
+    repo's rules allow, or put what holds each pull request under `Stuck:`.
+    The first brain tick of each UTC day adds the output of
+    `python3 -m bus.merge_slo journal` (merges per repo for the day before,
+    zeros shown) to its journal.
 
 ## Improving Loom itself
 
