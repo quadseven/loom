@@ -11191,6 +11191,23 @@ class SpendTest(Base):
     def imported(self):
         return [(row["run_id"], row["at"], row["cost_usd"]) for row in spend.load(self.home)]
 
+    CLI_OUTPUT = "\n".join([
+        "warning: on stderr", '{"type": "assistant", "text": "working"}',
+        '{"type": "result", "result": "done", "total_cost_usd": 0.5}', "not json {",
+        "bye"]) + "\n"
+
+    def test_the_result_is_the_last_result_object_among_other_lines(self):
+        found = spend.find_result(self.CLI_OUTPUT)
+        self.assertEqual((found["result"], found["total_cost_usd"]), ("done", 0.5))
+        self.assertIsNone(spend.find_result("warning\n{\"type\": \"assistant\"}\n"))
+
+    def test_the_human_text_replaces_only_the_result_line(self):
+        text = spend.human_text(self.CLI_OUTPUT, spend.find_result(self.CLI_OUTPUT))
+        self.assertEqual(text.splitlines(), [
+            "warning: on stderr", '{"type": "assistant", "text": "working"}', "done",
+            "not json {", "bye"])
+        self.assertEqual(spend.human_text("plain\n", None), "plain\n")
+
     def test_a_pods_report_is_imported_once_even_when_the_station_replays_it(self):
         data = self.spend_report(self.spend_row(), self.spend_row(at=2000, cost_usd=None))
         spend.import_report(self.home, data, "anthropic", "t", "run-1")
