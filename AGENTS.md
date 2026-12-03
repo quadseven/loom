@@ -169,6 +169,13 @@ Rules:
 - A file in `.loom/sensitive-paths` makes the change `class:sensitive`, which the factory never merges. `dashboard/` is on that list: a screen merges only after the brain has looked at it at phone and desktop widths.
 - Workflows and `.loom/` are the security tier (`bus/merge_tier.py`), so they wait for the operator.
 
+Hand-off intake:
+
+- Use the standing queue issue #3873 for routine hand-offs directed to Loom. Keep exactly one open queue issue, labeled `handoff:queue`.
+- Add and update queue entries by editing the issue body. Include a concise summary, target repository, needed action, and current state. Do not add routine comments.
+- When a normal work ticket exists, move the queue entry to its completed section and continue discussion on that ticket.
+- Keep secrets, private network details, and logs out of the queue. Leave the queue open as the standing intake record.
+
 Traps:
 
 - The `Generic` metric in `bus/metrics.py` fails on a game word in any tracked file outside `tests/`, `docs/` and dotfiles, this file included. The words are in `GENERIC_TERMS`. A `Generic: 1 files` failure in `tests/test_bus_metrics.py` is that, not a flake.
