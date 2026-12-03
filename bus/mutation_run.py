@@ -17,8 +17,9 @@ The run is bounded in mutants and minutes, and every mutant of each seam runs,
 so one edit cannot reshuffle a sample. A run that stops at a cap reports partial
 coverage and never passes. A committed baseline (tests/mutation_baseline.json)
 holds the survivors per seam for one engine commit: a count above it fails, and
-a survivor not in it goes in one rolling issue, edited in place. The check is
-named in bus/revert.py REPORT_CHECKS, so a failing run blames no commit.
+a survivor not in it goes in one rolling issue, edited in place and closed by
+the first clean run. The check is named in bus/revert.py REPORT_CHECKS, so a
+failing run blames no commit.
 
     python3 -B -m bus.mutation_run --engine mutate.py --engine-sha SHA --report F
     python3 -B -m bus.mutation_run --post F --issue OWNER/NAME
@@ -187,6 +188,12 @@ def baseline_of(report: Report, engine_sha: str) -> Dict[str, Any]:
                       for path, seam in report.seams.items()}}
 
 
+def _fresh(report: Report, baseline: Mapping[str, Any]) -> List[Tuple[str, Survivor]]:
+    """The survivors the baseline does not list, with their seam."""
+    return [(path, s) for path, seam in report.seams.items() for s in seam.survivors
+            if s.key not in (_baseline_keys(baseline, path) or [])]
+
+
 def issue_body(report: Report, baseline: Mapping[str, Any]) -> str:
     rows = ["The weekly spot mutation run. Each line is a mutant the seam's tests did not "
             "notice and the baseline does not list. Fixing one gets its own ticket.", ""]
@@ -194,8 +201,7 @@ def issue_body(report: Report, baseline: Mapping[str, Any]) -> str:
     if report.partial:
         rows += ["Partial coverage: the run stopped at a cap, so this is no pass.", ""]
     rows += ["Result: %s (exit %d)." % (said, code), ""]
-    fresh = [(path, s) for path, seam in report.seams.items() for s in seam.survivors
-             if s.key not in (_baseline_keys(baseline, path) or [])]
+    fresh = _fresh(report, baseline)
     rows += ["- `%s:%d`: `%s` as `%s` passes" % (path, s.line, s.source, s.mutated)
              for path, s in fresh[:SHOWN]] or ["No new survivors."]
     if len(fresh) > SHOWN:
@@ -204,14 +210,21 @@ def issue_body(report: Report, baseline: Mapping[str, Any]) -> str:
 
 
 def rolling_issue(gh: Any, repo: str, report: Report, baseline: Mapping[str, Any]) -> None:
-    """Write the one rolling issue, editing it in place and never commenting."""
+    """Write the one rolling issue, editing it in place and never commenting.
+    A clean run (at or below the baseline, nothing unlisted) closes it, and
+    files none when none is open: a passing week is not a backlog ticket."""
     body = issue_body(report, baseline)
+    clean = verdict(report, baseline)[0] == PASSED and not _fresh(report, baseline)
     found = [i for i in gh.paginate("/repos/%s/issues?labels=%s&state=open&per_page=100"
                                     % (repo, LABEL))
              if isinstance(i, dict) and "pull_request" not in i]
     if not found:
-        gh.rest("POST", "/repos/%s/issues" % repo,
-                {"title": TITLE, "labels": [LABEL], "body": body})
+        if not clean:
+            gh.rest("POST", "/repos/%s/issues" % repo,
+                    {"title": TITLE, "labels": [LABEL], "body": body})
+    elif clean:
+        gh.rest("PATCH", "/repos/%s/issues/%d" % (repo, int(found[0]["number"])),
+                {"body": body, "state": "closed", "state_reason": "completed"})
     elif found[0].get("body") != body:
         gh.rest("PATCH", "/repos/%s/issues/%d" % (repo, int(found[0]["number"])), {"body": body})
 
