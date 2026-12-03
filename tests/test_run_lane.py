@@ -6767,6 +6767,8 @@ exit 1
         self.assertIn("pwd=" + str(self.home) + "/codex-limit-probe.", calls)
         self.assertNotIn("home=" + str(self.home / ".codex") + "\n", calls)
         self.assertFalse(list(self.home.glob("codex-limit-probe.*")), "the probe folder is left behind")
+        # The next hold starts its own window.
+        self.assertFalse((self.loom / "state/usage/codex.limit-probe").exists())
 
     def test_a_codex_probe_that_hits_the_limit_again_keeps_the_hold_at_the_stated_reset(self):
         self.hold_codex(probed_at=int(time.time()) - 1801)
@@ -6814,6 +6816,15 @@ exit 1
         self.assertEqual(result.stdout.strip(), "rc=0", result.stderr)
         self.assertNotIn("danger-full-access", calls)
         self.assertNotIn("--model", calls)
+
+    def test_the_first_held_pass_only_starts_the_codex_recheck_window(self):
+        self.hold_codex()
+        result, calls = self.codex_probe("ok")
+        self.assertEqual(result.stdout.strip(), "rc=1", result.stderr)
+        self.assertEqual(calls, "")
+        self.assertFalse(self.beat("codex")["available"])
+        stamp = int((self.loom / "state/usage/codex.limit-probe").read_text())
+        self.assertLessEqual(abs(stamp - int(time.time())), 5)
 
     def test_the_held_pass_asks_codex_when_no_provider_probe_applies(self):
         self.assertIn("if ! provider_limit_lifted && ! codex_limit_lifted; then", RUNNER.read_text())

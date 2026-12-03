@@ -1996,10 +1996,14 @@ codex_limit_lifted() {
   stamp="$LOOM_HOME/state/usage/codex.limit-probe"
   now="$(date +%s)"
   at="$(cat "$stamp" 2>/dev/null)"
-  if [[ "$at" =~ ^[0-9]+$ ]] && [ "$(( now - at ))" -lt "$LIMIT_RECHECK" ]; then
+  # The first held pass only starts the window: the run that recorded the
+  # limit has just been refused, so asking again at once tells nothing.
+  if ! [[ "$at" =~ ^[0-9]+$ ]]; then
+    mkdir -p "$LOOM_HOME/state/usage" && printf '%s\n' "$now" > "$stamp"
     return 1
   fi
-  mkdir -p "$LOOM_HOME/state/usage" && printf '%s\n' "$now" > "$stamp" || return 1
+  [ "$(( now - at ))" -ge "$LIMIT_RECHECK" ] || return 1
+  printf '%s\n' "$now" > "$stamp" || return 1
   # The model goes to codex as one argument after --model; a value that is not
   # a plain model name (one that starts with a dash would read as a flag) is
   # not probed with, and codex uses its configured model instead.
@@ -2017,6 +2021,7 @@ codex_limit_lifted() {
     for slot in $(codex_limit_held_slots); do
       write_beat "$slot" true ""
     done
+    rm -f "$stamp"
     echo "[$(date -u +%FT%TZ)] lane $SLOT: codex answered the limit probe, so the codex usage-limit hold ends" >&2
     return 0
   fi
