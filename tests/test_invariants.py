@@ -1657,6 +1657,25 @@ class InvariantTest(unittest.TestCase):
                 runs.append(Run(lane, True, T0 - 3600, ""))
                 self.assertEqual(invariants.lane_failing_streak(Facts(T0, runs=runs)), [])
 
+    def test_setup_parked_on_host_load_does_not_count_as_lane_runs(self):
+        # spark-2 failed 6 runs in a day, each a check the loaded host timed
+        # out before the agent ran (loom#672, 2026-11-30).
+        for reason in (
+                "[transient] setup failed: check timed out after 1800s (exit 124, host load; "
+                "retry later); the agent did not run",
+                "[transient] setup failed: no check slot free within 900s; the check did not run "
+                "(host load, retry later); the agent did not run"):
+            with self.subTest(reason=reason):
+                runs = [Run("spark-2", False, T0 - i * 600, reason) for i in range(6)]
+                self.assertEqual(invariants.lane_no_success(Facts(T0, runs=runs)), [])
+                runs.insert(0, Run("spark-2", True, T0 - 9 * 3600, ""))
+                self.assertEqual(invariants.lane_failing_streak(Facts(T0, runs=runs)), [])
+        runs = [Run("spark-2", False, T0 - i * 600,
+                    "[work] setup failed: dependency install exited 1; the agent did not run")
+                for i in range(5)]
+        (b,) = invariants.lane_no_success(Facts(T0, runs=runs))
+        self.assertEqual(b.subject, "spark-2")
+
     def test_a_lane_failing_its_last_runs_after_an_earlier_success_is_a_breach(self):
         runs = [Run("zen", True, T0 - 9 * 3600, "")]
         runs += [Run("zen", False, T0 - i * 600, "[transient] agent exited 1") for i in range(5)]
