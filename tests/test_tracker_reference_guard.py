@@ -30,6 +30,11 @@ class TrackerReferenceGuardTest(unittest.TestCase):
 
         def rest(method, path, body=None, etag=None, ok=()):
             calls.append((method, path, body))
+            if method == "GET" and path.startswith("/installation/repositories"):
+                return Response(200, {"repositories": [
+                    {"private": True, "full_name": OWNER + "/" + TRACKER},
+                    {"private": False, "full_name": OWNER + "/public-repo"},
+                ]})
             if method == "GET" and path.startswith("/repos/"):
                 repo = path.removeprefix("/repos/")
                 return Response(200, {"private": target_private if repo == TARGET else False})
@@ -81,6 +86,33 @@ class TrackerReferenceGuardTest(unittest.TestCase):
             with self.assertRaises(PrivateTrackerReference):
                 gh.rest("POST", "/repos/%s/issues/12/comments" % TARGET,
                         {"body": "Linked at " + url})
+        self.assertFalse(any(c[0] == "POST" for c in calls))
+
+    def test_installation_private_repository_list_is_the_production_source(self):
+        references = (
+            ref(TRACKER, 42),
+            ref(OWNER + "/" + TRACKER, 42),
+            "https://github.com/%s/%s/issues/42" % (OWNER, TRACKER),
+        )
+        for reference in references:
+            with self.subTest(reference_shape=reference.split("/")[-1].split("#")[0]):
+                gh, calls = self.client()
+                with mock.patch("bus.github.read_ssm", return_value="unrelated-scanner-term"):
+                    with self.assertRaises(PrivateTrackerReference):
+                        gh.rest("POST", "/repos/%s/issues/12/comments" % TARGET,
+                                {"body": "See " + reference + "."})
+                self.assertIn(("GET", "/installation/repositories?per_page=100", None), calls)
+                self.assertFalse(any(c[0] == "POST" for c in calls))
+
+    def test_empty_installation_private_repository_list_fails_closed(self):
+        gh, calls = self.client()
+        gh._rest = lambda method, path, body=None, etag=None, ok=(): (
+            Response(200, {"private": False}) if path.startswith("/repos/")
+            else Response(200, {"repositories": []}))
+        with mock.patch("bus.github.read_ssm", return_value="unrelated-scanner-term"):
+            with self.assertRaisesRegex(GitHubError, "private tracker list is empty"):
+                gh.rest("POST", "/repos/%s/issues/12/comments" % TARGET,
+                        {"body": "A harmless public note."})
         self.assertFalse(any(c[0] == "POST" for c in calls))
 
     def test_issue_create_with_tracker_reference_is_refused(self):
@@ -226,6 +258,10 @@ class JournalTransport:
             return 200, {}, json.dumps({"login": "me"}).encode()
         if method == "GET" and "/comments" in path:
             return 200, {}, b"[]"
+        if method == "GET" and path.startswith("/installation/repositories"):
+            return 200, {}, json.dumps({"repositories": [
+                {"private": True, "full_name": OWNER + "/" + TRACKER},
+            ]}).encode()
         if method == "GET" and path.startswith("/repos/"):
             return 200, {}, json.dumps({"private": False}).encode()
         if method in ("PATCH", "POST"):
