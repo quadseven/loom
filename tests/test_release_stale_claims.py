@@ -45,6 +45,12 @@ def commented(by, ago):
             "created_at": at(ago)}
 
 
+def edited(by, created_ago, updated_ago):
+    """A status comment posted long ago and edited in place since (loom#3851)."""
+    return {"event": "commented", "user": {"login": by}, "actor": {"login": by},
+            "created_at": at(created_ago), "updated_at": at(updated_ago)}
+
+
 def referenced(by, ago, state="closed", pull=True):
     source = {"user": {"login": by}, "state": state}
     if pull:
@@ -66,6 +72,14 @@ class Rules(unittest.TestCase):
             with self.subTest(line=line[0]["event"]):
                 self.assertFalse(stale_claims.stale(issue(1), line, "other-op",
                                                     "claim:other-op", time.time(), DAY))
+
+    def test_an_edit_of_the_claimers_status_comment_keeps_the_claim(self):
+        # loom#3851: one status comment per agent, edited in place. The edit is the
+        # claimer's act, so a comment posted 3 days ago and edited an hour ago is
+        # recent, not 3 days old.
+        line = [labeled("claim:other-op", "other-op", 3 * DAY), edited("other-op", 3 * DAY, 3600)]
+        self.assertFalse(stale_claims.stale(issue(1), line, "other-op", "claim:other-op",
+                                            time.time(), DAY))
 
     def test_an_open_pull_request_of_the_claimers_keeps_the_claim_however_old(self):
         line = [referenced("other-op", 5 * DAY, state="open")]
@@ -189,6 +203,10 @@ class OwnRules(unittest.TestCase):
         for line in ([labeled("loom:running", "bot", 3600)], [commented("someone", 3600)]):
             with self.subTest(line=line[0]["event"]):
                 self.assertFalse(self.lapsed(own(1), line))
+
+    def test_a_recently_edited_comment_on_the_ticket_keeps_the_claim(self):
+        line = [labeled("claim:me", "me", 3 * DAY), edited("someone", 3 * DAY, 3600)]
+        self.assertFalse(self.lapsed(own(1), line))
 
     def test_a_claim_without_a_loom_label_never_lapses_here(self):
         found = own(1, labels=("claim:me",))

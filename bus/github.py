@@ -102,6 +102,12 @@ class ShadowHeld(GitHubError, ValueError):
         self.entry = entry or {}
 
 
+class PrivateTrackerReference(GitHubError):
+    """A public write whose text references a private tracker on the shared
+    deny-list (loom#3843). Raised before any API write happens; the message
+    names the rule only, never the matched text or the list."""
+
+
 def _unchecked_acceptance(body: str) -> list:
     """Unchecked box texts under any level-2 heading starting with
     "Acceptance" (case-insensitive). Wider than proof.criteria, which reads
@@ -844,18 +850,20 @@ class GitHub:
             notify.check_visible(variables.get("body"), "a GraphQL comment")
 
     @staticmethod
-    def _body_texts(value: Any) -> List[str]:
-        """Body strings in issue, PR, review and nested review-comment payloads."""
+    def _body_texts(value: Any, keys: Tuple[str, ...] = ("body",)) -> List[str]:
+        """Body strings in issue, PR, review and nested review-comment
+        payloads. With keys=("body", "title") it reads the prose a write
+        carries, titles included."""
         if isinstance(value, dict):
             found = []
             for key, item in value.items():
-                if key == "body" and isinstance(item, str):
+                if key in keys and isinstance(item, str):
                     found.append(item)
                 else:
-                    found.extend(GitHub._body_texts(item))
+                    found.extend(GitHub._body_texts(item, keys))
             return found
         if isinstance(value, list):
-            return [text for item in value for text in GitHub._body_texts(item)]
+            return [text for item in value for text in GitHub._body_texts(item, keys)]
         return []
 
     def _repo_is_private_for_post(self, repo: str) -> Optional[bool]:
@@ -943,7 +951,7 @@ class GitHub:
                 guarded = self._guard_public_graphql_reply(query, variables)
                 return dict(body, variables=guarded)
         match = re.match(r"^/repos/([^/]+/[^/]+)/(?:issues|pulls)(?:/|$)", path)
-        if not match or not self._body_texts(body):
+        if not match or not self._body_texts(body, ("body", "title")):
             return body
         target_repo = match.group(1)
         target_private = self._repo_is_private_for_post(target_repo)
@@ -952,6 +960,8 @@ class GitHub:
         if target_private is None:
             raise GitHubError("refusing public write: could not determine target repository visibility")
 
+        deny_terms = self._deny_terms_for_public_post()
+        self._refuse_tracker_references(self._body_texts(body, ("body", "title")), deny_terms)
         private_repos = set()
         for value in self._body_texts(body):
             for ref in _text._PUBLIC_ISSUE_REF.finditer(value):
@@ -961,7 +971,19 @@ class GitHub:
                 if self._repo_is_private_for_post(repo) is not False:
                     private_repos.add(repo)
         return self._scrub_public_payload(
-            body, target_repo, private_repos, self._deny_terms_for_public_post())
+            body, target_repo, private_repos, deny_terms)
+
+    @staticmethod
+    def _refuse_tracker_references(texts: List[str], deny_terms: List[str]) -> None:
+        """Refuse a public write whose prose references a deny-listed
+        private tracker (loom#3843). Scrubbing would rewrite the reference
+        and post anyway, and the pre-edit text stays in the public edit
+        history, so the only safe outcome is no write at all. The error
+        names the rule only, never the matched text."""
+        for value in texts:
+            if _text.has_tracker_reference(value, deny_terms):
+                raise PrivateTrackerReference(
+                    "refusing public write: private tracker reference in the text")
 
     def _guard_public_graphql_reply(self, query: str,
                                     variables: Dict[str, Any]) -> Dict[str, Any]:
@@ -1004,8 +1026,9 @@ class GitHub:
                 continue
             if self._repo_is_private_for_post(referenced) is not False:
                 private_repos.add(referenced)
-        cleaned = _text.scrub_public_body(
-            body, repo, private_repos, self._deny_terms_for_public_post())
+        deny_terms = self._deny_terms_for_public_post()
+        self._refuse_tracker_references([body], deny_terms)
+        cleaned = _text.scrub_public_body(body, repo, private_repos, deny_terms)
         return dict(variables, body=cleaned)
 
     @staticmethod
