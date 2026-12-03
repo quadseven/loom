@@ -94,10 +94,19 @@ def _open_pull_of(event: Dict[str, Any], login: str) -> bool:
             and _login(source.get("user")) == login)
 
 
+def _event_at(event: Dict[str, Any]) -> Optional[float]:
+    """The latest moment an event shows: a comment edited in place counts at its
+    edit (loom#3851, one status comment per agent per ticket), anything else at
+    its creation. None when neither stamp reads."""
+    known = [t for t in (_stamp(event.get("created_at")), _stamp(event.get("updated_at")))
+             if t is not None]
+    return max(known) if known else None
+
+
 def last_touch(timeline: Iterable[Any], login: str) -> Optional[float]:
     """When the claimer last acted on the issue, None when never."""
     login = login.lower()
-    times = [_stamp(e.get("created_at") or e.get("updated_at")) for e in timeline
+    times = [_event_at(e) for e in timeline
              if isinstance(e, dict) and _touched_by(e, login)]
     known = [t for t in times if t is not None]
     return max(known) if known else None
@@ -231,7 +240,7 @@ def lapsed(issue: Dict[str, Any], timeline: Iterable[Any], pull_updates: Iterabl
     if not loom_managed(issue) or running(issue):
         return False
     events = [e for e in timeline if isinstance(e, dict)]
-    seen = [_stamp(e.get("created_at")) for e in events if not _made_by(e, own_apps)]
+    seen = [_event_at(e) for e in events if not _made_by(e, own_apps)]
     seen += [_stamp(x) for x in pull_updates]
     seen += [_claimed_at(events, label), _stamp(issue.get("created_at"))]
     known = [t for t in seen if t is not None]
