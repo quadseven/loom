@@ -17,8 +17,8 @@ The run is bounded in mutants and minutes, and every mutant of each seam runs,
 so one edit cannot reshuffle a sample. A run that stops at a cap reports partial
 coverage and never passes. A committed baseline (tests/mutation_baseline.json)
 holds the survivors per seam for one engine commit: a count above it fails, and
-a survivor not in it goes in one rolling issue, edited in place and closed by
-the first clean run. The check is named in bus/revert.py REPORT_CHECKS, so a
+a survivor not in it goes in one rolling issue, edited in place; a clean run
+files none. The check is named in bus/revert.py REPORT_CHECKS, so a
 failing run blames no commit.
 
     python3 -B -m bus.mutation_run --engine mutate.py --engine-sha SHA --report F
@@ -211,8 +211,9 @@ def issue_body(report: Report, baseline: Mapping[str, Any]) -> str:
 
 def rolling_issue(gh: Any, repo: str, report: Report, baseline: Mapping[str, Any]) -> None:
     """Write the one rolling issue, editing it in place and never commenting.
-    A clean run (at or below the baseline, nothing unlisted) closes it, and
-    files none when none is open: a passing week is not a backlog ticket."""
+    A clean run (at or below the baseline, nothing unlisted) files none when
+    none is open: a passing week is not a backlog ticket. It does not close an
+    open one: the workflow runs in shadow mode, which holds every close."""
     body = issue_body(report, baseline)
     clean = verdict(report, baseline)[0] == PASSED and not _fresh(report, baseline)
     found = [i for i in gh.paginate("/repos/%s/issues?labels=%s&state=open&per_page=100"
@@ -222,9 +223,6 @@ def rolling_issue(gh: Any, repo: str, report: Report, baseline: Mapping[str, Any
         if not clean:
             gh.rest("POST", "/repos/%s/issues" % repo,
                     {"title": TITLE, "labels": [LABEL], "body": body})
-    elif clean:
-        gh.rest("PATCH", "/repos/%s/issues/%d" % (repo, int(found[0]["number"])),
-                {"body": body, "state": "closed", "state_reason": "completed"})
     elif found[0].get("body") != body:
         gh.rest("PATCH", "/repos/%s/issues/%d" % (repo, int(found[0]["number"])), {"body": body})
 
