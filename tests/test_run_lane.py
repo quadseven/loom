@@ -148,6 +148,17 @@ if [ "$1" = api ]; then
         "${FAKE_THREAD_PATH:-fix.txt}" "$number" "$name" "${FAKE_THREAD_REPLY:-a finding}"
       exit 0 ;;
   esac
+  # The claim guard (lanes/github-bin/claim_guard.py) reads the open pull
+  # requests from a branch: there is one only when $FAKE_GH_CLAIM is set, and
+  # it carries that one label. A number it reads as an issue, below.
+  claim='' pulls=''
+  [ -z "${FAKE_GH_CLAIM:-}" ] || claim="{\\"name\\":\\"$FAKE_GH_CLAIM\\"}"
+  pull='{"number":%s,"state":"open","updated_at":"%s","labels":[%s]}'
+  case "$#:$2" in
+    "2:repos/"*"/pulls?state=open"*)
+      [ -z "$claim" ] || pulls="$(printf "$pull" 7 "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$claim")"
+      printf '[%s]\\n' "$pulls"; exit 0 ;;
+  esac
   # The shadow guard reads an issue before it lets a close go: the issue
   # carries the one label $FAKE_GH_ISSUE_LABEL (a factory incident's default)
   # and is in state $FAKE_GH_ISSUE_STATE (default open); issue 404 is missing.
@@ -865,6 +876,8 @@ print('leak guard: clean (shape patterns only)')
             "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
             "LOOM_GITHUB_APP_ID": "124", "LOOM_APP_TOKEN_CMD": str(self.default_mint),
+            # The claim guard's one-minute read cache, this test's own.
+            "CLAIM_GUARD_CACHE": str(Path(self._tmp.name) / "claim-guard"),
             **env,
         }
 
@@ -2534,11 +2547,12 @@ printf '%s\\n' '{json.dumps(event)}'
 
     FIX_BRANCH = "loom/42-fix-the-thing"
 
-    def fix_brief(self, with_head=False, check="lint", resume=None):
+    def fix_brief(self, with_head=False, check="lint", resume=None, claim=""):
         """A station fix brief for PR 7, whose branch is already on the remote
         with the lane's first commit. `with_head`: the brief names that commit
         as the head its checks failed on, as the station's does. `resume`: the
-        kept -timedout- branch the station names in the brief, if any."""
+        kept -timedout- branch the station names in the brief, if any.
+        `claim`: the station's lane claim label the brief names."""
         work = Path(self._tmp.name) / "pr-work"
         git("clone", "-q", str(self.remote), str(work))
         git("checkout", "-q", "-b", self.FIX_BRANCH, cwd=work)
@@ -2558,7 +2572,7 @@ printf '%s\\n' '{json.dumps(event)}'
             % (self.FIX_BRANCH, check, marker)))
         name = tickets.ticket_name("example/repo", 42, 2)
         self.drop_brief(name + ".md", tickets.render_brief("example/repo", issue, "codex", 2, fix,
-                                                           resume=resume))
+                                                           resume=resume, claim=claim))
         return name, self.remote_head(self.FIX_BRANCH)
 
     def keep_edits(self, side, start, text, name="earlier.txt"):
@@ -4249,6 +4263,28 @@ exec /usr/bin/git "$@"
         filed = self.log.read_text()
         self.assertIn("it changes `.github/workflows/someonexy.yml`", filed)
         self.assertNotIn("@someone", filed)
+
+    def test_a_fix_round_pushes_nothing_onto_a_pull_request_another_agent_claimed(self):
+        name, before = self.fix_brief(claim="claim:operator")
+        result = self.run_lane(FAKE_GH_CLAIM="claim:claude")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.remote_head(self.FIX_BRANCH), before)
+        self.assertTrue((self.inbox / "failed" / (name + ".md")).exists())
+        log = (self.loom / "logs" / "codex" / (name + ".log")).read_text()
+        self.assertIn("failed: [transient] nothing pushed: the claim guard refused the push to %s"
+                      % self.FIX_BRANCH, log)
+        self.assertIn("is claimed by claim:claude", log)
+        self.assertIn("whose claim is claim:operator", log)
+        self.assertFalse(any(c.startswith("gh pr comment") for c in self.calls()))
+
+    def test_a_fix_round_pushes_onto_the_stations_own_claim(self):
+        name, before = self.fix_brief(claim="claim:operator")
+        result = self.run_lane(FAKE_GH_CLAIM="claim:operator")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        after = self.remote_head(self.FIX_BRANCH)
+        self.assertNotEqual(after, before)
+        self.assertIn("gh api repos/example/repo/pulls?state=open&per_page=10&head=example%%3A%s"
+                      % self.FIX_BRANCH.replace("/", "%2F"), self.calls())
 
     def test_a_fix_brief_whose_branch_moved_during_the_run_is_parked_as_branch_moved(self):
         name, before = self.fix_brief()

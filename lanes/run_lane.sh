@@ -5693,6 +5693,11 @@ for BRIEF in "$INBOX"/*.md; do
   TICKET="$(basename "$BRIEF" .md)"
   REPO="$(field Repo "$BRIEF")"
   BRANCH="$(field Branch "$BRIEF")"
+  # The run's claim identity for claim_guard.py: the brief's Claim header
+  # (bus/tickets.py), read from the header block only so the ticket text
+  # below it cannot name one, else the operator login github_auth_init used.
+  BRIEF_CLAIM="$(awk 'NR > 2 && $0 == "" {exit} NR > 2 && /^Claim: / {print substr($0, 8); exit}' "$BRIEF")"
+  github_auth_claim "${BRIEF_CLAIM:-claim:$(github_auth_operator)}"
   # Optional: the branch work starts from and the PR targets. Default is the
   # remote's default branch, which is not always where work lands.
   BASE_BRANCH="$(field Base "$BRIEF" || true)"
@@ -6714,6 +6719,15 @@ for BRIEF in "$INBOX"/*.md; do
   fi
   if [ "$COMMITTED" -eq 1 ]; then
     fresh_app_token || { park "$BRIEF" "the GitHub App token could not be refreshed before the push; the edits are committed in the lane tree" transient; continue; }
+    # An open pull request from this branch that another agent has claimed
+    # takes no push from this run (lanes/github-bin/claim_guard.py); a read
+    # that fails refuses too, and the brief is retried. The guard's own text
+    # goes to the log; the park note says only what happened.
+    if ! GUARD_OUT="$(github_auth_claim_guard check --repo "$REPO" --branch "$BRANCH" --action "push to $BRANCH" 2>&1)"; then
+      printf '%s\n' "$GUARD_OUT" >> "$LOG"
+      park "$BRIEF" "nothing pushed: the claim guard refused the push to $BRANCH (an open pull request from it is claimed by another agent, or its claims could not be read); the edits are committed in the lane tree" transient; continue
+    fi
+    [ -z "$GUARD_OUT" ] || printf '%s\n' "$GUARD_OUT" >> "$LOG"
     if ! PUSH_OUT="$(timeout "$NET_TIMEOUT" git -C "$TREE" -c core.hooksPath=/dev/null -c core.fsmonitor=false push -q -u origin "$BRANCH" 2>&1)"; then
       printf '%s\n' "$PUSH_OUT" >> "$LOG"
       if [ -n "$FIX_PR" ] && grep -qE '\[rejected\].*\((fetch first|non-fast-forward)\)' <<<"$PUSH_OUT"; then
