@@ -2311,15 +2311,33 @@ class ShipDeployedTest(Base):
         self.assertEqual(self.fake.comments[12], [])
         add.assert_called_once()
 
-    def test_a_failed_status_write_still_ships(self):
+    def test_a_failed_status_write_posts_the_note_as_a_comment(self):
+        # The ship is never left without its record; the log names only the
+        # error's type and status, never its text (a URL or body).
         self.merged(12, 99)
         self.record_deploy()
-        with mock.patch("bus.station.status.add", side_effect=GitHubError("boom")), \
+        boom = GitHubError("PATCH https://api.example/secret-path -> 500", 500)
+        with mock.patch("bus.station.status.add", side_effect=boom), \
                 mock.patch("bus.station._say") as say:
             self.ship()
         self.assertIn("loom:shipped", self.fake.names(12))
-        said = [c.args[0] for c in say.call_args_list]
-        self.assertTrue(any("could not record its note" in line for line in said), said)
+        (posted,) = self.fake.comments[12]
+        self.assertIn("deployed revision %s" % DEPLOYED[:12], posted["body"])
+        said = " ".join(c.args[0] for c in say.call_args_list)
+        self.assertIn("its status write failed (GitHubError 500)", said)
+        self.assertNotIn("secret-path", said)
+
+    def test_a_malformed_note_fails_before_the_label_moves(self):
+        self.merged(12, 99)
+        self.record_deploy()
+        with mock.patch("bus.station.brain._check_written_text",
+                        side_effect=ValueError("bad note")), \
+                mock.patch("bus.station.Station._ship_fallback", return_value=False), \
+                mock.patch("bus.station.status.add") as add:
+            self.ship()
+        self.assertIn("loom:merged", self.fake.names(12))
+        self.assertNotIn("loom:shipped", self.fake.names(12))
+        add.assert_not_called()
 
     def test_a_ticket_whose_commit_is_not_yet_deployed_stays_merged(self):
         self.merged(12, 99, carried=False)

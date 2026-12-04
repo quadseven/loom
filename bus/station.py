@@ -8336,6 +8336,9 @@ class Station:
                     how, int(pr["number"]), str(pr["merge_commit_sha"])[:12], lane, model))
         key = "%s#%d" % (repo, number)
         try:
+            # A malformed note fails here, before the label moves, as it did
+            # when the move carried it.
+            brain._check_written_text(note)
             # The move without a note, and the note as a status event: a
             # routine lifecycle step edits the ticket's one status comment
             # instead of posting a new comment that emails every watcher
@@ -8366,15 +8369,27 @@ class Station:
 
     def _ship_status(self, repo: str, number: int, note: str) -> None:
         """Record the shipped note in the ticket's status (status.add): its
-        status comment edited in place, or the body's status section. A
-        failed write is said and left: the label already moved."""
+        status comment edited in place, or the body's status section. When
+        that write fails, the note is posted as its own comment, as it was
+        before loom#3826, so the ship is never left without its record. Only
+        the error's type and status code are said: a GitHubError's text can
+        carry a request URL or body."""
         try:
-            brain._check_written_text(note)
             status.add(self.gh, repo, number, note, self.now, self.s.authors)
+            return
         except RateLimited:
             raise
-        except (GitHubError, ValueError) as err:
-            _say("shipped %s#%d but could not record its note: %s" % (repo, number, err))
+        except GitHubError as err:
+            _say("shipped %s#%d; its status write failed (%s %s), posting the note "
+                 "as a comment" % (repo, number, type(err).__name__,
+                                   getattr(err, "status", "") or ""))
+        try:
+            notify.post(self.gh, repo, number, note, notify.SHIPPED)
+        except RateLimited:
+            raise
+        except GitHubError as err:
+            _say("shipped %s#%d but could not record its note (%s %s)" % (
+                repo, number, type(err).__name__, getattr(err, "status", "") or ""))
 
     def _ship_fallback(self, repo: str, number: int, note: str) -> bool:
         """Retry a failed shipped move after checking the issue is still merged.
