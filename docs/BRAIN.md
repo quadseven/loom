@@ -144,11 +144,15 @@ successful deploy: the revision and when. Each pass after one, it moves every
 open `loom:merged` ticket of `LOOM_SELF_REPO` (default the lanes repo,
 `LOOM_STATUS_REPO`) whose pull request's merge commit the deployed revision
 carries to `loom:shipped`, with a note naming the revision and the deploy
-time, and one log line per move. The pull request is the merged one whose
+time, and one log line per move. The note is a status event: it edits the
+ticket's one status comment in place (or the body's status section), never a
+new comment, since every comment emails the operator (loom#3826). Asks,
+failures, proof records and the close's evidence comment stay their own
+comments. The pull request is the merged one whose
 `Refs` line or `loom/<number>` branch names the ticket. At most 20 move a
 pass, oldest merge first. A deploy that did not happen records nothing, so it
 ships nothing. An open issue still at `loom:triage` or `loom:queued` whose
-linked pull request merged and deployed ships the same way, with one comment,
+linked pull request merged and deployed ships the same way, with its note,
 and loses `loom:triage`: only `loom:pr` tickets are reconciled from their
 pull request, so such issues sat behind after the deploy (loom#2025). A
 `loom:regression` issue, another operator's issue, or a ticket sent back to

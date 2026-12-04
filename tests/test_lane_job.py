@@ -15,6 +15,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import urllib.error
@@ -278,6 +279,50 @@ class LaneJobTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(capture.read_text(), "oauth-placeholder")
         self.assertNotIn("oauth-placeholder", result.stdout + result.stderr)
+
+    def test_codex_session_stays_out_of_job_log_and_sealed_report(self):
+        """The session file is never included in the job log or sealed report."""
+        self.inputs(slot="codex-2", settings="LOOM_CODEX_SESSION_SSM=/lane/codex/session\n")
+        self.assertEqual(self.step("prepare").returncode, 0)
+        auth_path = self.job / "home" / "run" / "codex-auth.json"
+        auth_path.parent.mkdir(parents=True, exist_ok=True)
+        auth = json.dumps({"auth": {"tokens": {"access_token": "session-file-fixture"}}}) + "\n"
+        auth_path.write_text(auth)
+        self.assertNotIn("refresh_token", auth)
+        env = self.job / "runner.env"
+        self.assertEqual(self.step("run").returncode, 0)
+        env_text = env.read_text()
+        self.assertIn("LOOM_CODEX_AUTH_FILE=" + str(auth_path), env_text)
+        self.assertNotIn(auth.strip(), env_text)
+        report_files = load_job_files(self.job)
+        self.assertIn("briefs/codex-2/done/owner.app-7.md", report_files)
+        self.assertIn("logs/codex-2/owner.app-7.log", report_files)
+        self.assertIn("logs/codex-2/owner.app-7.image", report_files)
+        self.assertNotIn("run/codex-auth.json", report_files)
+        log_files = [self.job / "home" / rel for rel in report_files if rel.startswith("logs/")]
+        self.assertTrue(log_files)
+        for path in log_files:
+            self.assertNotIn(auth.encode(), path.read_bytes(), str(path))
+
+        self.real_key()
+        job = self.load()
+        job_env = {"LOOM_JOB_DIR": str(self.job), "LOOM_JOB_EVENT": str(self.event),
+                   "GITHUB_ACTIONS": "true"}
+        password = "01" * 32
+        with mock.patch.dict(os.environ, job_env), \
+                mock.patch.object(job.os, "urandom", return_value=b"\x01" * 32):
+            job.report()
+        decrypted = subprocess.run(
+            ["openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-pass", "pass:" + password,
+             "-in", str(self.job / "report" / "report.enc")],
+            check=True, capture_output=True)
+        with tarfile.open(fileobj=io.BytesIO(decrypted.stdout), mode="r:gz") as report:
+            names = report.getnames()
+            self.assertNotIn("run/codex-auth.json", names)
+            for member in report.getmembers():
+                source = report.extractfile(member)
+                if source:
+                    self.assertNotIn(auth.encode(), source.read(), member.name)
 
     def test_the_cluster_claude_lane_hands_the_brief_over_stdin(self):
         # --allowedTools takes a list, so a brief written after it was read as

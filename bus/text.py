@@ -176,13 +176,18 @@ def scrub_public_body(body: str, target_repo: str,
 
     out = _PUBLIC_ISSUE_REF.sub(hide_ref, body)
     for term in deny_terms:
-        if not term:
-            continue
-        leading = r"(?<![0-9A-Za-z_])" if term[0].isalnum() or term[0] == "_" else ""
-        trailing = r"(?![0-9A-Za-z_])" if term[-1].isalnum() or term[-1] == "_" else ""
-        out = re.sub(leading + re.escape(term) + trailing,
-                     "<private identifier>", out, flags=re.IGNORECASE)
+        if term:
+            out = _deny_term_re(term).sub("<private identifier>", out)
     return PRIVATE_HOST_RE.sub("<private host>", out)
+
+
+def _deny_term_re(term: str) -> "re.Pattern[str]":
+    """One deny-list term as a case-insensitive whole-word pattern: a term
+    that starts or ends with a word character matches only at a word
+    boundary there, so a short name never fires inside a longer word."""
+    leading = r"(?<![0-9A-Za-z_])" if term[0].isalnum() or term[0] == "_" else ""
+    trailing = r"(?![0-9A-Za-z_])" if term[-1].isalnum() or term[-1] == "_" else ""
+    return re.compile(leading + re.escape(term) + trailing, re.IGNORECASE)
 
 
 def _deny_names(deny_terms: Iterable[str]) -> set:
@@ -240,6 +245,25 @@ def has_tracker_reference(text: str, deny_terms: Iterable[str]) -> bool:
         if owner and "%s/%s" % (owner.lower(), name) in names:
             return True
     return False
+
+
+def public_write_rule(text: str, deny_terms: Iterable[str]) -> Optional[str]:
+    """The rule a title, body or comment headed to a public repository
+    breaks, or None when it breaks none (loom#3845). The rules are the ones
+    the bus write guard enforces (loom#3843): a reference to a deny-listed
+    private tracker, a deny-listed identifier, a credential shape and a
+    private hostname. The answer is the rule's name only, never the matched
+    text, so a caller can print it where the text itself may not go."""
+    terms = [term.strip() for term in deny_terms if term and term.strip()]
+    if has_tracker_reference(text, terms):
+        return "private tracker reference"
+    if any(_deny_term_re(term).search(text) for term in terms):
+        return "deny-listed identifier"
+    if CREDENTIAL_RE.search(text):
+        return "credential shape"
+    if PRIVATE_HOST_RE.search(text):
+        return "private hostname"
+    return None
 
 
 def has_reason(text: object) -> bool:
