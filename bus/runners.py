@@ -98,6 +98,7 @@ TRACKED_SLOTS = {
     "opencode-go-3": {"LOOM_OPENCODE_GO_3_MODEL": "opencode-go/deepseek-v4.1-flash"},
     "opencode-go-4": {"LOOM_OPENCODE_GO_4_MODEL": "opencode-go/muse-spark-1.3-contributor"},
     **{"anthropic-%d" % n: {} for n in range(2, 9)},
+    **{"codex-%d" % n: {} for n in range(2, 9)},
 }
 OPENCODE_GO_SLOTS = tuple("opencode-go-%d" % n for n in range(1, 5))
 OPENCODE_GO_KEY_SSM = "LOOM_OPENCODE_GO_KEY_SSM"
@@ -214,7 +215,7 @@ def runner_slots(env: Optional[Dict[str, str]] = None) -> List[str]:
     if names:
         names += list(TRACKED_SLOTS)
     return [n for n in dict.fromkeys(names)
-            if n in LANES and provider(n) in RUNNER_LANES and n != "codex"]
+            if n in LANES and provider(n) in RUNNER_LANES]
 
 
 def pool_max(env: Optional[Dict[str, str]] = None) -> int:
