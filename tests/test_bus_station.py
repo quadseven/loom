@@ -4288,6 +4288,7 @@ class HandBackTest(unittest.TestCase):
         names = [x["name"] for x in self.gh.issue["labels"]]
         self.assertIn("loom:pr", names)
         self.assertNotIn("needs:human", names)
+        self.assertIn("- [ ] Remove README.md", self.gh.issue["body"])
 
     def test_removed_guarded_path_on_unnamed_path_still_gets_fix_round(self):
         # Ticket does NOT name the path
@@ -11034,7 +11035,10 @@ class OutcomeTest(Base):
 
     def test_an_operator_park_does_not_restore_a_removed_person_hold(self):
         name = self.finished("failed")
-        self.fake.events[12].append({"event": "unlabeled", "label": {"name": "loom:human"},
+        self.fake.events[12].append({"event": "labeled", "label": {"name": "needs:human"},
+                                     "actor": {"login": AUTHORS[0], "type": "User"},
+                                     "created_at": "2030-01-01T00:00:00Z"})
+        self.fake.events[12].append({"event": "unlabeled", "label": {"name": "needs:human"},
                                      "actor": {"login": AUTHORS[1], "type": "User"},
                                      "created_at": "2030-01-02T00:00:00Z"})
         self.write(os.path.join(self.home, "logs", "codex", name + ".log"),

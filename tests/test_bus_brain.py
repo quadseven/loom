@@ -5631,6 +5631,18 @@ class HumanAndRefsTests(unittest.TestCase):
         self.assertTrue(fake.calls[2][1].endswith("/issues/6/labels/loom%3Atriage"))
         self.assertEqual(fake.calls[3][2], {"labels": ["needs:human"]})
 
+    def test_an_unreadable_person_hold_keeps_the_human_ask(self):
+        fake = Fake(reply(200, item(6)))
+        with unittest.mock.patch.object(brain.brief_check, "person_hold_settled",
+                                        side_effect=OSError("unavailable")):
+            brain.human(GitHub("t", transport=fake), REPO, 6,
+                        "Kind: hardware\nBuy a test phone.\n")
+        writes = [call for call in fake.calls if call[0] != "GET"]
+        self.assertEqual([call[2] for call in writes], [
+            {"body": brain.HUMAN_MARKER + "\nBuy a test phone.\nKind: hardware"},
+            {"labels": ["needs:human"]},
+        ])
+
     def test_human_refusals_write_nothing(self):
         cases = [(item(6, labels=["loom:human"]), "Kind: money\nBuy it."),
                  (item(6), "Kind: money\nBuy it.\nDefault: Buy\nReversible: yes"),

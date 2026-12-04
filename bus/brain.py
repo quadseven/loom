@@ -5179,8 +5179,14 @@ def human(gh: GitHub, repo: str, number: int, ask: str, *,
         if not needs_human(names):
             _set_ask_label(gh, repo, number, names, "loom:triage")
         return False
-    if brief_check.person_hold_settled(gh, repo, issue,
-                                       trusted_authors() if trusted is None else trusted):
+    try:
+        settled = brief_check.person_hold_settled(
+            gh, repo, issue, trusted_authors() if trusted is None else trusted)
+    except (GitHubError, OSError):
+        print("brain: could not read whether the person hold for %s#%d is settled; keeping the ask"
+              % (repo, number), file=sys.stderr)
+        settled = False
+    if settled:
         return False
     if needs_human(names):
         comments = gh.paginate("/repos/%s/issues/%d/comments" % (repo, number))
