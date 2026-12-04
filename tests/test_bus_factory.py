@@ -4481,6 +4481,65 @@ class Tickets(Base):
         self.assertNotIn("loom:failed", names)
         self.assertNotIn(factory.HANDOFF_LABEL, names)
 
+    def default_tiers(self):
+        """Only the default auto tiers (docs-tests, app-code) may merge."""
+        env = mock.patch.dict(os.environ, {"LOOM_AUTO_MERGE_TIERS": "docs-tests,app-code"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_an_operator_tier_approved_past_ladder_pull_request_is_not_taken_back_and_asks_once(self):
+        # 2026-12-01: a security-tier pull request flip-flopped hourly between
+        # the take-back and the fix-round judge, a comment each time, though
+        # its tier needs a person and it could never land.
+        self.default_tiers()
+        self.handed_off_past_ladder()
+        self.gh.pull(70, 7, files=(".github/workflows/ci.yml",))
+        self.approved_and_green(70)
+        for _ in range(3):
+            self.go()
+        self.assertEqual(self.merged, [])
+        self.assertEqual(self.fixed, [])
+        names = [x["name"] for x in self.gh.issues[7]["labels"]]
+        self.assertIn("loom:failed", names)
+        self.assertNotIn("loom:pr", names)
+        self.assertEqual(len(self.humans), 1)
+        self.assertEqual(self.humans[0][0], 7)
+        self.assertIn("security", self.humans[0][1])
+
+    def test_a_sensitive_approved_past_ladder_pull_request_is_not_taken_back(self):
+        self.default_tiers()
+        self.handed_off_past_ladder()
+        self.gh.pull(70, 7)
+        self.gh.pulls[70]["labels"].append({"name": "class:sensitive"})
+        self.approved_and_green(70)
+        self.go()
+        self.go()
+        self.assertEqual(self.merged, [])
+        self.assertIn({"name": "loom:failed"}, self.gh.issues[7]["labels"])
+        self.assertEqual(len(self.humans), 1)
+
+    def test_an_app_code_approved_past_ladder_pull_request_still_lands_under_default_tiers(self):
+        self.default_tiers()
+        self.handed_off_past_ladder()
+        self.gh.pull(70, 7, files=("src/a.py", "tests/test_a.py"))
+        self.approved_and_green(70)
+        self.go()
+        self.assertEqual(self.merged, [(70, (REPO, 7))])
+        self.assertEqual(self.humans, [])
+
+    def test_a_ticket_taken_back_and_failed_again_on_the_same_head_is_not_taken_back_again(self):
+        self.handed_off_past_ladder()
+        self.gh.pull(70, 7)
+        self.approved_and_green(70)
+        sha = self.gh.pulls[70]["head"]["sha"]
+        self.gh.comments[7].append({"body": "- 2026-12-01T20:00:00Z Back from loom:failed: pull "
+                                    "request #70 is approved on its head %s with every check "
+                                    "green and nothing left to fix, so the factory lands it "
+                                    "through the merge rules." % sha[:12], "user": ME})
+        self.go()
+        self.assertEqual(self.merged, [])
+        self.assertIn({"name": "loom:failed"}, self.gh.issues[7]["labels"])
+
     def test_a_past_ladder_pull_request_a_person_claimed_is_left_to_them(self):
         self.handed_off_past_ladder()
         self.gh.issues[7]["labels"].append({"name": "claim:alice-example"})

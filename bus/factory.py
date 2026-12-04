@@ -706,6 +706,9 @@ PLAN_REPAIR_MARKER = "<!-- loom:plan-repaired %s -->"
 # On the ticket's status comment: a person was asked to merge this sensitive
 # pull request on this head (Factory._ask_sensitive, loom#3534).
 SENSITIVE_ASK_MARKER = "<!-- loom:sensitive-ask #%d %s -->"
+# One person ask for a failed ticket's approved pull request that the landing
+# step would never merge on its own (_reclaim_approved), per head commit.
+RECLAIM_HELD_MARKER = "<!-- loom:reclaim-held #%d %s -->"
 # The reason that ask gives (operator_hold.ask quotes it).
 SENSITIVE_WHY = ("it is a sensitive change (class:sensitive), which only a person merges, and "
                  "it has been approved and green on its head for over 2 hours")
@@ -3431,6 +3434,15 @@ class Factory:
         sha = str((pr.get("head") or {}).get("sha") or "")
         if not sha or not self._approved_clean(repo, number, sha):
             return None
+        comments = self._trusted_comments(repo, int(issue["number"]))
+        if self._taken_back_at(comments, number, sha):
+            # Taken back for this head before, and the judge left it failed
+            # again: another take-back only repeats the round (2026-12-01).
+            return None
+        held = self._landing_hold(repo, number, pr, issue, comments)
+        if held:
+            self._ask_failed_held(repo, number, sha, issue, comments, held)
+            return None
         labels = [x for x in brain._moved_labels(_labels(issue), "pr", None)
                   if x != HANDOFF_LABEL]
         self._relabel(repo, issue, labels)
@@ -3442,6 +3454,66 @@ class Factory:
         _say("took back failed %s#%s: pull request #%d is approved and green on its head"
              % (repo, issue["number"], number))
         return issue
+
+    @staticmethod
+    def _taken_back_at(comments: Sequence[Dict[str, Any]], number: int, sha: str) -> bool:
+        """The station already took this ticket back for head `sha` of pull
+        request `number` (the status note _reclaim_approved writes)."""
+        note = "Back from loom:failed: pull request #%d is approved on its head %s" % (
+            number, sha[:12])
+        return any(note in str(c.get("body") or "") for c in comments)
+
+    def _landing_hold(self, repo: str, number: int, pr: Dict[str, Any],
+                      issue: Dict[str, Any], comments: Sequence[Dict[str, Any]]) -> List[str]:
+        """Why the landing step would not merge this pull request on its own,
+        as the ask's reasons: a sensitive change, a risk tier outside
+        LOOM_AUTO_MERGE_TIERS (deploy-config, security, cross-repo by
+        default), or operator steps before merge (_land_or_ask_test's
+        holds). [] when it would land, or when the operator answered Merge. A
+        file list that cannot be read counts as a hold: nothing is taken back
+        on a guess."""
+        try:
+            entries = operator_hold.pull_files(self.gh, repo, number)
+        except GitHubError as err:
+            _say("%s#%d is approved but its files could not be read for the landing check (%s)"
+                 % (repo, number, err))
+            return ["its changed files could not be read"]
+        sensitive = class_of(pr) == "sensitive"
+        why = list(operator_hold.reasons(self.gh, repo, pr, str(issue.get("body") or ""), entries))
+        if sensitive:
+            why.append(SENSITIVE_WHY)
+        revert = (merge_tier.is_revert_ticket(pr, issue)
+                  and not merge_tier.revert_refusal(self.gh, repo, pr, issue, entries))
+        if not revert:
+            tier, tier_why = merge_tier.classify(repo, entries, str(issue.get("body") or ""),
+                                                 sensitive)
+            if tier not in merge_tier.auto_tiers():
+                why.append(merge_tier.operator_why(tier, tier_why))
+        if why and self._operator_verdict(repo, number, pr, issue, comments) is False:
+            return []
+        return why
+
+    def _ask_failed_held(self, repo: str, number: int, sha: str, issue: Dict[str, Any],
+                         comments: Sequence[Dict[str, Any]], why: Sequence[str]) -> None:
+        """Ask a person, once per head commit, about an approved pull request
+        whose ticket is left failed and that the landing step never merges on
+        its own. Only asks: the ticket stays loom:failed in the hand-off pool,
+        so no fix round or take-back repeats."""
+        marker = RECLAIM_HELD_MARKER % (number, sha)
+        if any(marker in str(c.get("body") or "") for c in comments):
+            return
+        ticket = int(issue["number"])
+        outcome = operator_hold.hold(self.gh, repo, ticket, number, list(why), self.human)
+        if outcome not in ("asked", "already"):
+            _say("%s#%d is approved and held, but the ask failed: %s" % (repo, number, outcome))
+            return
+        self._status_note(repo, ticket, "%s\nPull request #%d is approved on its head %s and "
+                          "its ticket is left loom:failed; the factory does not merge it "
+                          "(%s), so it was not taken back." % (marker, number, sha[:12],
+                                                               "; ".join(why)))
+        self.actions += 1
+        _say("held failed %s#%s for a person: pull request #%d is approved but %s"
+             % (repo, ticket, number, "; ".join(why)))
 
     def _approved_clean(self, repo: str, number: int, sha: str) -> bool:
         """Head `sha` of pull request `number` is approved and green
