@@ -19,8 +19,15 @@ any direct post to an issue's comments outside this module and its allowlist.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
 import re
 import sys
+import tempfile
+import time
 from typing import Any
 
 # Outcomes a person reads.
@@ -120,11 +127,121 @@ def post(gh: Any, repo: str, number: Any, body: str, kind: str) -> Any:
 
     `kind` must be a key of KINDS: any other raises UnknownKind and nothing is
     sent. A body with no visible text raises EmptyComment and nothing is sent.
-    Returns the GitHub client's response.
+    Returns the GitHub client's response, or a falsy Skipped() with empty
+    data when a person-read note is already on the issue. Read the result
+    as ``(resp.data or {})`` or check ``if not resp`` first.
     """
     if kind not in KINDS:
         raise UnknownKind("%r is not a comment kind (%s); a routine event is a status "
                           "event, see bus/notify.py" % (kind, ", ".join(sorted(KINDS))))
     check_visible(body, "a %s comment on %s#%s" % (kind, repo, number))
-    return gh.rest("POST", "/repos/%s/issues/%d/comments" % (repo, int(number)),
-                   {"body": body})
+    path = "/repos/%s/issues/%d/comments" % (repo, int(number))
+    ledger = ledger_path() if kind in REPEAT_KINDS else ""
+    if not ledger:
+        return gh.rest("POST", path, {"body": body})
+    key = note_key(repo, int(number), body)
+    # The lock spans the check, the POST and the record, so two passes that
+    # share LOOM_HOME cannot both find no record and both post.
+    with _ledger_lock(ledger):
+        if posted_before(ledger, key):
+            # The same note is already on this issue: another copy only emails the
+            # operator again (one stop note went out 19 times in 16 hours, 2026-12-01).
+            print("notify: %s#%s already has this %s comment; not posting it again"
+                  % (repo, number, kind), file=sys.stderr)
+            return Skipped()
+        resp = gh.rest("POST", path, {"body": body})
+        _append(ledger, key)
+    return resp
+
+
+REPEAT_WINDOW = 7 * 86400
+# Only notes a person reads are checked. Records, journals, evidence, proofs and
+# other machine-read comments repeat by design and their callers need the new
+# comment, so they always post.
+REPEAT_KINDS = frozenset((NOTE, FAILURE, HELD, RUNAWAY, PROOF_REFUSED))
+
+
+class Skipped:
+    """The response for a note not posted again: no comment was made."""
+    data: dict = {}
+    status = 0
+
+    def __bool__(self) -> bool:
+        return False
+LEDGER_LINES = 20000
+_FOOTER = re.compile(r"^\s*Posted by:.*$", re.M)
+
+
+def ledger_path() -> str:
+    """The station's record of posted notes, $LOOM_HOME/state/notify-posted.jsonl;
+    "" when LOOM_HOME is unset (tests, a bare CLI), which turns the check off."""
+    home = os.environ.get("LOOM_HOME", "")
+    return os.path.join(home, "state", "notify-posted.jsonl") if home else ""
+
+
+def note_key(repo: str, number: int, body: str) -> str:
+    """One note on one issue, the "Posted by:" footer aside, whitespace collapsed."""
+    text = " ".join(_FOOTER.sub("", body or "").split())
+    return hashlib.sha256(("%s#%d\n%s" % (repo, number, text)).encode()).hexdigest()
+
+
+def posted_before(path: str, key: str, now: float | None = None) -> bool:
+    """Whether `key` was posted within REPEAT_WINDOW. An unreadable ledger
+    answers False, so a note is never lost to it."""
+    cutoff = (time.time() if now is None else now) - REPEAT_WINDOW
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if row.get("key") == key and float(row.get("at", 0)) >= cutoff:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+@contextlib.contextmanager
+def _ledger_lock(path: str):
+    """Hold an exclusive lock on the ledger; yields even if the lock cannot be made."""
+    lock = None
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        lock = open(path + ".lock", "a", encoding="utf-8")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    except OSError as err:
+        print("notify: could not lock the note ledger (%s)" % err, file=sys.stderr)
+    try:
+        yield
+    finally:
+        if lock is not None:
+            lock.close()
+
+
+def _append(path: str, key: str, now: float | None = None) -> None:
+    """Add one row under a lock the caller holds, keeping the newest LEDGER_LINES rows."""
+    try:
+        folder = os.path.dirname(path)
+        rows = []
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as handle:
+                rows = handle.readlines()[-(LEDGER_LINES - 1):]
+        rows.append(json.dumps({"key": key, "at": time.time() if now is None else now}) + "\n")
+        fd, tmp = tempfile.mkstemp(dir=folder, prefix=".notify-posted.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.writelines(rows)
+            os.replace(tmp, path)
+        except BaseException:
+            os.unlink(tmp)
+            raise
+    except OSError as err:
+        print("notify: could not record a posted note (%s)" % err, file=sys.stderr)
+
+
+def remember(path: str, key: str, now: float | None = None) -> None:
+    """Record a posted note under the ledger lock."""
+    with _ledger_lock(path):
+        _append(path, key, now)

@@ -12,6 +12,13 @@
 #       GH_TOKEN is unset and it returns 1.
 #   github_auth_agent_path      drop the wrapper from PATH, for an agent
 #       whose gh reads its own per-run config directory.
+#   github_auth_claim LABEL     export FLEET_CLAIM_IDENTITY=loom:<login> for a
+#       claim:<login> LABEL, the identity github-bin/claim_guard.py checks a
+#       write against; any other LABEL unsets it, so the guard then admits a
+#       write only onto a pull request no one has claimed. github_auth_init
+#       sets it from the first person login in LOOM_BRIEF_AUTHORS.
+#   github_auth_claim_guard ARGS  run claim_guard.py ARGS against the real gh
+#       (a lane checks its branch before its push this way).
 #   github_auth_cleanup         remove the config directory.
 
 LOOM_AUTH_DIR=""
@@ -44,6 +51,7 @@ github_auth_init() {
   export LOOM_REAL_GH="$real" LOOM_GITHUB_BIN="$lanes/github-bin"
   export GH_CONFIG_DIR="$LOOM_AUTH_DIR"
   export PATH="$LOOM_GITHUB_BIN:$PATH"
+  github_auth_claim "claim:$(github_auth_operator)"
   # git's own helpers (a keychain, a stored login) are emptied for
   # github.com, and only this process's App token answers. A push to an SSH
   # remote goes over HTTPS, so no personal SSH key pushes either.
@@ -63,6 +71,36 @@ github_auth_git_config() {
     return 1
   fi
   export "GIT_CONFIG_KEY_$n=$1" "GIT_CONFIG_VALUE_$n=$2" GIT_CONFIG_COUNT=$((n + 1))
+}
+
+# The operator login, as bus/tickets.py operator_login reads it: the first
+# LOOM_BRIEF_AUTHORS login (comma or space separated) that is no App's.
+github_auth_operator() {
+  local authors=() a
+  IFS=', ' read -r -a authors <<< "${LOOM_BRIEF_AUTHORS:-}"
+  for a in ${authors[@]+"${authors[@]}"}; do
+    case "$a" in *"[bot]") continue ;; esac
+    printf '%s' "$a"
+    return 0
+  done
+}
+
+# The station's lane claim is claim:<operator login> (bus/station.py
+# _lane_claim_label), and loom:<login> owns it in claim_guard.py.
+github_auth_claim() {
+  local login=""
+  case "$1" in claim:*) login="$(printf '%s' "${1#claim:}" | tr '[:upper:]' '[:lower:]')" ;; esac
+  if [[ "$login" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+    export FLEET_CLAIM_IDENTITY="loom:$login"
+  else
+    unset FLEET_CLAIM_IDENTITY
+  fi
+}
+
+# Run github-bin/claim_guard.py with ARGS; it reads GitHub through the real gh.
+# Exit 0 admits the write, any other status refuses it.
+github_auth_claim_guard() {
+  CLAIM_GUARD_GH="$LOOM_REAL_GH" python3 -I -B "$LOOM_GITHUB_BIN/claim_guard.py" "$@"
 }
 
 github_auth_mint() {

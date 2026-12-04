@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -34,10 +35,12 @@ case "$*" in
     ;;
 esac
 """
-# Fake python3: records that the station pass ran, from which directory.
+# Fake python3: records that the station pass ran, from which directory. The
+# gh wrapper's claim guard (lanes/github-bin/claim_guard.py) runs for real.
 FAKE_PY = """#!/usr/bin/env bash
-printf 'python3 %s in %s\\n' "$*" "$PWD" >> "$FAKE_LOG"
-"""
+case "${3:-}" in */claim_guard.py) exec %s "$@" ;; esac
+printf 'python3 %%s in %%s\\n' "$*" "$PWD" >> "$FAKE_LOG"
+""" % sys.executable
 
 
 def git(*args, cwd=None):

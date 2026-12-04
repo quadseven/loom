@@ -118,6 +118,12 @@ def build_prompt(issue: Dict[str, Any], comments: List[Dict[str, Any]], fmt: str
     """The prompt: what to do, the answer shape, the brief format, the issue,
     and the note of an earlier rewrite that held it (`earlier`, loom#2936):
     the status comment that carries it can be older than the comments shown."""
+    # The Live forms come from the validator's own list (live_proof.RUNNABLE_FORMS),
+    # so the prompt never omits a form the check accepts (loom#3866: a SELECT was
+    # accepted but never offered, and tickets that wanted a database read wrote Live boxes the
+    # check refused). Imported here, as brain does, to keep module load order free.
+    from . import live_proof
+
     labels = ", ".join(str(x.get("name", "")) for x in issue.get("labels") or []
                        if isinstance(x, dict)) or "none"
     shown = comments[-COMMENTS_SHOWN:]
@@ -148,9 +154,7 @@ def build_prompt(issue: Dict[str, Any], comments: List[Dict[str, Any]], fmt: str
         "For live-only outcomes, a Proof: request under What also works. The build brief "
         "then requires a regression test.",
         "Write a Live checkbox only when it names a read-only check Loom can run by itself: "
-        "an `https://` URL, a `gh api <path>` read, a read-only `kubectl get ...` or `kubectl "
-        "rollout status ...`, a `log:<source>` step for the repo's adapter, or a quoted log "
-        "string with a time window (\"within 24 hours\"). A standalone Proof: line under What "
+        + "; ".join(live_proof.RUNNABLE_FORMS) + ". A standalone Proof: line under What "
         "requesting a throwaway-environment check that answers the Live box also qualifies. "
         "Without either, write no Live checkbox.",
         "Use human only when the work needs money, hardware, an account, a credential, "

@@ -70,8 +70,12 @@ class Run(Tree):
         self.assertEqual((self.root / "seam.py").read_text(), CODE)
 
     def test_a_mutant_that_hangs_counts_as_killed(self):
-        hang = ("hang", "age", "hang", "import time\ntime.sleep(30)\n" + CODE, 2)
-        report = self.run_it(hang, mutant_seconds=1)
+        # The bound covers the unmutated check as well as each mutant, and a loaded
+        # host can take over a second to start python and run the seam's tests, so a
+        # bound of 1 failed this test as "fail before any mutation" (loom#3654). The
+        # hang must still outlast the bound; only the hanging mutant waits it out.
+        hang = ("hang", "age", "hang", "import time\ntime.sleep(120)\n" + CODE, 2)
+        report = self.run_it(hang, mutant_seconds=10)
         self.assertEqual(report.seams["seam.py"].survivors, [])
         self.assertEqual(report.seams["seam.py"].run, 1)
 
@@ -242,11 +246,28 @@ class Rolling(Tree):
         self.assertFalse([w for w in gh.writes if w[1].endswith("/comments")])
 
     def test_an_unchanged_body_writes_nothing(self):
-        report = self.run_it(KILLED)
+        report = self.run_it(SURVIVES)
         body = mr.issue_body(report, {"seams": {"seam.py": []}})
         gh = FakeGitHub([{"number": 9, "body": body}])
         mr.rolling_issue(gh, self.REPO, report, {"seams": {"seam.py": []}})
         self.assertEqual(gh.writes, [])
+
+    def test_a_clean_run_files_no_issue_and_only_edits_an_open_one(self):
+        report = self.run_it(KILLED)
+        gh = FakeGitHub()
+        mr.rolling_issue(gh, self.REPO, report, {"seams": {"seam.py": []}})
+        self.assertEqual(gh.writes, [])
+        gh = FakeGitHub([{"number": 9, "body": "old"}])
+        mr.rolling_issue(gh, self.REPO, report, {"seams": {"seam.py": []}})
+        self.assertEqual([(w[0], w[1].rsplit("/", 1)[1]) for w in gh.writes], [("PATCH", "9")])
+        self.assertEqual(gh.writes[0][2], {"body": mr.issue_body(report, {"seams": {"seam.py": []}})})
+        self.assertIn("No new survivors.", gh.writes[0][2]["body"])
+
+    def test_a_pass_with_an_unlisted_survivor_still_files_one(self):
+        report = self.run_it(SURVIVES)
+        gh = FakeGitHub()
+        mr.rolling_issue(gh, self.REPO, report, {"seams": {"seam.py": ["other key"]}})
+        self.assertEqual([w[0] for w in gh.writes], ["POST"])
 
     def test_only_new_survivors_are_listed_and_partial_is_said(self):
         report = self.run_it(KILLED, SURVIVES, max_mutants=1)

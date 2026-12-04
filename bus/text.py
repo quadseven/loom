@@ -185,6 +185,63 @@ def scrub_public_body(body: str, target_repo: str,
     return PRIVATE_HOST_RE.sub("<private host>", out)
 
 
+def _deny_names(deny_terms: Iterable[str]) -> set:
+    """The deny-list as matchable names: each term as written, and the name
+    part of an owner/name term, lowercased."""
+    names = set()
+    for term in deny_terms:
+        term = term.strip().lower()
+        if term:
+            names.add(term)
+            if "/" in term:
+                names.add(term.rsplit("/", 1)[-1])
+    return names
+
+
+# A bare name#number whose name the leak scanner's shape cannot hold: one
+# with a dot in it, or a single character (SCAN_REF_RE needs a letter-led
+# name of at least two characters, and no dots).
+_BARE_TRACKER_REF = re.compile(
+    r"(?<![\w/.-])([A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?)#([0-9]+)\b")
+# A github.com URL naming a repository, whatever page of it the URL opens.
+_GITHUB_REPO_URL = re.compile(r"github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)",
+                              re.IGNORECASE)
+
+
+def _referenced_names(text: str) -> Iterable[Tuple[Optional[str], str]]:
+    """Each (owner, name) a reference in the text names, in every shape a
+    tracker reference takes; the owner is None for a bare name#number."""
+    from .bug_refs import SCAN_REF_RE
+
+    for match in _PUBLIC_ISSUE_REF.finditer(text):
+        owner, _, name = match.group("repo").partition("/")
+        yield owner, name
+    for match in SCAN_REF_RE.finditer(text):
+        yield match.group(1), match.group(2)
+    for match in _BARE_TRACKER_REF.finditer(text):
+        yield None, match.group(1)
+    for match in _GITHUB_REPO_URL.finditer(text):
+        yield match.group(1), match.group(2)
+
+
+def has_tracker_reference(text: str, deny_terms: Iterable[str]) -> bool:
+    """Whether the text references a deny-listed private tracker: a bare
+    name#number, an owner/name#number or owner/name/issues/number, or a
+    github.com URL, naming a listed tracker. Only listed names match, so an
+    unlisted repository's references never fire; what matched is never
+    reported, here or by callers."""
+    names = _deny_names(deny_terms)
+    if not names:
+        return False
+    for owner, name in _referenced_names(text):
+        name = name.lower()
+        if name in names:
+            return True
+        if owner and "%s/%s" % (owner.lower(), name) in names:
+            return True
+    return False
+
+
 def has_reason(text: object) -> bool:
     """Whether text has anything a reader sees: an HTML comment is not a reason."""
     return bool(re.sub(r"<!--.*?-->", "", str(text or ""), flags=re.DOTALL).strip())

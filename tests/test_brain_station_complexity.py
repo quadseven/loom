@@ -52,6 +52,11 @@ TARGETS = (
     ("bus/invariants.py", "brain_failing"),
     ("bus/station.py", "Station._verify_pool"),
     ("bus/station.py", "Station._invariant_facts"),
+    # AI-REVIEW 2026-12-01 [automated review] 4752637336 (PR #3812):
+    # Keep the fix-round readiness checks within the complexity cap.
+    ("bus/factory.py", "Factory._ready_fix_round"),
+    ("bus/factory.py", "Factory._fix_round_head_ready"),
+    # PR #3813's static-analyzer finding (loom#3812): the queued hold order.
     ("bus/factory.py", "Factory._queued_hold"),
 )
 

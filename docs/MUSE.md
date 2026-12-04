@@ -16,7 +16,10 @@ verify that VM installation.
 
 For the direct channel, the tick's read command is the `buzz messages thread`
 command in Step 0 below, using the channel and event IDs shown there. If it
-fails, record the exact command and complete error. A private-channel
+fails, record the exact command and complete error. On the lane machine,
+`lanes/mac/brain.sh` runs this read before the tick, with `LOOM_BUZZ_BIN` or
+the `buzz` on `PATH` (docs/LANES.md, The brain tick); when its prompt says
+the read already failed, report that and do not run it again. A private-channel
 membership or permission error requires an operator to add Muse's existing
 public key to that channel; do not generate or give Muse another credential.
 This checkout cannot determine whether the failure is membership, permission,
@@ -388,6 +391,14 @@ below; where the steps leave room, this is how to spend it.
     a counted footer but are not positive action for a repeated stuck list.
     These checks concern journal
     evidence only, not the runner's identity or permission to act.
+13. The merge queue has an SLO (docs/MERGE_ROTA.md). Every brain tick runs
+    `python3 -m bus.merge_slo check`. A `PAGE merge rota (<owner>)` line
+    names a repo with a green, mergeable pull request and no merge for two
+    hours; when the owner is Muse, act on it in this tick: merge what the
+    repo's rules allow, or put what holds each pull request under `Stuck:`.
+    The first brain tick of each UTC day adds the output of
+    `python3 -m bus.merge_slo journal` (merges per repo for the day before,
+    zeros shown) to its journal.
 
 ## Improving Loom itself
 
@@ -830,7 +841,7 @@ oldest first, for the following tick, even if its status read is partial.
    incomplete: say so, and never report nothing from it. It prints within
    40 seconds (`--deadline SECONDS`); a repo or ticket not read by then is
    listed as unread, and it exits 1.
-7. First run `python3 -m bus.brain step brief --holder muse`. Fill every free lane slot with the highest-ranked work (The brain's job),
+7. First run `python3 -m bus.brain step brief --holder muse`. Compare the free lane slots with the assignable count under `### Tickets` in the latest `status` or `resume`; each queued ticket carries its saved station refusal reason when one is fresh. Fill every free lane slot with the highest-ranked assignable work (The brain's job),
    skipping any ticket whose `Not before:` line names a later UTC time (the
    operator asked for it later; the station will not claim it before then,
    and `brief --not-before` writes the line), and any ticket that builds on

@@ -8,6 +8,7 @@ comments could still appear and grow a new kind. This module fails on one.
 
 import ast
 import re
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -28,6 +29,21 @@ ALLOWED = {
     # client; loom#1390 leaves them to a separate ticket.
     ("lanes/run_lane.sh", "gh issue comment"): (
         2, "the answer to a ticket, posted by a lane that has no station client"),
+}
+
+# Fresh RECORD comments (claims, beats, hand-off packets: machine-read markers)
+# that remain, per file. Each one emails the operator, so a routine marker
+# edits the comment it already wrote (loom#3855). The counts only shrink: a
+# new RECORD post, or a count here above what the scan finds, fails the test.
+RECORD_POSTS = {
+    "bus/brain.py": 4,
+    "bus/factory.py": 4,
+    "bus/lane.py": 3,
+    # _write_marker: only a ticket's first build marker; later ones edit it.
+    "bus/muse_build.py": 1,
+    "bus/station.py": 8,
+    "bus/station_beat.py": 1,
+    "bus/watch.py": 1,
 }
 
 _SHELL_COMMENT = re.compile(r"""gh\s+(issue|pr)\s+comment\b|["'](issue|pr)["']\s*,\s*["']comment["']""")
@@ -85,6 +101,32 @@ def _python_posts(path, rel):
             walk(child, inner, names)
 
     walk(tree, [], _assigned(tree))
+    return found
+
+
+def _record_posts(path):
+    """notify.post calls in a file whose kind argument is notify.RECORD."""
+    count = 0
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "post" and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "notify" and node.args
+                and isinstance(node.args[-1], ast.Attribute) and node.args[-1].attr == "RECORD"):
+            count += 1
+    return count
+
+
+def record_scan():
+    """{file: fresh RECORD posts} across the scanned trees."""
+    found = {}
+    for top in SCANNED:
+        for path in sorted((ROOT / top).rglob("*.py")):
+            rel = path.relative_to(ROOT).as_posix()
+            if rel == GATEWAY or "__pycache__" in rel:
+                continue
+            count = _record_posts(path)
+            if count:
+                found[rel] = count
     return found
 
 
@@ -155,6 +197,25 @@ class RawCommentPostTest(unittest.TestCase):
             self.assertFalse(_is_comment_post(tree), source)
         self.assertTrue(_SHELL_COMMENT.search('gh issue comment "$N" --body x'))
         self.assertTrue(_SHELL_COMMENT.search('subprocess.run(["gh", "pr", "comment", "3"])'))
+
+
+class RecordPostRatchetTest(unittest.TestCase):
+    def test_fresh_record_posts_only_shrink(self):
+        self.assertEqual(
+            record_scan(), RECORD_POSTS,
+            "a fresh notify.RECORD comment outside RECORD_POSTS, or an entry above "
+            "the count found: edit the marker comment already on the ticket "
+            "(bus/muse_build.py _write_marker, bus/lane.py heartbeat) and lower the count")
+
+    def test_the_ratchet_sees_a_record_post(self):
+        for source, want in (('notify.post(gh, r, n, body, notify.RECORD)', 1),
+                             ('notify.post(self.gh, r, n, b,\n            notify.RECORD).data', 1),
+                             ('notify.post(gh, r, n, body, notify.HELD)', 0),
+                             ('gh.rest("PATCH", path, {"body": b})', 0)):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "m.py"
+                path.write_text(source + "\n", encoding="utf-8")
+                self.assertEqual(_record_posts(path), want, source)
 
 
 class GatewayTest(unittest.TestCase):

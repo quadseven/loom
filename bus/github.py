@@ -102,6 +102,12 @@ class ShadowHeld(GitHubError, ValueError):
         self.entry = entry or {}
 
 
+class PrivateTrackerReference(GitHubError):
+    """A public write whose text references a private tracker on the shared
+    deny-list (loom#3843). Raised before any API write happens; the message
+    names the rule only, never the matched text or the list."""
+
+
 def _unchecked_acceptance(body: str) -> list:
     """Unchecked box texts under any level-2 heading starting with
     "Acceptance" (case-insensitive). Wider than proof.criteria, which reads
@@ -567,6 +573,8 @@ class AppToken:
                 detail = "key file read failed"
                 if err.errno is not None:
                     detail += " (errno %d)" % err.errno
+                detail += (". Check that %s points to an existing file readable by the Loom "
+                           "process and that it can traverse the parent directories" % APP_KEY_FILE)
                 failure = "could not read the GitHub App private key: %s" % detail
             else:
                 failure = "could not read the GitHub App private key: %s" % secret_read_reason(err)
@@ -682,6 +690,7 @@ class GitHub:
         # reread repository metadata or SSM for every write.
         self._repo_private_cache: Dict[str, Optional[bool]] = {}
         self._public_deny_terms: Optional[List[str]] = None
+        self._private_tracker_terms: Optional[List[str]] = None
         # What the budget lines name: an App installation or a personal token.
         self.auth = "app" if self.app is not None else "token"
         self._app_login: Optional[str] = None
@@ -842,18 +851,20 @@ class GitHub:
             notify.check_visible(variables.get("body"), "a GraphQL comment")
 
     @staticmethod
-    def _body_texts(value: Any) -> List[str]:
-        """Body strings in issue, PR, review and nested review-comment payloads."""
+    def _body_texts(value: Any, keys: Tuple[str, ...] = ("body",)) -> List[str]:
+        """Body strings in issue, PR, review and nested review-comment
+        payloads. With keys=("body", "title") it reads the prose a write
+        carries, titles included."""
         if isinstance(value, dict):
             found = []
             for key, item in value.items():
-                if key == "body" and isinstance(item, str):
+                if key in keys and isinstance(item, str):
                     found.append(item)
                 else:
-                    found.extend(GitHub._body_texts(item))
+                    found.extend(GitHub._body_texts(item, keys))
             return found
         if isinstance(value, list):
-            return [text for item in value for text in GitHub._body_texts(item)]
+            return [text for item in value for text in GitHub._body_texts(item, keys)]
         return []
 
     def _repo_is_private_for_post(self, repo: str) -> Optional[bool]:
@@ -884,6 +895,51 @@ class GitHub:
             self._public_deny_terms = terms
         return self._public_deny_terms
 
+    def _private_tracker_terms_for_public_post(self) -> List[str]:
+        """Read private tracker names from the App installation itself.
+
+        The shared leak-scan list is not a repository catalogue: adding short
+        repository names to it would make ordinary prose look like a leak.
+        The installation API is the production source for repositories the
+        writer can see. Keep these names in memory and fail closed if the
+        installation cannot provide a non-empty private repository list.
+        """
+        if self._private_tracker_terms is not None:
+            return self._private_tracker_terms
+        if self.app is None:
+            raise GitHubError(
+                "refusing public write: could not read private tracker list")
+
+        terms = set()
+        path = "/installation/repositories?per_page=100"
+        while path:
+            response = self.rest("GET", path)
+            data = response.data
+            repositories = data.get("repositories") if isinstance(data, dict) else None
+            if not isinstance(repositories, list):
+                raise GitHubError(
+                    "refusing public write: could not read private tracker list")
+            for repository in repositories:
+                if not isinstance(repository, dict) or repository.get("private") is not True:
+                    continue
+                full_name = repository.get("full_name")
+                if not isinstance(full_name, str) or full_name.count("/") != 1:
+                    raise GitHubError(
+                        "refusing public write: could not read private tracker list")
+                owner, name = full_name.lower().split("/", 1)
+                if owner and name:
+                    terms.add(owner + "/" + name)
+                    terms.add(name)
+            link = response.headers.get("Link", "")
+            next_link = re.search(r'<([^>]+)>;\s*rel="next"', link)
+            path = next_link.group(1) if next_link else ""
+
+        if not terms:
+            raise GitHubError(
+                "refusing public write: private tracker list is empty")
+        self._private_tracker_terms = sorted(terms)
+        return self._private_tracker_terms
+
     def _scrub_public_payload(self, value: Any, target_repo: str,
                               private_repos: set, deny_terms: List[str]) -> Any:
         if isinstance(value, dict):
@@ -901,6 +957,33 @@ class GitHub:
                     for item in value]
         return value
 
+    def guard_commit_messages(self, repo: str, commits: List[Tuple[str, str]]) -> None:
+        """Refuse a push whose commit messages hold what a public body may not
+        (loom#3847). A body is scrubbed; a commit message cannot be edited once
+        pushed, so a hit refuses. `commits` are (sha, message). The error names
+        the commit and the rule, never the text. Same reach and deny-list as
+        _guard_public_write: App-authored writes to a repo not known private."""
+        if self.app is None:
+            return
+        target_private = self._repo_is_private_for_post(repo)
+        if target_private is True:
+            return
+        if target_private is None:
+            raise GitHubError("refusing push: could not determine target repository visibility")
+        terms = self._deny_terms_for_public_post()
+        for sha, message in commits:
+            hidden = {ref.group("repo") for ref in _text._PUBLIC_ISSUE_REF.finditer(message)
+                      if ref.group("repo").lower() != repo.lower()
+                      and self._repo_is_private_for_post(ref.group("repo")) is not False}
+            if _text.scrub_public_body(message, repo, hidden, []) != message:
+                rule = "private repo reference or private host"
+            elif _text.scrub_public_body(message, repo, [], terms) != message:
+                rule = "deny-listed identifier"
+            else:
+                continue
+            raise GitHubError("refusing push: the message of commit %s holds a %s; "
+                              "reword it, nothing was pushed" % (sha[:12], rule))
+
     def _guard_public_write(self, method: str, path: str, body: Any) -> Any:
         """Guard every App-authored issue/PR body, comment and edit at the
         shared REST boundary. Unknown target visibility or an unreadable
@@ -914,7 +997,7 @@ class GitHub:
                 guarded = self._guard_public_graphql_reply(query, variables)
                 return dict(body, variables=guarded)
         match = re.match(r"^/repos/([^/]+/[^/]+)/(?:issues|pulls)(?:/|$)", path)
-        if not match or not self._body_texts(body):
+        if not match or not self._body_texts(body, ("body", "title")):
             return body
         target_repo = match.group(1)
         target_private = self._repo_is_private_for_post(target_repo)
@@ -923,6 +1006,10 @@ class GitHub:
         if target_private is None:
             raise GitHubError("refusing public write: could not determine target repository visibility")
 
+        deny_terms = self._deny_terms_for_public_post()
+        tracker_terms = self._private_tracker_terms_for_public_post()
+        self._refuse_tracker_references(
+            self._body_texts(body, ("body", "title")), deny_terms + tracker_terms)
         private_repos = set()
         for value in self._body_texts(body):
             for ref in _text._PUBLIC_ISSUE_REF.finditer(value):
@@ -932,7 +1019,19 @@ class GitHub:
                 if self._repo_is_private_for_post(repo) is not False:
                     private_repos.add(repo)
         return self._scrub_public_payload(
-            body, target_repo, private_repos, self._deny_terms_for_public_post())
+            body, target_repo, private_repos, deny_terms)
+
+    @staticmethod
+    def _refuse_tracker_references(texts: List[str], deny_terms: List[str]) -> None:
+        """Refuse a public write whose prose references a deny-listed
+        private tracker (loom#3843). Scrubbing would rewrite the reference
+        and post anyway, and the pre-edit text stays in the public edit
+        history, so the only safe outcome is no write at all. The error
+        names the rule only, never the matched text."""
+        for value in texts:
+            if _text.has_tracker_reference(value, deny_terms):
+                raise PrivateTrackerReference(
+                    "refusing public write: private tracker reference in the text")
 
     def _guard_public_graphql_reply(self, query: str,
                                     variables: Dict[str, Any]) -> Dict[str, Any]:
@@ -975,8 +1074,9 @@ class GitHub:
                 continue
             if self._repo_is_private_for_post(referenced) is not False:
                 private_repos.add(referenced)
-        cleaned = _text.scrub_public_body(
-            body, repo, private_repos, self._deny_terms_for_public_post())
+        deny_terms = self._deny_terms_for_public_post()
+        self._refuse_tracker_references([body], deny_terms)
+        cleaned = _text.scrub_public_body(body, repo, private_repos, deny_terms)
         return dict(variables, body=cleaned)
 
     @staticmethod

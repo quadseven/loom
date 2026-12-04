@@ -199,6 +199,10 @@ class Base(unittest.TestCase):
 
 
 class ClaimedEvidenceClose(Base):
+    def setUp(self):
+        super().setUp()
+        self.settings.settle_claimed_unproven = True  # these test the evidence close itself
+
     def test_claimed_live_boxes_are_listed_before_a_quiet_evidence_close(self):
         boxes = ["Live: the status page shows the count",
                  "Live: the nightly report names the run"]
@@ -503,6 +507,10 @@ class SettleClaimedTest(Base):
 
 
 class SharedEvidenceBudget(Base):
+    def setUp(self):
+        super().setUp()
+        self.settings.settle_claimed_unproven = True  # these test the evidence close itself
+
     def add_live(self, number, shipped=False):
         labels = ("loom:ticket", "loom:shipped") if shipped else ("claim:example-login",)
         self.fake.add_issue(number, labels=labels, body=LIVE_BODY)
@@ -551,6 +559,39 @@ class SharedEvidenceBudget(Base):
 
     def test_a_ticket_reopen_stops_both(self):
         self.check_reopen(shipped=True)
+
+
+class UnprovenCloseOptIn(Base):
+    """With LOOM_SETTLE_CLAIMED=on alone, settle-claimed never closes a
+    claimed issue with its live box unticked; that close needs its own opt-in."""
+
+    def test_a_live_box_issue_stays_open_without_the_opt_in(self):
+        body = "## Acceptance criteria\n- [ ] Live: the status page shows the count\n"
+        self.fake.add_issue(7, labels=("claim:example-login",), body=body)
+        self.fake.add_merged(41, refs=7)
+        self.fake.check_runs[MERGE_SHA] = self.fake.check_runs[HEAD_SHA]
+        self.settle()
+        self.assertEqual(self.fake.issues[7]["state"], "open")
+        self.assertNotIn("closed-unproven", self.fake.names(7))
+
+    def test_the_same_issue_closes_unproven_with_the_opt_in(self):
+        self.settings.settle_claimed_unproven = True
+        body = "## Acceptance criteria\n- [ ] Live: the status page shows the count\n"
+        self.fake.add_issue(7, labels=("claim:example-login",), body=body)
+        self.fake.add_merged(41, refs=7)
+        self.fake.check_runs[MERGE_SHA] = self.fake.check_runs[HEAD_SHA]
+        self.settle()
+        self.assertEqual(self.fake.issues[7]["state"], "closed")
+        self.assertIn("closed-unproven", self.fake.names(7))
+
+    def test_a_hold_label_holds_a_claimed_issue(self):
+        self.settings.settle_claimed_unproven = True
+        self.fake.add_issue(7, labels=("claim:example-login", "hold"), body=CODE_BODY)
+        self.fake.add_merged(41, refs=7)
+        self.fake.check_runs[MERGE_SHA] = self.fake.check_runs[HEAD_SHA]
+        self.settle()
+        self.assertEqual(self.fake.issues[7]["state"], "open")
+        self.assertEqual(self.fake.writes, [])
 
 
 class RereviewTest(Base):
@@ -707,6 +748,11 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(mode("1"), "on")
         self.assertEqual(mode("off"), "off")
         self.assertEqual(station.Settings("h", [], [], []).settle_claimed, "off")
+        self.assertFalse(station.Settings("h", [], [], []).settle_claimed_unproven)
+        self.assertFalse(claimed.unproven(""))
+        self.assertFalse(claimed.unproven("off"))
+        self.assertTrue(claimed.unproven("on"))
+        self.assertTrue(claimed.unproven(" Yes "))
         cap = station.Settings.from_env({"LOOM_SETTLE_CLAIMED_MAX": "3"}).settle_claimed_max
         self.assertEqual(cap, 3)
         self.assertEqual(station.Settings.from_env({}).settle_claimed_max, claimed.PER_RUN)

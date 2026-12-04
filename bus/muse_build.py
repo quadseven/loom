@@ -297,18 +297,36 @@ def check_identity(gh: Any) -> str:
     return login
 
 
-def _last_marker(gh: Any, repo: str, number: int) -> str:
-    """The body of the newest claim or release comment on the issue by the
-    build App, or "" when there is none."""
-    last = ""
+def _marker_comment(gh: Any, repo: str, number: int) -> Dict[str, Any]:
+    """The newest claim or release comment on the issue by the build App, or
+    {} when there is none."""
+    last: Dict[str, Any] = {}
     for comment in gh.paginate("/repos/%s/issues/%d/comments?per_page=100" % (repo, number)):
         login = str((comment.get("user") or {}).get("login") or "")
         if login.lower() != LOGIN.lower():
             continue
-        body = str(comment.get("body") or "")
-        if body.startswith((CLAIM_MARKER, RELEASE_MARKER)):
-            last = body
+        if str(comment.get("body") or "").startswith((CLAIM_MARKER, RELEASE_MARKER)):
+            last = comment
     return last
+
+
+def _last_marker(gh: Any, repo: str, number: int) -> str:
+    """The body of the newest claim or release comment on the issue by the
+    build App, or "" when there is none."""
+    return str(_marker_comment(gh, repo, number).get("body") or "")
+
+
+def _write_marker(gh: Any, repo: str, number: int, body: str) -> None:
+    """One living build comment per ticket (loom#3855): a claim or release
+    edits the build App's newest marker comment, so it sends no email. Only
+    the ticket's first marker is a new comment. Readers take the newest
+    marker, so an edited one reads exactly as a new one would."""
+    found = _marker_comment(gh, repo, number)
+    comment_id = found.get("id")
+    if isinstance(comment_id, int) and not isinstance(comment_id, bool):
+        gh.rest("PATCH", "/repos/%s/issues/comments/%d" % (repo, comment_id), {"body": body})
+        return
+    notify.post(gh, repo, number, body, notify.RECORD)
 
 
 def _holds(gh: Any, repo: str, number: int) -> bool:
@@ -355,10 +373,10 @@ def claim(gh: Any, repo: str, number: int) -> None:
         raise ClaimLost("%s#%d is not buildable: %s" % (repo, number, why))
     # The marker goes on before the label: a sweep that sees the label then
     # always sees the marker too, and leaves the issue to the builder.
-    notify.post(gh, repo, number, (
+    _write_marker(gh, repo, number, (
         CLAIM_MARKER + "\nClaimed by Muse to build: a failing test first, then the fix, "
         "and a pull request from branch `%s` with a Refs line.\n\n%s"
-        % (branch_for(number, str(item.get("title") or "")), SIGNATURE)), notify.RECORD)
+        % (branch_for(number, str(item.get("title") or "")), SIGNATURE)))
     sweep.ensure_label(gh, repo, CLAIM_LABEL)
     sweep.claim(gh, repo, number, CLAIM_LABEL)
     after = gh.rest("GET", "/repos/%s/issues/%d" % (repo, number)).data or {}
@@ -376,8 +394,8 @@ def release(gh: Any, repo: str, number: int, note: str) -> None:
         raise ValueError("release needs a one-line --note")
     text.check(line)
     sweep.release(gh, repo, number, CLAIM_LABEL)
-    notify.post(gh, repo, number, "%s\nReleased by Muse: %s\n\n%s"
-                % (RELEASE_MARKER, line, SIGNATURE), notify.RECORD)
+    _write_marker(gh, repo, number, "%s\nReleased by Muse: %s\n\n%s"
+                  % (RELEASE_MARKER, line, SIGNATURE))
 
 
 def _own_pr(gh: Any, repos: Sequence[str], login: str) -> Optional[Work]:

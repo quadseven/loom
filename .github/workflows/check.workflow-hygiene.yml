@@ -35,7 +35,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: quadseven/infra-public
-          ref: 2ee764949a68bed6a1b4b3bcd6785a251f49da8f
+          ref: c66ee2836be7ac51ae8dbdc420a317a4d0a3f79e
           path: .hygiene/infra-public
           persist-credentials: false
 
