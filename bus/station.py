@@ -1263,6 +1263,7 @@ class Settings:
                  disk_free_min_gb: float = DISK_FREE_MIN_GB,
                  settle_claimed: str = "off",
                  settle_claimed_max: int = claimed.PER_RUN,
+                 settle_claimed_unproven: bool = False,
                  ask_answerers: Sequence[str] = (),
                  claim_idle_hours: int = 0,
                  intake_per_run: int = READY_PER_RUN,
@@ -1337,6 +1338,9 @@ class Settings:
         # (bus/claimed.py). LOOM_SETTLE_CLAIMED_MAX caps the issues a run settles.
         self.settle_claimed = settle_claimed
         self.settle_claimed_max = settle_claimed_max
+        # LOOM_SETTLE_CLAIMED_UNPROVEN: let settle-claimed close a claimed issue
+        # unproven, with its live box unticked. Off by default.
+        self.settle_claimed_unproven = settle_claimed_unproven
         # LOOM_NO_TOPUP: provider lanes (anthropic) whose credit the operator
         # never tops up. Their slots held out of credit wait for the credit
         # to renew, so the lane-held invariant skips them. Empty (the
@@ -1543,6 +1547,8 @@ class Settings:
                                                 or env.get("LOOM_DISK_FREE_MIN_GB", "")),
                    settle_claimed=claimed.mode(env.get("LOOM_SETTLE_CLAIMED", "")),
                    settle_claimed_max=claimed.per_run(env.get("LOOM_SETTLE_CLAIMED_MAX", "")),
+                   settle_claimed_unproven=claimed.unproven(
+                       env.get("LOOM_SETTLE_CLAIMED_UNPROVEN", "")),
                    claim_idle_hours=stale_claims.idle_hours(env.get("LOOM_CLAIM_IDLE_HOURS", "")),
                    intake_per_run=_intake_per_run(env.get("LOOM_INTAKE_PER_RUN", "")),
                    intake_all=env.get("LOOM_INTAKE_ALL", "").strip().lower() not in ("0", "off", "no"),
@@ -15679,7 +15685,11 @@ class Station:
         if not pulls or len(pulls) > claimed.MAX_PULLS or number in self._unmerged_refs[repo]:
             return 0
         try:
-            if self.s.settle_claimed == "on" and evidence_close.boxes(body):
+            # The evidence close may close a claimed issue unproven, its live box
+            # unticked (owner ruling 2026-11-19); it runs only when
+            # LOOM_SETTLE_CLAIMED_UNPROVEN opts in.
+            if (self.s.settle_claimed == "on" and self.s.settle_claimed_unproven
+                    and evidence_close.boxes(body)):
                 if self._evidence is None:
                     self._evidence = self._evidence_pass()
                 verdict = self._evidence_close(repo, issue, linked=pulls)
