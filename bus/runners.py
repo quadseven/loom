@@ -215,7 +215,7 @@ def runner_slots(env: Optional[Dict[str, str]] = None) -> List[str]:
     if names:
         names += list(TRACKED_SLOTS)
     return [n for n in dict.fromkeys(names)
-            if n in LANES and provider(n) in RUNNER_LANES]
+            if n in LANES and provider(n) in RUNNER_LANES and n != "codex"]
 
 
 def pool_max(env: Optional[Dict[str, str]] = None) -> int:
