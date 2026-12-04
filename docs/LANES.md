@@ -919,7 +919,23 @@ sent over https. That helper answers with the process's own App token, or
 tells git to quit without one. `lanes/github-bin/gh` runs the real `gh` only
 with an App installation token (`ghs_...`) in `GH_TOKEN` and an empty config
 directory. It refuses `gh auth login`, `refresh`, `setup-git`, `switch` and
-`token`. `lanes/fleet-token` is the one token helper: it prints only the token
+`token`. It hands every other call to `lanes/github-bin/claim_guard.py
+exec-gh`, a byte-identical copy of the fleet's claim guard (change the
+canonical copy its header names and copy it here). The guard finds the
+command wherever flags stand, checks it, and then runs the real `gh` itself.
+It refuses a write onto an open pull request that carries another agent's
+`claim:<name>` label, unless the pull request has been idle 24 hours. It also
+refuses a write it cannot read the claims for, and a repository write, write
+outside a repository or GraphQL mutation it does not know; the real `gh` then
+does not run. Without the guard file, the wrapper refuses every call. A lane
+runs the same guard
+on its branch before its push and parks the brief, unpushed, when it refuses.
+Loom's identity is `FLEET_CLAIM_IDENTITY=loom:<operator login>`, which owns
+`claim:<operator login>`: `github_auth_init` sets it from the first person
+login in `LOOM_BRIEF_AUTHORS`, and a lane run from the brief's `Claim:`
+header, which the station writes. Loom's Python GitHub client
+(`bus/github.py`) and the lane agent's own `gh` do not pass the guard.
+`lanes/fleet-token` is the one token helper: it prints only the token
 and exits 1 with empty output on every failure, which covers no App named, a
 missing or empty installation id or key, GitHub refusing, or a reply with no
 token. The station mints before its deploy step and reuses its

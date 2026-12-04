@@ -86,7 +86,10 @@ class OpencodePortTest(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertIn("refusing sandbox: loopback port garbage is not in 49152-65535", result.stderr)
 
-    @unittest.skipUnless(sandbox_caps.LOCALHOST, sandbox_caps.NO_LOCALHOST)
+    @unittest.skipUnless(
+        sandbox_caps.LOCALHOST and Path("/usr/bin/nc").is_file(),
+        "needs localhost and /usr/bin/nc",
+    )
     def test_the_server_never_starts_on_a_port_another_process_holds(self):
         cli = self.tool("fake-cli", 'touch "$MARKER"\n')
         with socket.socket() as held:

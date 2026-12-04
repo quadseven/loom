@@ -103,6 +103,10 @@ exit "${FAKE_OPENCODE_EXIT:-0}"
 FAKE_GH = """#!/usr/bin/env bash
 printf 'gh %s\\n' "$*" >> "$FAKE_LOG"
 [ "$*" = "auth token" ] && echo gho_faketoken123
+# The claim guard's read (lanes/github-bin/claim_guard.py): an open, unclaimed pull request.
+case "$1 $2" in
+  "api repos/"*"/issues/"[0-9]*) printf '{"number":%s,"state":"open","pull_request":{},"labels":[]}\\n' "${2##*/}" ;;
+esac
 exit 0
 """
 
