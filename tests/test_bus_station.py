@@ -77,6 +77,7 @@ class FakeGitHub:
         self.comments = {}
         self.editors = {}
         self.pulls = []
+        self.external_pulls = {}
         self.timeline_reads = []
         self.ticket_links = {}
         self.search_items = []
@@ -232,6 +233,25 @@ class FakeGitHub:
     def paths(self, method=None):
         return [p for m, p in self.calls if method in (None, m)]
 
+    def _repository_request(self, method, path):
+        """Serve repository metadata and external pull-request reads."""
+        if method != "GET":
+            return None
+        if path == "/repos/%s" % REPO:
+            return reply(200, {"full_name": REPO, "private": self.private,
+                               "default_branch": "main"})
+        repository = re.fullmatch(r"/repos/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)", path)
+        if repository and repository.group(1) != REPO:
+            name = repository.group(1)
+            return reply(200, {"full_name": name,
+                               "default_branch": getattr(self, "external_default_branches", {}).get(name, "main")})
+        pull = re.fullmatch(r"/repos/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/pulls/(\d+)", path)
+        if pull and pull.group(1) != REPO:
+            key = (pull.group(1), int(pull.group(2)))
+            found = self.external_pulls.get(key)
+            return reply(200, found) if found else reply(404, {"message": "Not Found"})
+        return None
+
     def __call__(self, method, url, headers, body):
         parts = urlsplit(url)
         path = parts.path + ("?" + parts.query if parts.query else "")
@@ -254,9 +274,9 @@ class FakeGitHub:
                                        "items": pages[page - 1] if page <= len(pages) else []})
                 return reply(200, {"items": self.search_items})
             return reply(200, {"items": []})
-        if method == "GET" and parts.path == "/repos/%s" % REPO:
-            return reply(200, {"full_name": REPO, "private": self.private,
-                               "default_branch": "main"})
+        repository_response = self._repository_request(method, parts.path)
+        if repository_response is not None:
+            return repository_response
         if method == "GET" and parts.path.startswith("/repos/%s/contents/" % REPO):
             if parts.path.endswith("/.github/workflows"):
                 return reply(200, [])
@@ -10441,6 +10461,85 @@ class VerifyBeforeBuildTest(Base):
         self.assertIn("Pull request #77 (merged 2030-01-01T00:00:00Z, merge commit %s)"
                       % ("%040x" % 77)[:12], events[0])
         self.assertIn("verify run before any build", events[0])
+
+    def cross_repo_ref(self, *, body=None, merged=True, base="main", target=REPO):
+        """Build a timeline event backed by an external pull request."""
+        source_repo, pr_number = "other-owner/other-repo", 99
+        merged_at = "2030-01-01T00:00:00Z" if merged else None
+        self.fake.add(12, state="briefed", body=(BODY +
+            "\n## Acceptance criteria\n- [ ] Live: the log shows the new result.\n"))
+        self.fake.timelines = {12: [{"event": "cross-referenced", "source": {"issue": {
+            "number": pr_number,
+            "repository": {"full_name": source_repo},
+            "pull_request": {"merged_at": merged_at},
+        }}}]}
+        self.fake.external_pulls[(source_repo, pr_number)] = {
+            "number": pr_number,
+            "state": "closed" if merged else "open",
+            "merged_at": merged_at,
+            "merge_commit_sha": ("b" * 40) if merged else None,
+            "body": body if body is not None else "Fixes the referenced work.\nRefs %s#12\n" % target,
+            "base": {"ref": base, "repo": {"full_name": source_repo}},
+        }
+        return source_repo, pr_number
+
+    def test_a_cross_repo_merge_with_an_exact_refs_line_is_parked_for_verify(self):
+        """Park a live ticket when an external default-branch PR cites it exactly."""
+        source_repo, pr_number = self.cross_repo_ref()
+        runner = station.Station(GitHub("token", transport=self.fake), self.settings)
+        self.assertTrue(runner._verify_before_build(REPO, self.fake.issues[12]))
+        self.assertIn("loom:merged", self.fake.names(12))
+        self.assertNotIn("loom:briefed", self.fake.names(12))
+        self.assertTrue(any("Pull request %s#%d" % (source_repo, pr_number) in c["body"]
+                            for c in self.fake.comments[12]))
+        comment_count = len(self.fake.comments[12])
+        self.assertFalse(runner._verify_before_build(REPO, self.fake.issues[12]))
+        self.assertEqual(len(self.fake.comments[12]), comment_count,
+                         "a repeated pass does not duplicate the evidence note")
+
+    def test_an_unjudged_external_merge_is_seen_after_a_same_repo_merge_was_judged(self):
+        """Check external PRs after judging a linked same-repository PR."""
+        self.merged(number=77)
+        source_repo, pr_number = self.cross_repo_ref()
+        self.note(tickets.MERGED_FIRST_NOTE % (
+            77, "2030-01-01T00:00:00Z", ("%040x" % 77)[:12]))
+        runner = station.Station(GitHub("token", transport=self.fake), self.settings)
+        self.assertTrue(runner._verify_before_build(REPO, self.fake.issues[12]))
+        self.assertTrue(any("Pull request %s#%d" % (source_repo, pr_number) in edit
+                            for edit in self.fake.edits), self.fake.edits)
+
+    def test_a_cross_repo_mention_without_an_exact_refs_line_does_not_park(self):
+        """Ignore an external PR that only mentions the ticket in prose."""
+        self.cross_repo_ref(body="This PR mentions %s#12 but does not claim the work." % REPO)
+        runner = station.Station(GitHub("token", transport=self.fake), self.settings)
+        self.assertFalse(runner._verify_before_build(REPO, self.fake.issues[12]))
+        self.assertIn("loom:briefed", self.fake.names(12))
+        self.assertEqual([], self.fake.comments[12])
+
+    def test_an_open_cross_repo_pull_request_does_not_park(self):
+        """Ignore an external PR that has not merged."""
+        self.cross_repo_ref(merged=False)
+        runner = station.Station(GitHub("token", transport=self.fake), self.settings)
+        self.assertFalse(runner._verify_before_build(REPO, self.fake.issues[12]))
+        self.assertIn("loom:briefed", self.fake.names(12))
+        self.assertEqual([], self.fake.comments[12])
+
+    def test_a_closed_unmerged_cross_repo_pull_request_does_not_park(self):
+        """Ignore an external PR closed without a merge."""
+        source_repo, pr_number = self.cross_repo_ref(merged=False)
+        self.fake.external_pulls[(source_repo, pr_number)]["state"] = "closed"
+        runner = station.Station(GitHub("token", transport=self.fake), self.settings)
+        self.assertFalse(runner._verify_before_build(REPO, self.fake.issues[12]))
+        self.assertIn("loom:briefed", self.fake.names(12))
+        self.assertEqual([], self.fake.comments[12])
+
+    def test_a_cross_repo_merge_to_a_non_default_branch_does_not_park(self):
+        """Ignore an external PR merged into a non-default branch."""
+        self.cross_repo_ref(base="release")
+        runner = station.Station(GitHub("token", transport=self.fake), self.settings)
+        self.assertFalse(runner._verify_before_build(REPO, self.fake.issues[12]))
+        self.assertIn("loom:briefed", self.fake.names(12))
+        self.assertEqual([], self.fake.comments[12])
 
     def test_a_pull_request_that_merged_before_the_ticket_was_written_counts(self):
         self.fake.add(12, state="briefed", created="2030-03-01T00:00:00Z")
