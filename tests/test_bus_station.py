@@ -10965,6 +10965,23 @@ class OutcomeTest(Base):
             self.run_pass()
         self.assertEqual(set(self.fake.names(12)), {"loom:ticket", "loom:queued", "needs-brain"})
 
+    def test_an_unreadable_settled_hold_keeps_the_person_ask(self):
+        name = self.finished("failed")
+        self.write(os.path.join(self.home, "logs", "codex", name + ".log"),
+                   "[t] %s failed: [operator] Ask: How should ties be ordered?\n" % name)
+        with mock.patch.object(station.brief_check, "person_hold_settled",
+                               side_effect=OSError("unavailable")):
+            self.run_pass()
+        self.assertEqual(set(self.fake.names(12)), {"loom:ticket", "loom:queued", "needs:human"})
+
+    def test_evidence_close_stop_tolerates_a_blocked_ask(self):
+        worker = station.Station(GitHub("token", transport=self.fake), self.settings)
+        state = {"closes": [{"repo": REPO, "number": 12}]}
+        with mock.patch.object(station.Station, "_proof_due_issue", return_value=900), \
+             mock.patch.object(station.brain, "human", side_effect=ValueError("blocked")):
+            worker._ask_about_stop(state, "reopen rate")
+        self.assertTrue(state["stop_asked"])
+
     def test_an_operator_park_does_not_requeue_a_ticket_waiting_for_a_live_check(self):
         name = self.finished("failed")
         self.fake.issues[12]["labels"].append({"name": "awaiting-live-check"})

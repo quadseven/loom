@@ -10592,7 +10592,13 @@ class Station:
         if labels.BUILD_WAIT_LABELS.intersection(names):
             reason = "ticket is blocked or awaiting a live check"
         elif not needs_human(names):
-            if brief_check.person_hold_settled(self.gh, repo, issue, self.s.authors):
+            try:
+                settled = brief_check.person_hold_settled(self.gh, repo, issue, self.s.authors)
+            except (GitHubError, OSError):
+                _say("could not read the settled person hold for %s#%d; keeping the person ask"
+                     % (repo, number))
+                settled = False
+            if settled:
                 if "needs-brain" not in names:
                     names.append("needs-brain")
                 reason = "the person hold is settled for this body"
@@ -14071,8 +14077,8 @@ class Station:
         if not repos:
             return
         try:
-            brain.human(self.gh, repos[0], self._proof_due_issue(repos[0]),
-                        evidence_close.stop_ask(why), trusted=self.s.authors)
+            posted = brain.human(self.gh, repos[0], self._proof_due_issue(repos[0]),
+                                 evidence_close.stop_ask(why), trusted=self.s.authors)
         except RateLimited:
             raise
         except GitHubError as err:
@@ -14080,6 +14086,9 @@ class Station:
             return
         except ValueError as err:
             _say("evidence close stop: no new ask: %s" % err)
+        else:
+            if not posted:
+                _say("evidence close stop: existing person hold is settled")
         state["stop_asked"] = True
 
     def _say_paused(self, state: Dict[str, Any], why: str) -> None:
@@ -19507,9 +19516,12 @@ class Station:
         else:
             # Create new ask
             try:
-                brain_human(self.gh, repo, number, ask_body)
+                posted = brain_human(self.gh, repo, number, ask_body, trusted=self.s.authors)
                 _write_json(ask_state_path, {"number": number, "repo": repo, "at": self.now})
-                _say("disk guard: opened needs:human ask on %s#%d" % (repo, number))
+                if posted:
+                    _say("disk guard: opened needs:human ask on %s#%d" % (repo, number))
+                else:
+                    _say("disk guard: existing person hold is settled on %s#%d" % (repo, number))
             except ValueError as err:
                 if "already needs:human" in str(err):
                     # Ask already exists, record it and edit
