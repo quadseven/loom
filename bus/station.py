@@ -1231,6 +1231,7 @@ class Settings:
                  scope_model: str = "",
                  metrics_goal: str = "",
                  transcript_url: str = "",
+                 transcript_spool_dir: str = "",
                  fabric_key_ssm: str = "",
                  transcript_token_ssm: str = "",
                  watched: Optional[List[Tuple[str, str]]] = None,
@@ -1432,6 +1433,7 @@ class Settings:
         self.metrics_reserve = metrics_reserve
         self.metrics_seconds = metrics_seconds
         self.transcript_url = transcript_url
+        self.transcript_spool_dir = transcript_spool_dir
         # SSM name of the Fabric workspace key (bus/fabric.py); empty, no question.
         self.fabric_key_ssm = fabric_key_ssm
         self.fabric_review_notes = fabric_review_notes
@@ -1502,6 +1504,7 @@ class Settings:
                    metrics_seconds=_positive_int(env.get("LOOM_METRICS_SECONDS", ""),
                                                  metrics.STEP_SECONDS),
                    transcript_url=env.get("LOOM_TRANSCRIPT_URL", "").strip(),
+                   transcript_spool_dir=env.get("LOOM_TRANSCRIPT_SPOOL_DIR", "").strip(),
                    fabric_key_ssm=env.get("LOOM_FABRIC_KEY_SSM", "").strip(),
                    fabric_review_notes=env.get("LOOM_FABRIC_REVIEW_NOTES", "").strip(),
                    review_sweep=review_sweep_mod.Config.from_env(env),
@@ -16972,18 +16975,25 @@ class Station:
     def _report_transcript_coverage(self, runs: Optional[List[invariants.Run]]) -> None:
         if not runs:
             return
-        if not (self.s.transcript_url and self.s.transcript_token_ssm):
+        direct = bool(self.s.transcript_url and self.s.transcript_token_ssm)
+        if not direct and not self.s.transcript_spool_dir:
             _say("transcript coverage: dashboard upload settings are missing")
             return
-        token = self._transcript_token()
-        if token is None:
-            return
-        try:
-            url = brain_memory.dashboard_url(self.s.transcript_url, transcripts.COVERAGE_PATH)
-            slots = self.fetch_transcript_coverage(url, token).get("slots")
-        except (OSError, ValueError):
-            _say("transcript coverage: dashboard read unavailable")
-            return
+        if direct:
+            token = self._transcript_token()
+            if token is None:
+                return
+            try:
+                url = brain_memory.dashboard_url(self.s.transcript_url, transcripts.COVERAGE_PATH)
+                slots = self.fetch_transcript_coverage(url, token).get("slots")
+            except (OSError, ValueError):
+                _say("transcript coverage: dashboard read unavailable")
+                return
+        else:
+            slots = transcripts.coverage_slots(self.s.transcript_spool_dir, self.now)
+            if slots is None:
+                _say("transcript coverage: dashboard read unavailable")
+                return
         if not isinstance(slots, list) or not all(isinstance(slot, str) for slot in slots):
             _say("transcript coverage: dashboard sent an invalid slot list")
             return
@@ -16992,12 +17002,22 @@ class Station:
             _say("transcript coverage: no stored run in the last 24 hours for " + ", ".join(sorted(missing)))
 
     def upload_transcripts(self) -> None:
-        """Upload each finished run's transcript to the dashboard once. A
+        """Upload or spool each finished run's transcript once. A
         failed upload is tried again on the next pass, UPLOAD_TRIES times in
         all. The first pass records the runs already finished as old: only
         runs that finish after uploads are turned on are sent."""
-        if not (self.s.transcript_url and self.s.transcript_token_ssm):
+        direct = bool(self.s.transcript_url and self.s.transcript_token_ssm)
+        spool = self.s.transcript_spool_dir if not direct else ""
+        if not direct and not spool:
             return
+        if spool:
+            try:
+                removed = transcripts.prune_spool(spool, time.time())
+            except OSError as err:
+                _say("could not inspect the transcript spool (%s)" % type(err).__name__)
+                return
+            if removed:
+                _say("removed %d expired transcript spool file(s)" % removed)
         path = os.path.join(self.state, "transcripts.json")
         ledger = _read_json(path, None)
         first = ledger is None
@@ -17005,6 +17025,13 @@ class Station:
             ledger = {}
         if not isinstance(ledger, dict):
             raise StateError("state file %s does not hold an object" % path)
+        # A cluster may inherit the direct uploader's ledger. Turning on the
+        # spool must not backfill every old lane run missing from that ledger.
+        spool_started = ledger.get("__spool_started__") if spool else None
+        if spool and not isinstance(spool_started, (int, float)):
+            spool_started = int(time.time())
+            ledger["__spool_started__"] = spool_started
+            _write_json(path, ledger)
         token: Optional[str] = None
         sent = 0
         for key, tick, build in self._transcript_runs():
@@ -17014,7 +17041,7 @@ class Station:
                 continue
             if not isinstance(rec, int) or isinstance(rec, bool) or sent >= UPLOAD_PER_PASS:
                 continue
-            if token is None:
+            if direct and token is None:
                 token = self._transcript_token()
                 if token is None:
                     return
@@ -17026,6 +17053,21 @@ class Station:
                 _say("skipped the transcript of %s: %s" % (key, err))
                 self._record(ledger, key, tick, "no ticket")
                 _write_json(path, ledger)
+                continue
+            if spool:
+                finished = datetime.fromisoformat(body["finished_at"].replace("Z", "+00:00"))
+                if finished.timestamp() < spool_started:
+                    self._record(ledger, key, tick, "old")
+                    _write_json(path, ledger)
+                    continue
+                try:
+                    transcripts.spool_body(spool, key, tick, body)
+                except (OSError, ValueError) as err:
+                    _say("could not spool the transcript of %s (%s)" % (key, type(err).__name__))
+                    return
+                self._record(ledger, key, tick, "spooled")
+                _write_json(path, ledger)
+                sent += 1
                 continue
             try:
                 self.upload(self.s.transcript_url, token, body)
@@ -19729,7 +19771,7 @@ class Station:
                 _say("cannot list lane %s's inbox, so no lane log is removed: %s" % (lane, err))
                 return None
         pending: Set[str] = set()
-        if self.s.transcript_url and self.s.transcript_token_ssm:
+        if (self.s.transcript_url and self.s.transcript_token_ssm) or self.s.transcript_spool_dir:
             ledger = _read_json(os.path.join(self.state, "transcripts.json"), None, strict=False)
             if not isinstance(ledger, dict):
                 return None

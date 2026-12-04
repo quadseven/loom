@@ -294,6 +294,18 @@ class AcceptanceTest(StationBase):
         self.assertEqual([line for line in self.said if line.startswith("transcript coverage:")],
                          ["transcript coverage: dashboard read unavailable"])
 
+    def test_transcript_coverage_reads_fresh_relay_evidence_without_station_egress(self):
+        self.settings.transcript_spool_dir = os.path.join(self.home, "state", "transcript-spool")
+        self.write(os.path.join(self.home, "briefs", "spark-2", "done", "example.md"), "# Brief\n", T0 - 600)
+        self.write(os.path.join(self.settings.transcript_spool_dir, "coverage.json"),
+                   json.dumps({"at": T0 - 30, "slots": ["codex"]}))
+        st = station.Station(self.gh, self.settings, now=T0,
+                             read_secret=lambda *_: self.fail("the station must not read the upload token"))
+        with mock.patch.object(station, "_say", self.said.append):
+            st.check_invariants()
+        self.assertEqual([line for line in self.said if line.startswith("transcript coverage:")],
+                         ["transcript coverage: no stored run in the last 24 hours for spark-2"])
+
     def test_event_log_hashes_inputs_and_ignores_untrusted_rows(self):
         st = station.Station(self.gh, self.settings, now=T0)
         private_value = "private-host.example.invalid"
