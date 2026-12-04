@@ -31,7 +31,7 @@ from bus import tickets as bus_tickets
 from bus import metrics as bus_metrics
 from bus import lane_table, scorecard
 from bus.naming import strip_kind
-from bus.transcripts import COVERAGE_PATH
+from bus.transcripts import BODY_MAX as TRANSCRIPT_BODY_MAX, COVERAGE_PATH
 
 from .github import TicketStore
 from .shell import page
@@ -1097,9 +1097,9 @@ def _authorized(handler, names=("LOOM_UPLOAD_TOKEN",)):
     return any(token and hmac.compare_digest(supplied[7:], token) for token in tokens)
 
 
-def _json_body(handler):
+def _json_body(handler, max_bytes=2_000_000):
     length = int(handler.headers.get("Content-Length", "0"))
-    if length < 1 or length > 2_000_000:
+    if length < 1 or length > max_bytes:
         raise ValueError("invalid request size")
     return json.loads(handler.rfile.read(length))
 
@@ -1108,7 +1108,7 @@ def _handle_transcript_post(handler, state):
     if not _authorized(handler):
         return handler.send_json(401, {"error": "unauthorized"})
     try:
-        body = _json_body(handler)
+        body = _json_body(handler, TRANSCRIPT_BODY_MAX)
         store = getattr(state, "transcripts", None)
         if store is None:
             store = transcript_store.Store()
