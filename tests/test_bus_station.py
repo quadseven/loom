@@ -2273,6 +2273,72 @@ class ShipDeployedTest(Base):
         self.assertIn("#99", note)
         say.assert_called_once_with("shipped %s#12: deployed %s carries #99" % (REPO, DEPLOYED[:12]))
 
+    def test_the_shipped_note_is_a_status_event_not_a_new_comment(self):
+        # loom#3826: a routine lifecycle step goes to the ticket's status
+        # (status.add edits its one status comment in place) instead of a new
+        # comment that emails every watcher.
+        self.merged(12, 99)
+        self.record_deploy()
+        with mock.patch("bus.station.status.add") as add:
+            self.ship()
+        self.assertIn("loom:shipped", self.fake.names(12))
+        self.assertEqual(self.fake.comments[12], [])
+        add.assert_called_once()
+        _gh, repo, number, note, _now, authors = add.call_args.args
+        self.assertEqual((repo, number), (REPO, 12))
+        self.assertIn("deployed revision %s" % DEPLOYED[:12], note)
+        self.assertIn("#99", note)
+        self.assertEqual(list(authors), list(self.settings.authors))
+
+    def test_the_fallback_ship_is_a_status_event_too(self):
+        self.merged(12, 99)
+        self.record_deploy()
+        real = self.fake
+        rejected = False
+
+        def transient_refusal(method, url, headers, body):
+            nonlocal rejected
+            if (method == "PUT" and urlsplit(url).path.endswith("/issues/12/labels")
+                    and not rejected):
+                rejected = True
+                return reply(422, {"message": "refused"})
+            return real(method, url, headers, body)
+
+        with mock.patch("bus.station.status.add") as add:
+            self.ship(transport=transient_refusal)
+        self.assertTrue(rejected)
+        self.assertIn("loom:shipped", self.fake.names(12))
+        self.assertEqual(self.fake.comments[12], [])
+        add.assert_called_once()
+
+    def test_a_failed_status_write_posts_the_note_as_a_comment(self):
+        # The ship is never left without its record; the log names only the
+        # error's type and status, never its text (a URL or body).
+        self.merged(12, 99)
+        self.record_deploy()
+        boom = GitHubError("PATCH https://api.example/secret-path -> 500", 500)
+        with mock.patch("bus.station.status.add", side_effect=boom), \
+                mock.patch("bus.station._say") as say:
+            self.ship()
+        self.assertIn("loom:shipped", self.fake.names(12))
+        (posted,) = self.fake.comments[12]
+        self.assertIn("deployed revision %s" % DEPLOYED[:12], posted["body"])
+        said = " ".join(c.args[0] for c in say.call_args_list)
+        self.assertIn("its status write failed (GitHubError 500)", said)
+        self.assertNotIn("secret-path", said)
+
+    def test_a_malformed_note_fails_before_the_label_moves(self):
+        self.merged(12, 99)
+        self.record_deploy()
+        with mock.patch("bus.station.brain._check_written_text",
+                        side_effect=ValueError("bad note")), \
+                mock.patch("bus.station.Station._ship_fallback", return_value=False), \
+                mock.patch("bus.station.status.add") as add:
+            self.ship()
+        self.assertIn("loom:merged", self.fake.names(12))
+        self.assertNotIn("loom:shipped", self.fake.names(12))
+        add.assert_not_called()
+
     def test_a_ticket_whose_commit_is_not_yet_deployed_stays_merged(self):
         self.merged(12, 99, carried=False)
         self.merged(13, 100)
