@@ -24,8 +24,8 @@ bus/station.py _evidence_close):
 - every unticked box is a live or a code box (bus/criteria_gate.py `kind`),
   any number of them and at least one live; an unticked operator or decision
   box keeps the ticket open;
-- it has no regression, urgent, runaway, needs-brain or audit-failed label, no
-  ask open and no wait: label other than wait:live-event, which marks the wait
+- it has no regression, urgent, runaway, needs-brain, audit-failed or hold
+  label, no ask open and no wait: label other than wait:live-event, which marks the wait
   this ruling ends, and it never closed this way before;
 - every linked pull request is merged, with green CI on its merge commit, and
   the default branch carries that commit;
@@ -104,7 +104,7 @@ MAX_SOURCE_READS = 10
 MAX_FILES = 100
 
 HOLD_LABELS = ("loom:regression", "loom:urgent", "loom:runaway", "needs-brain",
-               "loom:audit-failed", "loom:verified", LABEL)
+               "loom:audit-failed", "loom:verified", "hold", LABEL)
 TIERS = (merge_tier.DOCS_TESTS, merge_tier.APP_CODE)
 
 # What the station does with a ticket after reading it.

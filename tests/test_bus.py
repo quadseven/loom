@@ -392,6 +392,11 @@ class LabelTests(unittest.TestCase):
     def test_the_lane_status_label_is_in_the_set(self):
         self.assertIn("loom:lanes", labels.LABELS)
 
+    def test_standing_hand_off_queue_label_is_distinct_from_routed_work(self):
+        self.assertEqual("handoff:queue", labels.HANDOFF_QUEUE)
+        self.assertIn(labels.HANDOFF_QUEUE, labels.LABELS)
+        self.assertNotEqual(labels.HANDOFF, labels.HANDOFF_QUEUE)
+
 
     def test_set_shape(self):
         for lane in labels.LANES:

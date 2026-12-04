@@ -1263,6 +1263,7 @@ class Settings:
                  disk_free_min_gb: float = DISK_FREE_MIN_GB,
                  settle_claimed: str = "off",
                  settle_claimed_max: int = claimed.PER_RUN,
+                 settle_claimed_unproven: bool = False,
                  ask_answerers: Sequence[str] = (),
                  claim_idle_hours: int = 0,
                  intake_per_run: int = READY_PER_RUN,
@@ -1337,6 +1338,9 @@ class Settings:
         # (bus/claimed.py). LOOM_SETTLE_CLAIMED_MAX caps the issues a run settles.
         self.settle_claimed = settle_claimed
         self.settle_claimed_max = settle_claimed_max
+        # LOOM_SETTLE_CLAIMED_UNPROVEN: let settle-claimed close a claimed issue
+        # unproven, with its live box unticked. Off by default.
+        self.settle_claimed_unproven = settle_claimed_unproven
         # LOOM_NO_TOPUP: provider lanes (anthropic) whose credit the operator
         # never tops up. Their slots held out of credit wait for the credit
         # to renew, so the lane-held invariant skips them. Empty (the
@@ -1543,6 +1547,8 @@ class Settings:
                                                 or env.get("LOOM_DISK_FREE_MIN_GB", "")),
                    settle_claimed=claimed.mode(env.get("LOOM_SETTLE_CLAIMED", "")),
                    settle_claimed_max=claimed.per_run(env.get("LOOM_SETTLE_CLAIMED_MAX", "")),
+                   settle_claimed_unproven=claimed.unproven(
+                       env.get("LOOM_SETTLE_CLAIMED_UNPROVEN", "")),
                    claim_idle_hours=stale_claims.idle_hours(env.get("LOOM_CLAIM_IDLE_HOURS", "")),
                    intake_per_run=_intake_per_run(env.get("LOOM_INTAKE_PER_RUN", "")),
                    intake_all=env.get("LOOM_INTAKE_ALL", "").strip().lower() not in ("0", "off", "no"),
@@ -6305,21 +6311,17 @@ class Station:
         already judged for it: one it sent back for unbuilt criteria, or one
         a verify run found wanting (tickets.judged_pulls)."""
         names = _label_names(issue)
-        if set(names) & {REGRESSION, factory.REVERT_LABEL}:
-            return False
         blank = live_needles(issue.get("body")) == []
-        if blank and not _only_live_boxes_open(issue.get("body")):
+        if self._verify_before_build_excluded(issue, names, blank):
             return False
         number = int(issue["number"])
-        merged = self._merged_linked(repo, issue) or self._merged_cited(repo, issue)
+        merged = self._merged_for_verify(repo, issue)
         if not merged:
             return False
         texts = self._status_texts(repo, number)
         if any(t.startswith(tickets.FIX_MARKER) for t in texts):
             return False
-        judged = set(tickets.judged_pulls(texts))
-        fresh = [pr for pr in merged if isinstance(pr.get("number"), int)
-                 and pr["number"] not in judged]
+        fresh = self._fresh_verify_pulls(repo, merged, texts)
         if not fresh:
             return False
         pr = fresh[0]
@@ -6328,14 +6330,126 @@ class Station:
         labels.append("loom:merged")
         self.gh.rest("PUT", "/repos/%s/issues/%d/labels" % (repo, number), {"labels": labels})
         issue["labels"] = [{"name": n} for n in labels]
-        self._routine(repo, number, tickets.MERGED_FIRST_NOTE % (
-            int(pr["number"]), pr.get("merged_at"), str(pr["merge_commit_sha"])[:12]))
+        self._routine(repo, number, self._merged_verify_note(repo, pr))
         if blank:
             self._routine(repo, number, tickets.LIVE_RESTATE_NOTE)
             self._add_label(repo, number, "needs-brain")
         _say("%s#%d: merged pull request #%d may already do its work; verifying before any build"
              % (repo, number, int(pr["number"])))
         return True
+
+    @staticmethod
+    def _verify_before_build_excluded(issue: Dict[str, Any], names: List[str],
+                                      blank: bool) -> bool:
+        """Reject regression, revert, and unverifiable live tickets."""
+        return (bool(set(names) & {REGRESSION, factory.REVERT_LABEL})
+                or (blank and not _only_live_boxes_open(issue.get("body"))))
+
+    @staticmethod
+    def _merged_verify_note(repo: str, pr: Dict[str, Any]) -> str:
+        """Format status evidence for local and cross-repository merges."""
+        number = int(pr["number"])
+        merged_at = pr.get("merged_at")
+        commit = str(pr.get("merge_commit_sha"))[:12]
+        source_repo = str(pr.get("repository_full_name") or "")
+        if source_repo and source_repo.lower() != repo.lower():
+            return ("Pull request %s#%d (merged %s, merge commit %s) may already carry this "
+                    "ticket's work, so the ticket goes to a verify run before any build." % (
+                        source_repo, number, merged_at, commit))
+        return tickets.MERGED_FIRST_NOTE % (number, merged_at, commit)
+
+    def _merged_for_verify(self, repo: str, issue: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Return merged PRs linked locally or by an exact external Refs line."""
+        merged = self._merged_linked(repo, issue)
+        merged.extend(self._merged_external_refs(repo, issue))
+        return merged if merged else self._merged_cited(repo, issue)
+
+    @staticmethod
+    def _fresh_verify_pulls(repo: str, merged: List[Dict[str, Any]],
+                            texts: List[str]) -> List[Dict[str, Any]]:
+        """Filter merges already judged in the ticket's status history."""
+        judged = set(tickets.judged_pulls(texts))
+        return [pr for pr in merged if Station._verify_pull_is_fresh(pr, repo, judged, texts)]
+
+    @staticmethod
+    def _verify_pull_is_fresh(pr: Dict[str, Any], repo: str, judged: set,
+                              texts: List[str]) -> bool:
+        """Whether this merge still needs a verify pass for the ticket."""
+        pr_number = pr.get("number")
+        if not isinstance(pr_number, int):
+            return False
+        source_repo = str(pr.get("repository_full_name") or "")
+        if source_repo and source_repo.lower() != repo.lower():
+            marker = "Pull request %s#%d " % (source_repo, pr_number)
+            return not any(text.startswith(marker) for text in texts)
+        return pr_number not in judged
+
+    def _merged_external_refs(self, repo: str, issue: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Merged PRs in another repository that explicitly reference this
+        ticket. Timeline mentions alone are too broad: the PR must carry its
+        exact Refs OWNER/REPO#N line and merge into its default branch."""
+        number = int(issue.get("number", 0))
+        timeline = self._paginate("/repos/%s/issues/%d/timeline?per_page=100" % (repo, number))
+        found = []
+        seen = set()
+        for event in timeline:
+            reference = self._external_pull_reference(event, repo)
+            if reference is None:
+                continue
+            source_repo, pull_number = reference
+            key = (source_repo.lower(), pull_number)
+            if key in seen:
+                continue
+            seen.add(key)
+            pr = self._external_pull(source_repo, pull_number)
+            if pr and self._external_pull_matches(pr, repo, number, source_repo):
+                pr["repository_full_name"] = source_repo
+                found.append(pr)
+        return sorted(found, key=lambda pr: str(pr.get("merged_at") or ""), reverse=True)
+
+    @staticmethod
+    def _external_pull_reference(event: Any, repo: str) -> Optional[Tuple[str, int]]:
+        """Return a valid external pull-request reference from a timeline event."""
+        if not isinstance(event, dict) or event.get("event") != "cross-referenced":
+            return None
+        source = (event.get("source") or {}).get("issue") or {}
+        if not isinstance(source.get("pull_request"), dict):
+            return None
+        source_repo = str((source.get("repository") or {}).get("full_name") or "")
+        if not source_repo:
+            repository_url = str(source.get("repository_url") or "")
+            match = re.search(r"/repos/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)$", repository_url)
+            source_repo = match.group(1) if match else ""
+        pull_number = source.get("number")
+        if (not isinstance(pull_number, int)
+                or not tickets.REPO_RE.fullmatch(source_repo)
+                or source_repo.lower() == repo.lower()):
+            return None
+        return source_repo, pull_number
+
+    def _external_pull(self, repo: str, number: int) -> Optional[Dict[str, Any]]:
+        """Read an external PR, ignoring only a timeline reference that is gone."""
+        try:
+            result = self.gh.rest("GET", "/repos/%s/pulls/%d" % (repo, number)).data
+        except GitHubError as err:
+            if err.status == 404:
+                return None
+            raise
+        return dict(result) if isinstance(result, dict) else None
+
+    def _external_pull_matches(self, pr: Dict[str, Any], repo: str, number: int,
+                               source_repo: str) -> bool:
+        """Require an exact reference and a merge to the source default branch."""
+        exact_ref = re.compile(r"^Refs\s+%s#%d\b" %
+                               (re.escape(repo), number), re.I | re.M)
+        if not exact_ref.search(str(pr.get("body") or "")):
+            return False
+        base = pr.get("base") or {}
+        base_repo = (base.get("repo") or {}).get("full_name") or source_repo
+        return (bool(pr.get("merged_at") and pr.get("merge_commit_sha"))
+                and str(base_repo).lower() == source_repo.lower()
+                and bool(base.get("ref"))
+                and str(base.get("ref")) == self._default_branch(source_repo))
 
     def _live_fix(self, repo: str, number: int, found: Optional[Tuple[tickets.Fix, Any]]
                   ) -> Tuple[Optional[tickets.Fix], Any]:
@@ -10068,7 +10182,13 @@ class Station:
                          failures: List[str]) -> None:
         """No more fix rounds: the ticket goes to loom:failed with one note
         naming what still fails, and into the hand-off pool
-        (labels.HANDOFF). Another round would repeat the last one."""
+        (labels.HANDOFF). Another round would repeat the last one. A ticket
+        already failed and in the hand-off pool was stopped before: it gets no
+        second note (one ticket got 19 on 2026-12-01)."""
+        names = _label_names(self._issue(repo, number))
+        if "loom:failed" in names and labels.HANDOFF in names:
+            _say("%s#%d: fix rounds already stopped; no second note" % (repo, number))
+            return
         note = FIX_STOP_TEXT % (pr_number, why, converge.summary(failures) or "see the last "
                                 "fix round", labels.HANDOFF)
         try:
@@ -15572,7 +15692,11 @@ class Station:
         if not pulls or len(pulls) > claimed.MAX_PULLS or number in self._unmerged_refs[repo]:
             return 0
         try:
-            if self.s.settle_claimed == "on" and evidence_close.boxes(body):
+            # The evidence close may close a claimed issue unproven, its live box
+            # unticked (owner ruling 2026-11-19); it runs only when
+            # LOOM_SETTLE_CLAIMED_UNPROVEN opts in.
+            if (self.s.settle_claimed == "on" and self.s.settle_claimed_unproven
+                    and evidence_close.boxes(body)):
                 if self._evidence is None:
                     self._evidence = self._evidence_pass()
                 verdict = self._evidence_close(repo, issue, linked=pulls)

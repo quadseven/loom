@@ -675,6 +675,11 @@ _PARKED_UNRUN = re.compile(
     r"|\[transient\] (?:the base check of \S+ is red on this runner at [^;]*"
     r"|this runner image cannot run the base check of \S+ \(a tool it needs is missing\))"
     r"; another lane takes it$"
+    # The host was too loaded to run the repo's check, so the agent never
+    # started: that says nothing about the lane (loom#672, 2026-11-30).
+    r"|\[transient\] setup failed: (?:no check slot free within [0-9]+s; the check did not run "
+    r"\(host load, retry later\)|check timed out after [0-9]+s \(exit 124, host load; retry later\))"
+    r"; the agent did not run$"
 )
 
 

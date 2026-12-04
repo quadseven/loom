@@ -126,6 +126,14 @@ class FakeGitHub:
             {"id": 1, "body": body["body"], "user": {"login": self.login or "someone"}})
         return Response(201, {"id": 1})
 
+    def _edit_comment(self, repo, comment_id, body=None):
+        for comments in self.comments.values():
+            for comment in comments:
+                if comment.get("id") == int(comment_id):
+                    comment["body"] = body["body"]
+                    return Response(200, comment)
+        return Response(404, None)
+
     def _get_pull(self, repo, number, body=None):
         return Response(200, {"number": int(number), "head": {"ref": self.pr_branch}})
 
@@ -140,6 +148,7 @@ class FakeGitHub:
         ("POST", REPO + r"/issues/(\d+)/labels", _add_labels),
         ("DELETE", REPO + r"/issues/(\d+)/labels/(.+)", _drop_label),
         ("POST", REPO + r"/issues/(\d+)/comments", _comment),
+        ("PATCH", REPO + r"/issues/comments/(\d+)", _edit_comment),
         ("GET", REPO + r"/pulls/(\d+)", _get_pull),
         ("POST", REPO + r"/pulls", _open_pull),
     )
@@ -408,6 +417,40 @@ class NextTest(unittest.TestCase):
         marker = writes.index(("POST", "/repos/example/alpha/issues/1/comments"))
         label = writes.index(("POST", "/repos/example/alpha/issues/1/labels"))
         self.assertLess(marker, label)
+
+    def test_a_reclaim_edits_the_build_marker_comment_and_posts_none(self):
+        # One living build comment per ticket (loom#3855): a claim after an
+        # earlier release edits that comment, so it sends no email.
+        gh = FakeGitHub([issue("example/alpha", 1)], comments={("example/alpha", 1): [
+            {"id": 7, "body": "a person's question", "user": {"login": "someone"}},
+            {"id": 8, "body": muse_build.RELEASE_MARKER + "\nReleased by Muse: tests red",
+             "user": {"login": MUSE}}]})
+        muse_build.claim(gh, "example/alpha", 1)
+        posts = [p for m, p, _ in gh.writes() if m == "POST" and p.endswith("/comments")]
+        self.assertEqual(posts, [])
+        comments = gh.comments[("example/alpha", 1)]
+        self.assertEqual([c["id"] for c in comments], [7, 8])
+        self.assertTrue(comments[1]["body"].startswith(muse_build.CLAIM_MARKER))
+        self.assertEqual(comments[0]["body"], "a person's question")
+        self.assertTrue(muse_build.holds_build_claim(gh, "example/alpha", 1))
+
+    def test_a_release_edits_the_claim_comment(self):
+        gh = FakeGitHub([issue("example/alpha", 1, labels=["claim:muse"])], comments={("example/alpha", 1): [
+            {"id": 8, "body": muse_build.CLAIM_MARKER + "\nClaimed.", "user": {"login": MUSE}}]})
+        muse_build.release(gh, "example/alpha", 1, "already done on main")
+        self.assertEqual([p for m, p, _ in gh.writes() if m == "POST" and p.endswith("/comments")], [])
+        (only,) = gh.comments[("example/alpha", 1)]
+        self.assertTrue(only["body"].startswith(muse_build.RELEASE_MARKER))
+        self.assertIn("already done on main", only["body"])
+        self.assertFalse(muse_build.holds_build_claim(gh, "example/alpha", 1))
+
+    def test_a_marker_by_another_login_is_never_edited(self):
+        gh = FakeGitHub([issue("example/alpha", 1)], comments={("example/alpha", 1): [
+            {"id": 8, "body": muse_build.RELEASE_MARKER + "\nReleased", "user": {"login": "someone"}}]})
+        muse_build.claim(gh, "example/alpha", 1)
+        comments = gh.comments[("example/alpha", 1)]
+        self.assertEqual(comments[0]["body"], muse_build.RELEASE_MARKER + "\nReleased")
+        self.assertTrue(comments[-1]["body"].startswith(muse_build.CLAIM_MARKER))
 
     def test_a_claim_backs_off_when_another_holder_lands_at_the_same_time(self):
         gh = FakeGitHub([issue("example/alpha", 1)], race="claim:dot")

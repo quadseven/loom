@@ -907,6 +907,11 @@ nothing, so a dry run can be read in the station log first; `on` writes; `off`
 skips the step. `LOOM_SETTLE_CLAIMED_MAX` (default 10) caps the issues settled
 a run. Ordinary settlement writes are at least 3 seconds apart. To turn
 on writes, the operator must set `LOOM_SETTLE_CLAIMED=on` and run the installer again.
+With `on` alone the step closes only an issue whose every box a merged pull
+request proves. The evidence close, which may close a claimed issue as
+`closed-unproven` with its live box unticked, runs only when
+`LOOM_SETTLE_CLAIMED_UNPROVEN` is also set to a yes word. A `hold`
+label holds an issue out of both, as `needs:` and `loom:` labels do.
 
 A pull request that merged with the review check neutral (the review degraded)
 can never pass that gate, so its issue would stay open with its work merged
