@@ -2273,6 +2273,72 @@ class ShipDeployedTest(Base):
         self.assertIn("#99", note)
         say.assert_called_once_with("shipped %s#12: deployed %s carries #99" % (REPO, DEPLOYED[:12]))
 
+    def test_the_shipped_note_is_a_status_event_not_a_new_comment(self):
+        # loom#3826: a routine lifecycle step goes to the ticket's status
+        # (status.add edits its one status comment in place) instead of a new
+        # comment that emails every watcher.
+        self.merged(12, 99)
+        self.record_deploy()
+        with mock.patch("bus.station.status.add") as add:
+            self.ship()
+        self.assertIn("loom:shipped", self.fake.names(12))
+        self.assertEqual(self.fake.comments[12], [])
+        add.assert_called_once()
+        _gh, repo, number, note, _now, authors = add.call_args.args
+        self.assertEqual((repo, number), (REPO, 12))
+        self.assertIn("deployed revision %s" % DEPLOYED[:12], note)
+        self.assertIn("#99", note)
+        self.assertEqual(list(authors), list(self.settings.authors))
+
+    def test_the_fallback_ship_is_a_status_event_too(self):
+        self.merged(12, 99)
+        self.record_deploy()
+        real = self.fake
+        rejected = False
+
+        def transient_refusal(method, url, headers, body):
+            nonlocal rejected
+            if (method == "PUT" and urlsplit(url).path.endswith("/issues/12/labels")
+                    and not rejected):
+                rejected = True
+                return reply(422, {"message": "refused"})
+            return real(method, url, headers, body)
+
+        with mock.patch("bus.station.status.add") as add:
+            self.ship(transport=transient_refusal)
+        self.assertTrue(rejected)
+        self.assertIn("loom:shipped", self.fake.names(12))
+        self.assertEqual(self.fake.comments[12], [])
+        add.assert_called_once()
+
+    def test_a_failed_status_write_posts_the_note_as_a_comment(self):
+        # The ship is never left without its record; the log names only the
+        # error's type and status, never its text (a URL or body).
+        self.merged(12, 99)
+        self.record_deploy()
+        boom = GitHubError("PATCH https://api.example/secret-path -> 500", 500)
+        with mock.patch("bus.station.status.add", side_effect=boom), \
+                mock.patch("bus.station._say") as say:
+            self.ship()
+        self.assertIn("loom:shipped", self.fake.names(12))
+        (posted,) = self.fake.comments[12]
+        self.assertIn("deployed revision %s" % DEPLOYED[:12], posted["body"])
+        said = " ".join(c.args[0] for c in say.call_args_list)
+        self.assertIn("its status write failed (GitHubError 500)", said)
+        self.assertNotIn("secret-path", said)
+
+    def test_a_malformed_note_fails_before_the_label_moves(self):
+        self.merged(12, 99)
+        self.record_deploy()
+        with mock.patch("bus.station.brain._check_written_text",
+                        side_effect=ValueError("bad note")), \
+                mock.patch("bus.station.Station._ship_fallback", return_value=False), \
+                mock.patch("bus.station.status.add") as add:
+            self.ship()
+        self.assertIn("loom:merged", self.fake.names(12))
+        self.assertNotIn("loom:shipped", self.fake.names(12))
+        add.assert_not_called()
+
     def test_a_ticket_whose_commit_is_not_yet_deployed_stays_merged(self):
         self.merged(12, 99, carried=False)
         self.merged(13, 100)
@@ -11168,7 +11234,6 @@ class StatusTest(Base):
         self.assertRegex(body, r"\| codex-4 \| off \| [^|]+ \| Heartbeat is stale \|")
 
     def test_launchd_station_prunes_only_stale_heartbeats_without_jobs(self):
-        """{"_type": "SystemParametersInfoA", "parameters": [{"Key": 0, "Value": 1}]}"""
         self.heartbeat("claude", age=3600)
         self.heartbeat("codex-5", age=3600)
         self.heartbeat("free-openrouter", age=3600)
@@ -11186,6 +11251,20 @@ class StatusTest(Base):
         for name in ("codex", "codex-5", "free-openrouter", "muse"):
             self.assertTrue(os.path.isfile(os.path.join(usage, name + ".json")))
         self.assertEqual(st._lane_state("claude").reason, "No lane job")
+
+    def test_launchd_station_keeps_a_tracked_codex_slot_without_a_launchd_job(self):
+        self.heartbeat("codex-4", age=3600)
+        st = station.Station(GitHub("token", transport=self.fake), self.settings)
+        usage = os.path.join(self.home, "state", "usage")
+        os.utime(os.path.join(usage, "codex-4.json"),
+                 (st.now - 3600, st.now - 3600))
+        jobs = "PID\tStatus\tLabel\n%d\t0\tcom.loom.station\n" % os.getpid()
+        with mock.patch.object(station.sys, "platform", "darwin"), \
+                mock.patch.object(station.subprocess, "run", return_value=mock.Mock(stdout=jobs)), \
+                mock.patch.dict(os.environ, {"LOOM_RUNNER_SLOTS": "free-openrouter"}):
+            st._refresh_lane_jobs()
+        self.assertTrue(os.path.isfile(os.path.join(usage, "codex-4.json")))
+        self.assertNotEqual(st._lane_state("codex-4").reason, "No lane job")
 
     def test_existing_issue_is_reused(self):
         self.fake.lanes_issues = [{"number": 1}]
@@ -17879,29 +17958,12 @@ class RunnerSlotCodexTest(Base):
               "## Acceptance criteria\n- [ ] A test fails without the fix and passes with it.\n")
 
     def claim_codex(self, slot="codex-2"):
-        """{
-            "Sloc": "This is a test method for the claim_codex functionality."
-        }
-        """
         with mock.patch.dict(os.environ, {"LOOM_RUNNER_SLOTS": slot}):
             self.heartbeat(slot)
             self.fake.add(12, lane=slot, body=self.MEDIUM)
             self.run_pass()
 
     def test_a_private_ticket_labeled_for_codex_slot_is_not_briefed_there(self):
-        """{
-          "private": "Run one private ticket in a codex slot",
-          "purpose": "verify that the ticket is not listed for that slot",
-          "steps": [
-            "Mark the fake ticket as private",
-            "Claim codex-2",
-            "Assert the codex-2 listing is empty",
-            "Assert lane:codex-2 is not in the fake names",
-            "Assert loom:running is not in the fake names",
-            "Assert loom:queued is in the fake names"
-          ]
-        }
-        """
         self.fake.private = True
         self.claim_codex("codex-2")
         self.assertEqual(self.listing("codex-2"), [])
@@ -17911,20 +17973,19 @@ class RunnerSlotCodexTest(Base):
         self.assertIn("loom:queued", names)
 
     def test_a_public_ticket_labeled_for_codex_slot_is_claimed_there(self):
-        """{"source_code_insights": ["method parameters: self"]}"""
         self.fake.private = False
         self.claim_codex("codex-2")
         self.assertEqual(len(self.listing("codex-2")), 1)
         self.assertIn("lane:codex-2", self.fake.names(12))
 
     def test_runner_slots_includes_codex_slots(self):
-        """{ "path": "Your path must be a string or an instance of os.PathLike." }"""
         with mock.patch.dict(os.environ, {"LOOM_RUNNER_SLOTS": "codex-2 codex-5 codex-8"}):
             from bus import runners
             slots = runners.runner_slots()
             self.assertIn("codex-2", slots)
             self.assertIn("codex-5", slots)
             self.assertIn("codex-8", slots)
+            self.assertNotIn("codex", slots)
 
 
 class ReviewPostFake(FakeGitHub):
