@@ -4211,6 +4211,18 @@ class HandBackTest(unittest.TestCase):
         note_comment = next(c for c in self.gh.comments if "Kind: decision" in c["body"])
         self.assertIn(f"/grug accept-removal README.md {sha}", note_comment["body"])
 
+    def test_blocked_removed_path_ask_does_not_abort_hand_back(self):
+        self.gh.issue["body"] = "## Why\nx\n\n## Acceptance criteria\n- [ ] Remove README.md\n"
+        sha = "a" * 40
+        review_output = ("Elder markings - 1 blocking, 1 total\n\n"
+                         "- `removed-guarded-path`: This PR deletes `README.md`, which removes a CI workflow. "
+                         f"/grug accept-removal README.md {sha}")
+        with mock.patch.object(station.brain, "human", side_effect=ValueError("blocked")):
+            self.run_hand_back(checks=[(factory.DEFAULT_REVIEW_CHECK, review_output)])
+        names = [x["name"] for x in self.gh.issue["labels"]]
+        self.assertIn("loom:pr", names)
+        self.assertNotIn("needs:human", names)
+
     def test_removed_guarded_path_on_unnamed_path_still_gets_fix_round(self):
         # Ticket does NOT name the path
         self.gh.issue["body"] = "## Why\nx\n\n## Acceptance criteria\n- [ ] Do something else\n"

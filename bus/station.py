@@ -9678,7 +9678,15 @@ class Station:
                     f"it deletes or mostly replaces {paths}, which its ticket names for removal"
                 ])
                 ask += f"\n\n{accept_block}"
-                if brain.human(self.gh, repo, number, ask, trusted=self.s.authors):
+                try:
+                    posted = brain.human(self.gh, repo, number, ask, trusted=self.s.authors)
+                except RateLimited:
+                    raise
+                except (ValueError, GitHubError, OSError) as err:
+                    _say("could not ask about the removed guarded path on %s#%d: %s"
+                         % (repo, number, type(err).__name__))
+                    return
+                if posted:
                     _say("%s#%d: only removed-guarded-path on named paths; moved to needs:human for accept-removal"
                          % (repo, number))
                 return

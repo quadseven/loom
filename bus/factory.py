@@ -4513,8 +4513,7 @@ class Factory:
                          (repo, number, type(err).__name__))
                     continue
             elif answer.is_hold(found) and answer.held_pr(_last_ask(comments)) is not None:
-                if not needs_human(_labels(issue)) and not brief_check.person_hold_settled(
-                        self.gh, repo, issue, sorted(self.trusted)):
+                if not needs_human(_labels(issue)) and not self._person_hold_settled(repo, issue):
                     self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
                                  {"labels": [NEEDS_HUMAN]})
                 _say("%s#%d: the operator %s answered hold; it keeps waiting on a person"
@@ -4558,10 +4557,18 @@ class Factory:
         if not any(str(c.get("body") or "").startswith(marker) for c in comments):
             notify.post(self.gh, repo, int(issue['number']), marker + "\nSend back was not applied: " +
                         reason + ". Review the current pull request and answer again.", notify.RECORD)
-        if not needs_human(_labels(issue)) and not brief_check.person_hold_settled(
-                self.gh, repo, issue, sorted(self.trusted)):
+        if not needs_human(_labels(issue)) and not self._person_hold_settled(repo, issue):
             self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, int(issue['number'])),
                          {"labels": [NEEDS_HUMAN]})
+
+    def _person_hold_settled(self, repo: str, issue: Dict[str, Any]) -> bool:
+        """Keep an unreadable settlement from aborting a factory pass."""
+        try:
+            return brief_check.person_hold_settled(self.gh, repo, issue, sorted(self.trusted))
+        except (GitHubError, OSError):
+            _say("could not read the settled person hold for %s#%s; treating it as unsettled"
+                 % (repo, issue.get("number", "?")))
+            return False
 
     def _file_criterion_follow_up(self, repo: str, number: int,
                                   issue: Dict[str, Any], full: Dict[str, Any]) -> None:
@@ -6629,7 +6636,7 @@ class Factory:
                 or "loom:ticket" in names or labels.waiting_on_person(names)
                 or any(name.startswith("blocked:") for name in names)):
             return
-        if brief_check.person_hold_settled(self.gh, repo, issue, sorted(self.trusted)):
+        if self._person_hold_settled(repo, issue):
             return
         comments = brain.trusted_comments(self.gh.paginate("/repos/%s/issues/%d/comments" % (repo, number)),
                                            sorted(status.logins(self.gh, self.trusted)))
@@ -6703,7 +6710,7 @@ class Factory:
         key = brain_hold.STALL_MARKER % sha
         if not sha or any(key in str(c.get("body") or "") for c in self._comments(repo, number)):
             return
-        if brief_check.person_hold_settled(self.gh, repo, issue, sorted(self.trusted)):
+        if self._person_hold_settled(repo, issue):
             return
         notify.post(self.gh, repo, number, brain_hold.stall_ask(
             repo, number, int(pr["number"]), sha, (self.now - found.at) / 3600), notify.ASK)
