@@ -15,7 +15,10 @@ WORKFLOW = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "t
 class UnittestStep(unittest.TestCase):
     def test_unittest_timeout_cap_and_seven_day_measurement_are_documented(self):
         text = WORKFLOW.read_text()
-        self.assertEqual(text.count("timeout-minutes: 30"), 2)
+        self.assertEqual(text.count("timeout-minutes: 30"), 1)
+        self.assertEqual(text.count("timeout-minutes: 40"), 1)
+        macos = text[text.index("  unittest:"):text.index("  unittest-linux:")]
+        self.assertIn("timeout-minutes: 40", macos)
         self.assertIn("Seven-day incident sample (Oct 26-Nov 2)", text)
         self.assertIn("~17.6m", text)
         self.assertIn("~20m16s", text)
