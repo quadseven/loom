@@ -138,34 +138,46 @@ class RunnersTest(unittest.TestCase):
 
     # -- configuration -------------------------------------------------------
     def test_no_slot_is_a_runner_slot_by_default(self):
+        """{ "return_description": "A list of runner slot names." }"""
         self.assertEqual(runners.runner_slots({}), [])
         self.assertEqual(runners.runner_slots({"LOOM_RUNNER_SLOTS": "codex claude zen, free-kilo"}),
-                         ["claude", "zen", "free-kilo", "free-openrouter", "zai", "workersai",
+                         ["codex", "claude", "zen", "free-kilo",
+                          "free-openrouter", "zai", "workersai",
                           "opencode-go-1", "opencode-go-2", "opencode-go-3", "opencode-go-4",
                           "anthropic-2", "anthropic-3", "anthropic-4", "anthropic-5",
-                          "anthropic-6", "anthropic-7", "anthropic-8"])
+                          "anthropic-6", "anthropic-7", "anthropic-8",
+                          "codex-2", "codex-3", "codex-4", "codex-5",
+                          "codex-6", "codex-7", "codex-8"])
 
     def test_copilot_can_be_configured_as_a_runner_slot(self):
+        """{"LOOM_RUNNER_SLOTS": "copilot"}"""
         self.assertEqual(runners.runner_slots({"LOOM_RUNNER_SLOTS": "copilot"}),
                          ["copilot", "free-openrouter", "zai", "zen", "workersai", "opencode-go-1",
                           "opencode-go-2", "opencode-go-3", "opencode-go-4",
                           "anthropic-2", "anthropic-3", "anthropic-4", "anthropic-5",
-                          "anthropic-6", "anthropic-7", "anthropic-8"])
+                          "anthropic-6", "anthropic-7", "anthropic-8",
+                          "codex-2", "codex-3", "codex-4", "codex-5",
+                          "codex-6", "codex-7", "codex-8"])
 
     def test_a_station_with_runner_slots_also_runs_the_tracked_slots(self):
         # A plist changes only by reinstalling, which also replaces every
         # lane; a tracked slot deploys by merge, beside the Mac lane it will
         # replace (loom#2413).
+        """{    "Returns": null,    "Raises": null,    "Args": null}"""
         self.assertEqual(runners.runner_slots({"LOOM_RUNNER_SLOTS": "free-gemma"}),
                          ["free-gemma", "free-openrouter", "zai", "zen", "workersai", "opencode-go-1",
                           "opencode-go-2", "opencode-go-3", "opencode-go-4",
                           "anthropic-2", "anthropic-3", "anthropic-4", "anthropic-5",
-                          "anthropic-6", "anthropic-7", "anthropic-8"])
+                          "anthropic-6", "anthropic-7", "anthropic-8",
+                          "codex-2", "codex-3", "codex-4", "codex-5",
+                          "codex-6", "codex-7", "codex-8"])
 
     def test_the_base_anthropic_slot_can_be_selected_explicitly(self):
+        """{ "docstring": "Verify that the base anthropic slot can be selected explicitly.\n\nConfigures runner slots via the LOOM_RUNNER_SLOTS environment variable\nwith \"anthropic, free-gemma\". Asserts that the first two slots are\nthe specified values, that \"anthropic-2\" is included in the list,\nand that the final seven slots are the codex slots numbered 2 through 8." }"""
         slots = runners.runner_slots({"LOOM_RUNNER_SLOTS": "anthropic, free-gemma"})
         self.assertEqual(slots[:2], ["anthropic", "free-gemma"])
-        self.assertEqual(slots[-7:], ["anthropic-%d" % n for n in range(2, 9)])
+        self.assertIn("anthropic-2", slots)
+        self.assertEqual(slots[-7:], ["codex-%d" % n for n in range(2, 9)])
 
     def test_workersai_is_a_tracked_slot_with_its_account_parameter(self):
         settings = runners.lane_settings("workersai", {
