@@ -24,7 +24,7 @@ from __future__ import annotations
 import calendar
 import re
 import time
-from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from . import app as app_setup
 from . import factory
@@ -33,10 +33,14 @@ from .github import (AppToken, GitHub, GitHubError, Transport, openssl_sign, rea
 from .labels import base_lane
 
 # The fleet reviewer Apps whose verdict the fleet merge gate counts.
-FLEET_REVIEWERS = ("agent-meta-muse", "agent-openai-codex-luna", "agent-google-gemini",
-                   "agent-openai-dot", "agent-xai-grok")
+FLEET_REVIEWERS = ("agent-meta-muse", "agent-openai-codex", "agent-openai-codex-luna",
+                   "agent-google-gemini", "agent-openai-dot", "agent-xai-grok")
 DEFAULT_LANES = ("codex-2", "agy")
-DEFAULT_APPS = {"codex-2": "agent-openai-codex-luna", "agy": "agent-google-gemini"}
+DEFAULT_APPS = {"codex-2": "agent-openai-codex", "agy": "agent-google-gemini"}
+# A renamed App keeps its bot user, but its login follows the new slug. The
+# former login still names the same App until no open pull request or review
+# carries it (agent-openai-codex-luna became agent-openai-codex).
+FORMER_SLUGS = {"agent-openai-codex": ("agent-openai-codex-luna",)}
 EVERY = 900
 HOURS = 2.0
 PER_RUN = 6
@@ -123,6 +127,11 @@ class Config(NamedTuple):
 def bot(slug: str) -> str:
     """The login an App posts as."""
     return (slug + "[bot]").lower()
+
+
+def bots(slug: str) -> Set[str]:
+    """Every login the App `slug` has posted as: its own and any former one."""
+    return {bot(s) for s in (slug,) + FORMER_SLUGS.get(slug, ())}
 
 
 def model_ok(lane: str, model: str, config: Config) -> bool:

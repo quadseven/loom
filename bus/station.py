@@ -5068,11 +5068,11 @@ class Station:
         replaces that block on GitHub."""
         config = self.s.review_sweep
         author = rest_login(pr.get("user")).lower()
-        lanes = sorted(config.lanes, key=lambda x: review_sweep_mod.bot(config.app(x) or x)
-                       not in blockers)
+        lanes = sorted(config.lanes, key=lambda x: not review_sweep_mod.bots(config.app(x) or x)
+                       & set(blockers))
         for lane in lanes:
             slug = config.app(lane)
-            if not slug or author == review_sweep_mod.bot(slug):
+            if not slug or author in review_sweep_mod.bots(slug):
                 continue
             if not self._code_ready(lane) or self._verify_lane_held(lane) or not self._heartbeat_ok(lane):
                 continue

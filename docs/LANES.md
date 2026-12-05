@@ -2823,8 +2823,8 @@ App wrote.
 | `LOOM_REVIEW_SWEEP_PER_RUN` | 6 | Review briefs a sweep dispatches at most. |
 | `LOOM_REVIEW_SWEEP_RETRY` | 14400 | Seconds before a head with no verdict is dispatched again. |
 | `LOOM_REVIEW_LANES` | `codex-2 agy` | Review lanes, in order of preference. |
-| `LOOM_REVIEW_APPS` | `codex-2=agent-openai-codex-luna agy=agent-google-gemini` | The reviewer App that posts each lane's verdict. |
-| `LOOM_FLEET_REVIEWERS` | `agent-meta-muse agent-openai-codex-luna agent-google-gemini agent-openai-dot agent-xai-grok` | The Apps whose verdict counts as independent. |
+| `LOOM_REVIEW_APPS` | `codex-2=agent-openai-codex agy=agent-google-gemini` | The reviewer App that posts each lane's verdict. |
+| `LOOM_FLEET_REVIEWERS` | `agent-meta-muse agent-openai-codex agent-openai-codex-luna agent-google-gemini agent-openai-dot agent-xai-grok` | The Apps whose verdict counts as independent. The Codex App's former login (`agent-openai-codex-luna`, before its rename) stays until no open record carries it. |
 
 ## opencode/ - volume
 
