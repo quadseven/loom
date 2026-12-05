@@ -3141,11 +3141,13 @@ class Factory:
             return False
         number = int(issue["number"])
         names = ", ".join("`%s`" % n for n in stalled)
-        self.human(self.gh, repo, number,
-                   "Kind: decision\n%d fix rounds in a row made no change for the failing %s "
-                   "%s, so another round would do the same. Decide whether the check is stale "
-                   "or what the lane should change." % (NO_CHANGE_LIMIT, "check" if len(stalled) == 1
-                                                         else "checks", names))
+        posted = self.human(self.gh, repo, number,
+                            "Kind: decision\n%d fix rounds in a row made no change for the failing %s "
+                            "%s, so another round would do the same. Decide whether the check is stale "
+                            "or what the lane should change." % (NO_CHANGE_LIMIT, "check" if len(stalled) == 1
+                                                                  else "checks", names))
+        if posted is False:
+            return True
         self.actions += 1
         _say("%s#%d has gone to a person: no change for %s" % (repo, number, names))
         return True
@@ -4233,9 +4235,11 @@ class Factory:
         self._record_conflict_recovery(repo, number, issue, handoff, stale, retry_marker)
 
     def _prepare_conflict_ticket(self, repo: str, issue: Dict[str, Any],
-                                 labels: Sequence[str], handoff: bool,
+                                 current_labels: Sequence[str], handoff: bool,
                                  stale: bool) -> Optional[str]:
         """Move an aged ticket to a free lane and clear its prior model pin."""
+        if labels.BUILD_WAIT_LABELS.intersection(current_labels):
+            return None
         original_body = str(issue.get("body") or "")
         if not handoff and not stale:
             return original_body
@@ -4243,7 +4247,7 @@ class Factory:
                                allow_remote=False)
         if lane is None:
             return None
-        kept = [label for label in labels
+        kept = [label for label in current_labels
                 if label != HANDOFF_LABEL and not label.startswith("lane:")
                 and label not in ("loom:queued", "loom:briefed", "loom:failed", "loom:pr")]
         body = without_model(original_body)
@@ -4509,7 +4513,7 @@ class Factory:
                          (repo, number, type(err).__name__))
                     continue
             elif answer.is_hold(found) and answer.held_pr(_last_ask(comments)) is not None:
-                if not needs_human(_labels(issue)):
+                if not needs_human(_labels(issue)) and not self._person_hold_settled(repo, issue):
                     self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
                                  {"labels": [NEEDS_HUMAN]})
                 _say("%s#%d: the operator %s answered hold; it keeps waiting on a person"
@@ -4553,9 +4557,18 @@ class Factory:
         if not any(str(c.get("body") or "").startswith(marker) for c in comments):
             notify.post(self.gh, repo, int(issue['number']), marker + "\nSend back was not applied: " +
                         reason + ". Review the current pull request and answer again.", notify.RECORD)
-        if not needs_human(_labels(issue)):
+        if not needs_human(_labels(issue)) and not self._person_hold_settled(repo, issue):
             self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, int(issue['number'])),
                          {"labels": [NEEDS_HUMAN]})
+
+    def _person_hold_settled(self, repo: str, issue: Dict[str, Any]) -> bool:
+        """Keep an unreadable settlement from aborting a factory pass."""
+        try:
+            return brief_check.person_hold_settled(self.gh, repo, issue, sorted(self.trusted))
+        except (GitHubError, OSError):
+            _say("could not read the settled person hold for %s#%s; treating it as unsettled"
+                 % (repo, issue.get("number", "?")))
+            return False
 
     def _file_criterion_follow_up(self, repo: str, number: int,
                                   issue: Dict[str, Any], full: Dict[str, Any]) -> None:
@@ -5764,8 +5777,11 @@ class Factory:
             key = "%s#%s" % (repo, issue["number"])
             if key in self.held or key in self.cap_held:
                 continue
-            if labels.no_lane_runs(_labels(issue)):
+            names = _labels(issue)
+            if labels.no_lane_runs(names):
                 continue  # no lane may run it, so its slot is free
+            if _state(issue) != "running" and labels.BUILD_WAIT_LABELS.intersection(names):
+                continue
             if (_state(issue) in ("briefed", "running")
                     or (_state(issue) == "queued" and _lane(issue) in REMOTE_LANES
                         and self._takes_work(_lane(issue)))):
@@ -5850,7 +5866,7 @@ class Factory:
     def _assign_queued_ticket(self, repo: str, issue: Dict[str, Any]) -> str:
         """Give one queued ticket a lane: "" when it got one, else why it waits."""
         ref = "%s#%s" % (repo, issue["number"])
-        if labels.RUN_OUTCOME_HOLDS.intersection(_labels(issue)):
+        if (labels.RUN_OUTCOME_HOLDS | labels.BUILD_WAIT_LABELS).intersection(_labels(issue)):
             return "%s is held" % ref
         if brain.has_open_rewrite(self.gh, repo, issue, sorted(self.trusted)):
             return "%s has an open rewrite ticket" % ref
@@ -6242,7 +6258,8 @@ class Factory:
         if needs_human(_labels(issue)):
             return True
         try:
-            self.human(self.gh, repo, int(issue["number"]), operator_hold.host_only_ask(criteria))
+            if self.human(self.gh, repo, int(issue["number"]), operator_hold.host_only_ask(criteria)) is False:
+                return True
         except ValueError as err:
             # The ask was refused (its quoted criteria, say); the ticket still
             # gets no lane, and the log says why it waits with no ask.
@@ -6567,6 +6584,8 @@ class Factory:
                 counts[found.kind] += 1
                 names = _labels(issue)
                 triage = labels.in_triage(names)
+                if labels.BUILD_WAIT_LABELS.intersection(names):
+                    continue
                 if triage and labels.waiting_on_person(names):
                     continue
                 if found.kind == brain_hold.LOOM:
@@ -6616,6 +6635,8 @@ class Factory:
         if (issue.get("state") != "open" or not required.issubset(names)
                 or "loom:ticket" in names or labels.waiting_on_person(names)
                 or any(name.startswith("blocked:") for name in names)):
+            return
+        if self._person_hold_settled(repo, issue):
             return
         comments = brain.trusted_comments(self.gh.paginate("/repos/%s/issues/%d/comments" % (repo, number)),
                                            sorted(status.logins(self.gh, self.trusted)))
@@ -6689,9 +6710,11 @@ class Factory:
         key = brain_hold.STALL_MARKER % sha
         if not sha or any(key in str(c.get("body") or "") for c in self._comments(repo, number)):
             return
+        if self._person_hold_settled(repo, issue):
+            return
         notify.post(self.gh, repo, number, brain_hold.stall_ask(
             repo, number, int(pr["number"]), sha, (self.now - found.at) / 3600), notify.ASK)
-        if "loom:human" not in _labels(issue):
+        if not needs_human(_labels(issue)):
             self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
                          {"labels": ["loom:human"]})
         self.actions += 1
@@ -6817,13 +6840,17 @@ class Factory:
                  "running": self.running, "merged": self.settle_merged,
                  "shipped": self.settle_merged, "verified": self.settle_merged}
         for issue in list(tickets.values()):
-            step = steps.get(_state(issue))
+            state = _state(issue)
+            step = steps.get(state)
             if self.actions >= MAX_ACTIONS:
                 return
-            if HANDOFF_LABEL in _labels(issue) and _state(issue) in (
+            names = _labels(issue)
+            if state in ("briefed", "running", "failed") and labels.BUILD_WAIT_LABELS.intersection(names):
+                continue
+            if HANDOFF_LABEL in names and state in (
                     "queued", "briefed", "running", "failed"):
                 continue  # the second operator's session has it (docs/BRAIN.md)
-            if person_claim(issue) and _state(issue) in ("briefed", "failed"):
+            if person_claim(issue) and state in ("briefed", "failed"):
                 # A person claimed it (loom#2003): no rung move, no stall
                 # move, no runaway hold on work no lane will take.
                 continue

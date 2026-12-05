@@ -113,6 +113,14 @@ class RemoteLaneTests(unittest.TestCase):
         self.assertEqual(labels(gh)[-1], "loom:running")
         self.assertIsNone(lane.claim(gh, ["example/project"], now=1001))
 
+    def test_wait_labels_keep_a_reserved_ticket_out_of_a_remote_lane(self):
+        for wait in ("blocked", "awaiting-live-check"):
+            with self.subTest(wait=wait):
+                gh = FakeGitHub()
+                gh.issues[4]["labels"].append({"name": wait})
+                self.assertIsNone(lane.claim(gh, ["example/project"], now=1000))
+                self.assertNotIn("loom:running", labels(gh))
+
     def test_a_merged_refs_pull_from_another_branch_settles_the_queued_ticket(self):
         gh = FakeGitHub()
         gh.closed = [dict(self.merged("Refs #4"), base={"ref": "main"})]

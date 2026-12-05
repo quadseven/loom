@@ -23,13 +23,11 @@ Before the station hands a ticket to a lane (`check`), it reads:
   the ticket to a verify run. A body edit after a cited merge makes that
   merge context. A stale ticket goes back to the queue with `needs-brain`
   and a note naming the evidence. Earlier person asks still settle the
-  evidence they named. A verified person removal of a fingerprinted ask
-  label also settles all stale evidence for that same body.
-  A recorded decision by a configured person beside blocked
-  or awaiting-live-check, or a non-person Blocked on section beside those
-  labels, keeps waiting work held before stale-evidence reads. A stale event
-  wait without the label gets blocked once. This neither approves a build
-  nor clears an existing hold. A Decision alone can be a decision to build.
+  evidence they named. A verified operator removal settles all stale
+  evidence for the same body. A fingerprint ties an older ask to its
+  body, and the last body edit dates removals of unfingerprinted asks.
+  The station skips this check for blocked tickets and tickets awaiting a
+  live check. A stale event wait without a label gets blocked once.
 - health: a ticket health intake filed (its health marker), or one whose Why
   names a health finding or the health endpoint, gets no lane until its body
   names the cause, on a `Cause:` line or under `## Cause`. A cause, or a
@@ -82,7 +80,7 @@ from functools import cache
 from typing import Any, Callable, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 from urllib.parse import quote
 
-from . import answer, criteria_gate, decision_claim, proof, status, tickets
+from . import answer, criteria_gate, decision_claim, labels, proof, status, tickets
 from .github_lite import GitHubError
 
 STALE = "stale"
@@ -95,7 +93,6 @@ AREA_PREFIX = "area:"
 
 ASK_MARKER_RE = re.compile(r"<!-- loom:stale-brief (\S+) -->")
 BODY_MARKER_RE = re.compile(r"<!-- loom:stale-body ([0-9a-f]{64}) -->")
-PERSON_ASK_LABELS = {"loom:human", "needs:human", "needs-operator"}
 # An evidence key the marker carries as it is: a word and a number or hex
 # stamp, which holds no repository reference. Any other key (a pull
 # request key names its repo) is written as a hash of itself, because the
@@ -665,19 +662,20 @@ def asked(comments: Iterable[Mapping[str, Any]], trusted: Iterable[str]) -> set:
 
 def _matching_ask_stamp(issue: Mapping[str, Any],
                         comments: Sequence[Mapping[str, Any]],
-                        trusted: Sequence[str]) -> float:
-    """Return the latest ask timestamp only when its body fingerprint matches."""
+                        trusted: Sequence[str]) -> Optional[float]:
+    """Latest ask time for a match, zero for a mismatch, None without a fingerprint."""
     allowed = {x.lower() for x in trusted}
     asks = [c for c in comments if _login(c).lower() in allowed
             and ASK_MARKER_RE.search(str(c.get("body") or ""))]
     if not asks:
-        return 0.0
+        return None
     latest = max(asks, key=lambda c: (_ts(c.get("created_at")), int(c.get("id") or 0)))
+    fingerprints = BODY_MARKER_RE.findall(str(latest.get("body") or ""))
+    if not fingerprints:
+        return None
     stamp = max(_ts(latest.get("created_at")), _ts(latest.get("updated_at")))
     digest = hashlib.sha256(str(issue.get("body") or "").encode("utf-8")).hexdigest()
-    if stamp <= 0 or digest not in BODY_MARKER_RE.findall(str(latest.get("body") or "")):
-        return 0.0
-    return stamp
+    return stamp if digest in fingerprints else 0.0
 
 
 def _latest_ask_label_change(gh: Any, repo: str,
@@ -686,34 +684,27 @@ def _latest_ask_label_change(gh: Any, repo: str,
     events = gh.paginate("/repos/%s/issues/%d/events" % (repo, int(issue["number"])))
     changes = [e for e in events if isinstance(e, dict)
                and e.get("event") in {"labeled", "unlabeled"}
-               and (e.get("label") or {}).get("name") in PERSON_ASK_LABELS]
+               and (e.get("label") or {}).get("name") in labels.HUMAN_LABELS]
     if not changes:
         return {}
     last = max(changes, key=lambda e: (_ts(e.get("created_at")), int(e.get("id") or 0)))
     return last
 
 
-def settled_body(gh: Any, repo: str, issue: Mapping[str, Any],
-                 comments: Sequence[Mapping[str, Any]], trusted: Sequence[str]) -> bool:
-    """A verified person removed the latest ask for exactly this body.
-
-    Legacy asks have no fingerprint and cannot establish a body-wide waiver.
-    This suppresses stale evidence only, never another kind of build hold.
-    """
-    names = {x.get("name") if isinstance(x, dict) else x
-             for x in issue.get("labels", [])}
-    if names & PERSON_ASK_LABELS:
-        return False
-    stamp = _matching_ask_stamp(issue, comments, trusted)
-    if stamp <= 0:
-        return False
+def _operator_removal_at(gh: Any, repo: str, issue: Mapping[str, Any],
+                         trusted: Sequence[str]) -> float:
+    """Time a configured person removed the most recent ask, or zero."""
+    names = [x.get("name") if isinstance(x, dict) else x for x in issue.get("labels") or []]
+    people = decision_claim.person_logins(trusted, answer.operators(trusted=trusted))
+    if labels.needs_human(names) or not people:
+        return 0.0
     last = _latest_ask_label_change(gh, repo, issue)
     actor = last.get("actor") or {}
-    if (last.get("event") != "unlabeled" or _ts(last.get("created_at")) <= stamp
-            or decision_claim.is_bot(actor)
-            or str(actor.get("login") or "").lower() not in decision_claim.person_logins(trusted)):
-        return False
-    return str(actor.get("login") or "").lower() != decision_claim.client_login(gh).lower()
+    login = str(actor.get("login") or "").lower()
+    if (last.get("event") == "unlabeled" and login in people and not decision_claim.is_bot(actor)
+            and login != decision_claim.client_login(gh).lower()):
+        return _ts(last.get("created_at"))
+    return 0.0
 
 
 def operator_done(comments: Sequence[Mapping[str, Any]], operator: str) -> Optional[Verdict]:
@@ -964,37 +955,25 @@ def _ask_blocker_text(body: str) -> str:
     return "\n".join(found).strip()
 
 
-def _non_person_event_wait(blocked: str) -> bool:
-    """Only a stated event wait, not no blocker or an issue dependency."""
+PERSON_BLOCKER_RE = re.compile(r"(?<![\w.-])@[A-Za-z0-9][\w-]*|\bneeds:[A-Za-z0-9][\w-]*")
+
+
+def _non_person_blocker(blocked: str) -> bool:
+    """Whether a blocker states a wait and names no person."""
     plain = blocked.strip().strip("-* \t.").lower()
-    if (not re.search(r"\w", plain)
-            or plain in {"n/a", "nothing", "tbd", "todo", "unknown", "to be determined"}
-            or re.match(r"(?:none|no blockers|nothing blocks|not blocked)\b", plain)):
+    return (not PERSON_BLOCKER_RE.search(blocked) and bool(re.search(r"\w", plain))
+            and plain not in {"n/a", "nothing", "tbd", "todo", "unknown", "to be determined"}
+            and not re.match(r"(?:none|no blockers|nothing blocks|not blocked)\b", plain))
+
+
+def non_person_event_wait(issue: Mapping[str, Any]) -> bool:
+    """Whether the current brief states an event wait without a person or issue."""
+    blocked = _ask_blocker_text(_visible_ask_body(str(issue.get("body") or "")))
+    if not _non_person_blocker(blocked):
         return False
     if SAME_REPO_REF_RE.search(blocked) or REF_RE.search(blocked):
         return False
     return not re.search(r"https://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d+", blocked)
-
-
-def settled_brief_wait(issue: Mapping[str, Any], trusted: Sequence[str], *,
-                       stale: bool = False) -> bool:
-    """Recognize an explicit non-person wait without any remote evidence reads.
-
-    Before evidence reads, both branches require a visible wait label. After
-    a stale verdict, a non-person event wait may gain that label. A Decision
-    alone may authorize a build and always requires the existing wait label.
-    Person blockers and issue dependencies keep their existing evaluation.
-    This clears no hold and authorizes no build.
-    """
-    body = _visible_ask_body(str(issue.get("body") or ""))
-    blocked = _ask_blocker_text(body)
-    if re.search(r"(?<![\w.-])@[A-Za-z0-9][\w-]*|\bneeds:[A-Za-z0-9][\w-]*", blocked):
-        return False
-    names = {str(n.get("name") if isinstance(n, dict) else n)
-             for n in issue.get("labels") or []}
-    labelled = bool(names & {"blocked", "awaiting-live-check"})
-    return ((labelled or stale) and _non_person_event_wait(blocked)
-            or labelled and _recorded_ask_decision(body, trusted))
 
 
 def _body_edited_at(gh: Any, repo: str, number: int) -> float:
@@ -1008,6 +987,16 @@ def _body_edited_at(gh: Any, repo: str, number: int) -> float:
     if item is None:
         raise GitHubError("graphql returned no issue %s#%d" % (repo, number))
     return _ts(item["lastEditedAt"])
+
+
+def person_hold_settled(gh: Any, repo: str, issue: Mapping[str, Any],
+                        trusted: Sequence[str]) -> bool:
+    """Whether the body's decision, blocker or label history settles a person hold."""
+    body = _visible_ask_body(str(issue.get("body") or ""))
+    if _recorded_ask_decision(body, trusted) or _non_person_blocker(_ask_blocker_text(body)):
+        return True
+    removed = _operator_removal_at(gh, repo, issue, trusted)
+    return bool(removed and _body_edited_at(gh, repo, int(issue["number"])) <= removed)
 
 
 def check(gh: Any, repo: str, issue: Mapping[str, Any], comments: Sequence[Mapping[str, Any]],
@@ -1051,11 +1040,18 @@ def check(gh: Any, repo: str, issue: Mapping[str, Any], comments: Sequence[Mappi
              lambda: merged_linked(gh, repo, issue, comments, trusted, edited_after),
              lambda: already_built(gh, repo, body, branch))
     try:
-        if settled_body(gh, repo, issue, comments, trusted):
-            return split if split is not None else criteria
+        stamp = _matching_ask_stamp(issue, comments, trusted)
+        if stamp:
+            removed = _operator_removal_at(gh, repo, issue, trusted)
+            if removed > stamp and edited_at() <= removed:
+                return split if split is not None else criteria
         for read in reads:
             found = read()
             if found is not None and not was_asked(found.key, done):
+                if stamp is None:
+                    removed = _operator_removal_at(gh, repo, issue, trusted)
+                    if removed and edited_at() <= removed:
+                        break
                 return found
     except (GitHubError, ValueError, KeyError, TypeError) as err:
         raise Unread(str(err)) from err

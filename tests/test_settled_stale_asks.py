@@ -106,7 +106,7 @@ class SettledStaleAsks(unittest.TestCase):
         for extra in ("## Blocked on\n", "## Decision (upstream, 2026-10-26)\nKeep it.\n",
                       "## Decision (operator %s, 2026-10-26)\n" % OPERATOR):
             with self.subTest(extra=extra):
-                _, fake = self.check(extra, labels=("loom:ticket", "blocked"))
+                _, fake = self.check(extra)
                 self.assertTrue(any(body == {"labels": ["needs-brain"]}
                                     for _, _, body in fake.writes))
 
@@ -119,7 +119,7 @@ class SettledStaleAsks(unittest.TestCase):
                       "## Original issue\n" + decision,
                       "> ## Blocked on\n> The next scheduled event.\n"):
             with self.subTest(extra=extra):
-                _, fake = self.check(extra, labels=("loom:ticket", "blocked"))
+                _, fake = self.check(extra)
                 self.assertTrue(any(body == {"labels": ["needs-brain"]}
                                     for _, _, body in fake.writes))
 
