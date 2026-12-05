@@ -93,6 +93,15 @@ class _Database:
     def errors(self) -> Tuple[type, ...]:
         return (self.dbapi.Error, OSError)
 
+    def close(self) -> None:
+        """Close the connection now, if one is open. A later call opens a
+        fresh one. A lease keeper that runs for one pass closes its own cell
+        here so a long-lived process does not hold a connection per pass."""
+        if self._conn is not None:
+            with contextlib.suppress(Exception):
+                self._conn.close()
+            self._conn = None
+
     def run(self, work: Any) -> Any:
         try:
             if self._conn is None:
@@ -180,6 +189,10 @@ class PostgresCell:
 
     def __init__(self, dbapi: Any) -> None:
         self.db = _Database(dbapi)
+
+    def close(self) -> None:
+        """Close the cell's connection, if it opened one."""
+        self.db.close()
 
     def _run(self, work: Any) -> Any:
         try:

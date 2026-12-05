@@ -179,12 +179,15 @@ class KeeperTest(LeaseTestCase):
         self.assertTrue(keeper.beat())        # reachable again: the lease holds
         self.assertEqual(self.cell().read().epoch, 1)
 
-    def test_stop_ends_the_thread(self):
+    def test_stop_ends_the_thread_and_closes_its_cell(self):
         alpha = self.lease("alpha")
         alpha.acquire()
-        keeper = station_lease.Keeper(alpha, self.cell()).start()
-        keeper.stop()
+        keeper = station_lease.Keeper(alpha, self.cell())
+        with mock.patch.object(keeper.lease.cell, "close") as close:
+            keeper.start()
+            keeper.stop()
         self.assertFalse(keeper._thread.is_alive())
+        close.assert_called_once_with()
 
 
 class RecordingStore(state_store.StateStore):

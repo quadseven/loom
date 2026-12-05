@@ -67,6 +67,9 @@ class FileCell:
     def now(self) -> float:
         return self.clock()
 
+    def close(self) -> None:
+        """Nothing to release: the file cell opens a guard per call."""
+
     def _locked_read(self) -> Optional[Record]:
         try:
             with open(self.path, encoding="utf-8") as fh:
@@ -240,9 +243,11 @@ class Keeper:
                 return
 
     def stop(self) -> None:
-        """Stop beating and wait for the thread to leave."""
+        """Stop beating, wait for the thread to leave, and close the cell so
+        the keeper's own connection does not outlive the pass."""
         self._stopped.set()
         self._thread.join()
+        self.lease.cell.close()
 
 
 def _cell(env: Mapping[str, str], home: str) -> Any:
