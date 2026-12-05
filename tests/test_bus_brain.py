@@ -5632,7 +5632,7 @@ class HumanAndRefsTests(unittest.TestCase):
         self.assertEqual(fake.calls[3][2], {"labels": ["needs:human"]})
 
     def test_an_unreadable_person_hold_keeps_the_human_ask(self):
-        fake = Fake(reply(200, item(6)))
+        fake = Fake(reply(200, item(6)), reply(201, {}), reply(200, {}))
         with unittest.mock.patch.object(brain.brief_check, "person_hold_settled",
                                         side_effect=OSError("unavailable")):
             brain.human(GitHub("t", transport=fake), REPO, 6,
