@@ -89,6 +89,9 @@ class CodexLaneHomeTest(unittest.TestCase):
             "HOME": str(self.operator_home),
             "AGENT_HOME": str(self.agent_home),
             "FAKE_CODEX_SEEN": str(self.seen),
+            # A brain run's full access is allowed only in a cluster pod
+            # (see #3901); the tests below run it as the pod does.
+            "KUBERNETES_SERVICE_HOST": "192.0.2.1",
         }
         env.update(extra_env)
         result = subprocess.run(
@@ -161,6 +164,15 @@ class CodexLaneHomeTest(unittest.TestCase):
         self.assertNotEqual(seen.get("codex_home"), str(self.lane_codex_home))
         self.assertIn("--sandbox danger-full-access", seen["args"])
         self.assertFalse(self.lane_codex_home.exists())
+
+    def test_a_brain_run_is_refused_outside_the_cluster_pod(self):
+        # The full access a brain needs would read the operator's home on a
+        # desktop, where no sandbox flag hides the credentials and the CLI
+        # login: outside the pod the run is refused and Codex never starts
+        # (see #3901).
+        err = self.run_agent_cli("brain", expect=2, KUBERNETES_SERVICE_HOST="")
+        self.assertIn("#3901", err)
+        self.assertFalse(self.seen.exists(), "Codex started outside the cluster pod")
 
 
 if __name__ == "__main__":
