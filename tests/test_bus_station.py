@@ -14262,6 +14262,48 @@ class TranscriptUploadTest(Base):
         self.assertFalse(os.path.exists(
             os.path.join(self.home, "state", "station", "transcripts.json")))
 
+    def test_a_non_codex_run_is_spooled_without_dashboard_network_or_token(self):
+        self.settings.transcript_url = ""
+        self.settings.transcript_token_ssm = ""
+        self.settings.transcript_spool_dir = os.path.join(self.home, "state", "transcript-spool")
+        self.go()
+        self.finish("S1", lane="spark")
+        self.go()
+        pending = list(Path(self.settings.transcript_spool_dir, "pending").glob("*.json"))
+        self.assertEqual(len(pending), 1)
+        body = json.loads(pending[0].read_text())
+        self.assertEqual((body["ticket"], body["slot"], body["outcome"]),
+                         (self.ref("S1"), "spark", "done"))
+        self.assertEqual(self.ledger()["spark/S1"], "spooled")
+        self.assertEqual((self.sent, self.reads), ([], 0))
+        self.go()
+        self.assertEqual(len(list(Path(self.settings.transcript_spool_dir, "pending").glob("*.json"))), 1)
+
+    def test_a_full_spool_retries_and_keeps_the_lane_log(self):
+        self.settings.transcript_url = ""
+        self.settings.transcript_spool_dir = os.path.join(self.home, "state", "transcript-spool")
+        self.go()
+        self.finish("S2", lane="spark")
+        with mock.patch.object(station.transcripts, "spool_body", side_effect=OSError("full")):
+            out = self.go()
+        self.assertIn("could not spool the transcript of spark/S2 (OSError)", out)
+        self.assertNotIn("spark/S2", self.ledger())
+        st = station.Station(GitHub("token", transport=self.fake), self.settings)
+        self.assertIn("spark/S2", st._logs_kept()[1])
+        self.go()
+        self.assertEqual(self.ledger()["spark/S2"], "spooled")
+
+    def test_enabling_spool_with_an_existing_ledger_does_not_backfill_old_runs(self):
+        self.settings.transcript_url = ""
+        self.settings.transcript_spool_dir = os.path.join(self.home, "state", "transcript-spool")
+        self.finish("OLD", lane="spark")
+        log = os.path.join(self.home, "logs", "spark", "OLD.log")
+        os.utime(log, (1_700_000_000, 1_700_000_000))
+        self.write(os.path.join(self.home, "state", "station", "transcripts.json"), "{}")
+        self.go()
+        self.assertEqual(self.ledger()["spark/OLD"], "old")
+        self.assertEqual(list(Path(self.settings.transcript_spool_dir, "pending").glob("*.json")), [])
+
     def test_a_failed_ssm_token_read_logs_its_safe_reason(self):
         # loom#2692: logged by type alone, the cause stayed unknown for days.
         from bus import github
@@ -14351,8 +14393,10 @@ class TranscriptUploadTest(Base):
 
     def test_settings_come_from_the_environment(self):
         s = station.Settings.from_env({"LOOM_TRANSCRIPT_URL": " %s " % UPLOAD_URL,
-                                       "LOOM_TRANSCRIPT_TOKEN_SSM": " /x/token "})
+                                       "LOOM_TRANSCRIPT_TOKEN_SSM": " /x/token ",
+                                       "LOOM_TRANSCRIPT_SPOOL_DIR": " /example/spool "})
         self.assertEqual((s.transcript_url, s.transcript_token_ssm), (UPLOAD_URL, "/x/token"))
+        self.assertEqual(s.transcript_spool_dir, "/example/spool")
 
     def test_install_passes_both_settings_to_the_station(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
