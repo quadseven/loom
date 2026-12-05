@@ -22,7 +22,7 @@ from tests.test_bus import REPO, FakeGit, stamp  # noqa: E402
 
 NOW = datetime(2030, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
 MUSE = "agent-meta-muse[bot]"
-CODEX = "agent-openai-codex-luna[bot]"
+CODEX = "agent-openai-codex[bot]"
 ENV = {"LOOM_BRIEF_AUTHORS": "operator loom-brain[bot]",
        "LOOM_TRUSTED_BRIEFERS": "%s %s" % (MUSE, CODEX)}
 
