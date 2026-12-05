@@ -10,7 +10,9 @@
 # or as the brain does ($2 = brain). A lane run edits one tree: codex is
 # sandboxed to it with no network, and claude asks for nothing it cannot
 # answer in print mode. A brain tick reads and writes GitHub and works from
-# its own checkout, so its agent gets the network and skips every prompt.
+# its own checkout, so its agent gets the network and skips every prompt, and
+# it runs only in the cluster pod: full access on a desktop would read the
+# operator's home too (see #3901).
 # Neither reads the keychain: both CLIs keep their sign-in in a file.
 # A codex lane run has no network, so uv could not fetch the packages a test
 # needs and the run failed on a DNS error (loom#1665). When the runner names
@@ -126,6 +128,19 @@ agent_cli() {
       none|minimal|low|medium|high|xhigh|max) effort=(-c "model_reasoning_effort=\"$LOOM_CODEX_EFFORT\"") ;;
       *) echo "LOOM_CODEX_EFFORT must be none, minimal, low, medium, high, xhigh or max" >&2; return 2 ;;
     esac
+  fi
+  # A brain run (below) starts its agent with full access: Codex with
+  # danger-full-access, Claude with bypassPermissions. It reads and writes
+  # GitHub from its own checkout, and on a desktop it would read the
+  # operator's home as well, where no sandbox flag hides the cloud
+  # credentials and the CLI login (see #3901). The fleet runs the brain in a
+  # cluster pod that carries only the lane role, so outside a pod a brain run
+  # is refused instead of started. The repo already takes
+  # KUBERNETES_SERVICE_HOST as the marker of a run in the pod
+  # (lanes/agent_sandbox.sh, docs/LANES.md).
+  if [ "$2" = brain ] && [ -z "${KUBERNETES_SERVICE_HOST:-}" ]; then
+    echo "refusing a brain run outside the cluster pod: its agent needs full access (see #3901)" >&2
+    return 2
   fi
   [ "$1:$2" = codex:lane ] && [ -n "${AGENT_LAST_MESSAGE:-}" ] && last=(--output-last-message "$AGENT_LAST_MESSAGE")
   if [ "$1:$2" = codex:lane ] && [ -n "${AGENT_UV_DIR:-}" ]; then
