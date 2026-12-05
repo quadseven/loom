@@ -2,11 +2,12 @@
 
 The station used to hold a file lock on one host, so a second station could
 never run safely and a sleeping host stopped everything. A lease is held by a
-named station for a time (the TTL) and renewed while it works. A station that
-misses its renewals loses the lease to a peer, and each takeover raises the
-epoch. The epoch is the fencing token: a station that was asleep and wakes
-holding an old epoch fails its renewal and its state writes (LeaseLost), so it
-cannot overwrite what the new holder owns.
+named station for a time (the TTL) and renewed while it works, by a state
+write or by the keeper thread that beats through a pass's long silent steps
+(loom#3624). A station that misses its renewals loses the lease to a peer,
+and each takeover raises the epoch. The epoch is the fencing token: a station
+that was asleep and wakes holding an old epoch fails its renewal and its
+state writes (LeaseLost), so it cannot overwrite what the new holder owns.
 
 The lease sits in one cell that supports a compare-and-set on the epoch. The
 file cell here keeps it in a JSON file under a short lock; a database cell
@@ -29,6 +30,7 @@ import json
 import os
 import re
 import socket
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional
@@ -180,6 +182,79 @@ class FencedStore(state_store.StateStore):
         self.inner.write_json(path, data)
 
 
+class Keeper:
+    """Renews the lease for a whole pass, on a cell of its own (loom#3624).
+
+    A pass may run `LOOM_PASS_DEADLINE` seconds (an hour by default) with no
+    state write, while the lease lives `LOOM_STATION_LEASE_TTL` seconds (180)
+    and a write is what renews it, so a standby's acquire() found the lease
+    expired and took it over in the middle of a healthy pass. The keeper
+    renews every third of the TTL for as long as the pass runs, on a cell of
+    its own -- a second database connection, never the pass's -- so a long
+    step and the heartbeat never share one. A renewal that finds a peer
+    holding the lease stops the keeper: the pass's next write or check
+    raises LeaseLost and stops there, exactly as it does without a keeper.
+    A renewal that only cannot reach the store beats again next time. The
+    stale-holder write fence is untouched.
+    """
+
+    def __init__(self, lease: StationLease, cell: Any) -> None:
+        # Its own StationLease on its own cell, carrying the epoch the pass
+        # acquired: two connections to one row, both this holder's.
+        self.lease = StationLease(cell, lease.holder, lease.ttl)
+        self.lease.epoch = lease.epoch
+        self._stopped = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="station-lease-keeper",
+                                        daemon=True)
+
+    def start(self) -> "Keeper":
+        """Start beating; returns the keeper."""
+        self._thread.start()
+        return self
+
+    @classmethod
+    def begin(cls, env: Mapping[str, str], home: str, lease: StationLease) -> "Keeper":
+        """The running keeper for a pass that holds `lease`, on the cell `env`
+        asks for."""
+        return cls(lease, _cell(env, home)).start()
+
+    def beat(self) -> bool:
+        """One renewal. False only when a peer holds the lease now: the
+        keeper stops, and the pass's next write or check raises LeaseLost
+        there as it would without a keeper. A store that is merely
+        unreachable raises StateError, so the keeper beats again next time
+        and the lease survives a blip that a stop would hand to a standby."""
+        try:
+            self.lease.renew()
+            return True
+        except LeaseLost:
+            return False
+        except state_store.StateError:
+            # The store is unreachable, not taken: beat again next time, so a
+            # blip shorter than the TTL does not hand the lease away.
+            return True
+
+    def _run(self) -> None:
+        while not self._stopped.wait(self.lease.ttl / 3):
+            if not self.beat():
+                return
+
+    def stop(self) -> None:
+        """Stop beating and wait for the thread to leave."""
+        self._stopped.set()
+        self._thread.join()
+
+
+def _cell(env: Mapping[str, str], home: str) -> Any:
+    """The lease's cell for `env`: the database row on the shared backend,
+    the file under `home/state` otherwise. Each call makes a new cell, so a
+    second user of one row gets a second connection, never the first's."""
+    if state_store.backend_name(env) == "postgres":
+        from . import state_postgres
+        return state_postgres.PostgresCell(state_postgres.check_settings(env))
+    return FileCell(os.path.join(home, "state", "station.lease.json"))
+
+
 def select(env: Mapping[str, str], home: str, default_id: Optional[str] = None
            ) -> Optional[StationLease]:
     """The lease `env` asks for, or None when it is off (the default)."""
@@ -191,9 +266,4 @@ def select(env: Mapping[str, str], home: str, default_id: Optional[str] = None
     raw = (env.get("LOOM_STATION_LEASE_TTL") or str(DEFAULT_TTL)).strip()
     if not raw.isdigit() or int(raw) < 3:
         raise ValueError("LOOM_STATION_LEASE_TTL is a whole number of seconds, at least 3")
-    if state_store.backend_name(env) == "postgres":
-        from . import state_postgres
-        cell: Any = state_postgres.PostgresCell(state_postgres.check_settings(env))
-    else:
-        cell = FileCell(os.path.join(home, "state", "station.lease.json"))
-    return StationLease(cell, holder, int(raw))
+    return StationLease(_cell(env, home), holder, int(raw))
