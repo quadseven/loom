@@ -10139,9 +10139,7 @@ def _cmd_triage(gh: GitHub, args: argparse.Namespace) -> None:
 
 def _cmd_human(gh: GitHub, args: argparse.Namespace) -> None:
     repo, number = _ref(args.issue, "issue")
-    posted = human(gh, repo, number, _read(args.file), trusted=trusted_authors())
-    if not posted:
-        return
+    human(gh, repo, number, _read(args.file), trusted=trusted_authors())
 
 
 def _cmd_move(gh: GitHub, args: argparse.Namespace) -> None:
