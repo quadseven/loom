@@ -660,16 +660,22 @@ def asked(comments: Iterable[Mapping[str, Any]], trusted: Iterable[str]) -> set:
             for key in ASK_MARKER_RE.findall(str(c.get("body") or ""))}
 
 
+def _latest_ask_comment(comments: Sequence[Mapping[str, Any]],
+                        trusted: Sequence[str]) -> Optional[Mapping[str, Any]]:
+    """The newest trusted stale-brief ask, including a legacy ask without a fingerprint."""
+    allowed = {login.lower() for login in trusted}
+    asks = [comment for comment in comments if _login(comment).lower() in allowed
+            and ASK_MARKER_RE.search(str(comment.get("body") or ""))]
+    return max(asks, key=lambda c: (_ts(c.get("created_at")), int(c.get("id") or 0))) if asks else None
+
+
 def _matching_ask_stamp(issue: Mapping[str, Any],
                         comments: Sequence[Mapping[str, Any]],
                         trusted: Sequence[str]) -> Optional[float]:
     """Latest ask time for a match, zero for a mismatch, None without a fingerprint."""
-    allowed = {x.lower() for x in trusted}
-    asks = [c for c in comments if _login(c).lower() in allowed
-            and ASK_MARKER_RE.search(str(c.get("body") or ""))]
-    if not asks:
+    latest = _latest_ask_comment(comments, trusted)
+    if latest is None:
         return None
-    latest = max(asks, key=lambda c: (_ts(c.get("created_at")), int(c.get("id") or 0)))
     fingerprints = BODY_MARKER_RE.findall(str(latest.get("body") or ""))
     if not fingerprints:
         return None
@@ -1055,6 +1061,8 @@ def check(gh: Any, repo: str, issue: Mapping[str, Any], comments: Sequence[Mappi
              lambda: already_built(gh, repo, body, branch))
     try:
         stamp = _matching_ask_stamp(issue, comments, trusted)
+        latest_ask = _latest_ask_comment(comments, trusted)
+        ask_at = _ts(latest_ask.get("created_at")) if latest_ask is not None else 0.0
         if stamp:
             removed = _operator_removal_at(gh, repo, issue, trusted)
             if removed > stamp and edited_at() <= removed:
@@ -1062,9 +1070,9 @@ def check(gh: Any, repo: str, issue: Mapping[str, Any], comments: Sequence[Mappi
         for read in reads:
             found = read()
             if found is not None and not was_asked(found.key, done):
-                if stamp is None:
+                if stamp is None and ask_at:
                     removed = _operator_removal_at(gh, repo, issue, trusted)
-                    if removed and edited_at() <= removed:
+                    if removed > ask_at and edited_at() <= removed:
                         break
                 return found
     except (GitHubError, ValueError, KeyError, TypeError) as err:

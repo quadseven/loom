@@ -50,6 +50,31 @@ class SettledStaleAsks(unittest.TestCase):
         self.assertIn(("POST", "/repos/%s/issues/206/labels" % REPO,
                        {"labels": ["needs-brain"]}), fake.writes)
 
+    def test_an_old_removal_without_a_post_ask_removal_does_not_settle_new_stale_evidence(self):
+        issue = ticket()
+        ask = fixtures.comment(
+            fixtures.legacy_ask(fixtures.brief_check.Verdict(
+                fixtures.brief_check.STALE, "source-124", "source is still open")),
+            login=OPERATOR, ago=3600)
+        for comments in ([], [ask]):
+            with self.subTest(has_legacy_ask=bool(comments)):
+                fake = self.fixture.routes(issue)
+                fake.routes["/repos/%s/issues/124" % REPO] = {
+                    "number": 124, "state": "open"}
+                fake.routes["/repos/%s/issues/206/timeline" % REPO] = [
+                    fixtures.merged_reference(31, 1800)]
+                fake.routes["/repos/%s/issues/206/events" % REPO] = [
+                    fixtures.operator_removal(7200)]
+                fake.routes["/user"] = {"login": "loom-station[bot]"}
+                result = fixtures.brief_check.check(
+                    fixtures.GitHub("t", transport=fake), REPO, issue, comments,
+                    fixtures.TRUSTED, "main")
+                self.assertEqual(result.kind, fixtures.brief_check.STALE)
+                self.assertEqual(result.key, "pr-%s#31" % fixtures.OTHER)
+                event_read = any(path.startswith("/repos/%s/issues/206/events" % REPO)
+                                 for path in fake.reads)
+                self.assertEqual(event_read, bool(comments))
+
     def test_a_stated_wait_uses_no_remote_reads_or_repeated_run_logs(self):
         issue = ticket(body=STALE_REWRITE + "\n## Blocked on\nThe next scheduled event.\n",
                        labels=("loom:ticket", "blocked"))
