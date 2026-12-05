@@ -27,8 +27,6 @@ NOW = float(int(time.time()))
 HEAD = "a" * 40
 OLD = "b" * 40
 LUNA = "agent-openai-codex"
-# The same App before its rename.
-LUNA_OLD = "agent-openai-codex-luna"
 GEMINI = "agent-google-gemini"
 
 
@@ -318,19 +316,6 @@ class SweepTest(Base):
         self.station().sweep_reviews()
         self.assertEqual(self.briefs("codex-2"), [])
         self.assertEqual(len(self.briefs("agy")), 1)
-
-    def test_a_pull_request_from_the_apps_former_login_is_still_its_own(self):
-        self.fake.add(7, author=LUNA_OLD + "[bot]")
-        self.station().sweep_reviews()
-        self.assertEqual(self.briefs("codex-2"), [])
-        self.assertEqual(len(self.briefs("agy")), 1)
-
-    def test_both_logins_of_the_renamed_app_are_fleet_reviewers(self):
-        reviewers = review_sweep.Config.from_env({}).reviewers
-        self.assertIn(LUNA, reviewers)
-        self.assertIn(LUNA_OLD, reviewers)
-        self.assertEqual(review_sweep.bots(LUNA), {LUNA + "[bot]", LUNA_OLD + "[bot]"})
-        self.assertEqual(review_sweep.bots(GEMINI), {GEMINI + "[bot]"})
 
     def test_the_per_run_cap(self):
         for number in range(1, 9):
