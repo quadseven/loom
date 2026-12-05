@@ -184,6 +184,10 @@ class BrainTickTest(unittest.TestCase):
             # The Brain App (loom#3083): every tick mints its token.
             "LOOM_GITHUB_APP_ID": "123",
             "FAKE_APP_TOKEN": "ghs_brain.tok-en",
+            # The brain's agent runs with full access, which lanes/agent_cli.sh
+            # allows only in a cluster pod (see #3901): these tests
+            # run the tick as the pod does.
+            "KUBERNETES_SERVICE_HOST": "192.0.2.1",
         }
         # The claude lane's runner says it has usage, as on the lane machine.
         self.usage("claude", True)
@@ -228,6 +232,18 @@ class BrainTickTest(unittest.TestCase):
         last, ok = self.beat()
         self.assertEqual(("failed", 124), (last["outcome"], last["exit"]))
         self.assertFalse(ok)
+
+    def test_a_tick_outside_the_cluster_pod_starts_no_agent(self):
+        # The brain's agent runs with full access, which a desktop must not
+        # get: outside the pod lanes/agent_cli.sh refuses the run, so no
+        # claude or codex CLI starts and the tick ends refused
+        # (see #3901).
+        run, calls = self.tick(KUBERNETES_SERVICE_HOST="")
+        self.assertEqual([], [c for c in calls if c.startswith(("claude ", "codex "))])
+        last, ok = self.beat()
+        self.assertEqual(("failed", 2), (last["outcome"], last["exit"]))
+        self.assertFalse(ok)
+        self.assertIn("#3901", (self.home / "logs" / "brain.log").read_text())
         self.tick(FAKE_LOCK="1")
         last, ok = self.beat()
         self.assertEqual("skipped", last["outcome"])
