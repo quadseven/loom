@@ -959,21 +959,35 @@ PERSON_BLOCKER_RE = re.compile(r"(?<![\w.-])@[A-Za-z0-9][\w-]*|\bneeds:[A-Za-z0-
 
 
 def _non_person_blocker(blocked: str) -> bool:
-    """Whether a blocker states a wait and names no person."""
+    """Whether a blocker states a wait without naming a person or dependency."""
     plain = blocked.strip().strip("-* \t.").lower()
     return (not PERSON_BLOCKER_RE.search(blocked) and bool(re.search(r"\w", plain))
             and plain not in {"n/a", "nothing", "tbd", "todo", "unknown", "to be determined"}
-            and not re.match(r"(?:none|no blockers|nothing blocks|not blocked)\b", plain))
+            and not re.match(r"(?:none|no blockers|nothing blocks|not blocked)\b", plain)
+            and not SAME_REPO_REF_RE.search(blocked) and not REF_RE.search(blocked)
+            and not re.search(r"https://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d+", blocked))
 
 
-def non_person_event_wait(issue: Mapping[str, Any]) -> bool:
+def non_person_event_wait(gh: Any, repo: str, issue: Mapping[str, Any],
+                          comments: Sequence[Mapping[str, Any]],
+                          trusted: Sequence[str]) -> bool:
     """Whether the current brief states an event wait without a person or issue."""
     blocked = _ask_blocker_text(_visible_ask_body(str(issue.get("body") or "")))
     if not _non_person_blocker(blocked):
         return False
-    if SAME_REPO_REF_RE.search(blocked) or REF_RE.search(blocked):
+    names = [item.get("name") if isinstance(item, dict) else item
+             for item in issue.get("labels") or []]
+    if labels.needs_human(names):
         return False
-    return not re.search(r"https://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d+", blocked)
+    allowed = {login.lower() for login in trusted}
+    asks = [comment for comment in comments if _login(comment).lower() in allowed
+            and ASK_MARKER_RE.search(str(comment.get("body") or ""))]
+    if not asks:
+        return True
+    asked_at = max(_ts(comment.get("created_at")) for comment in asks)
+    removed = _operator_removal_at(gh, repo, issue, trusted)
+    return bool(removed > asked_at and
+                _body_edited_at(gh, repo, int(issue["number"])) <= removed)
 
 
 def _body_edited_at(gh: Any, repo: str, number: int) -> float:

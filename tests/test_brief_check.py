@@ -482,6 +482,9 @@ class StationClaim(unittest.TestCase):
                 ("## Decision (operator %s, 2026-10-26)\nKeep the ticket open.\n" % OPERATOR,
                  False),
                 ("## Blocked on\nThe next scheduled event.\n", False),
+                ("## Blocked on\nWaiting on %s#206.\n" % REPO, True),
+                ("## Blocked on\nWaiting on https://github.com/%s/issues/206.\n" % REPO,
+                 True),
                 ("## Blocked on\nneeds:the-operator to prepare the move.\n", True),
                 ("## Blocked on\n@the-operator to prepare the move.\n", True)):
             with self.subTest(section=section):
@@ -496,6 +499,26 @@ class StationClaim(unittest.TestCase):
                 self.assertEqual(person_needed, any(
                     path.endswith("/labels") and body and "needs:human" in body["labels"]
                     for _, path, body in fake.writes))
+
+    def test_a_legacy_ask_needs_verified_operator_removal_to_settle_an_event_wait(self):
+        body = "## Blocked on\nThe next scheduled event.\n"
+        issue = ticket(body=body)
+        ask = comment(legacy_ask(brief_check.Verdict(brief_check.STALE, "source-124", "stale")),
+                      login=OPERATOR, ago=3600)
+        fake = self.routes(issue)
+        gh = GitHub("t", transport=fake)
+        self.assertFalse(brief_check.non_person_event_wait(gh, REPO, issue, [ask], TRUSTED))
+        held = ticket(body=body, labels=("loom:ticket", "needs:human"))
+        self.assertFalse(brief_check.non_person_event_wait(gh, REPO, held, [], TRUSTED))
+        fake.routes["/repos/%s/issues/206/events" % REPO] = [operator_removal(1800)]
+        fake.routes["/user"] = {"login": "loom-station[bot]"}
+        self.assertTrue(brief_check.non_person_event_wait(gh, REPO, issue, [ask], TRUSTED))
+
+    def test_issue_dependency_does_not_settle_a_person_hold(self):
+        issue = ticket(body="## Blocked on\nWaiting on %s#206.\n" % REPO)
+        fake = self.routes(issue)
+        gh = GitHub("t", transport=fake)
+        self.assertFalse(brief_check.person_hold_settled(gh, REPO, issue, TRUSTED))
 
     def test_an_operator_removal_also_settles_an_unrelated_person_hold_until_body_edit(self):
         issue = ticket()

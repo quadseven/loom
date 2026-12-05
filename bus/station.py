@@ -33,7 +33,7 @@ import urllib.request
 from functools import partial
 from pathlib import Path
 from urllib.parse import quote
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 from . import answer
 from . import provenance
@@ -6713,7 +6713,7 @@ class Station:
                 return True
         if found is None:
             return False
-        if self._label_stale_brief_wait(repo, issue, found):
+        if self._label_stale_brief_wait(repo, issue, found, comments):
             return True
         if self._move_ticked_merged(repo, issue, found):
             return True
@@ -6750,9 +6750,11 @@ class Station:
         return True
 
     def _label_stale_brief_wait(self, repo: str, issue: Dict[str, Any],
-                               found: brief_check.Verdict) -> bool:
+                               found: brief_check.Verdict,
+                               comments: Sequence[Mapping[str, Any]]) -> bool:
         """Give a stale non-person wait one visible label, then use the read-free path."""
-        if found.kind != brief_check.STALE or not brief_check.non_person_event_wait(issue):
+        if found.kind != brief_check.STALE or not brief_check.non_person_event_wait(
+                self.gh, repo, issue, comments, self.s.authors):
             return False
         number = int(issue["number"])
         try:
