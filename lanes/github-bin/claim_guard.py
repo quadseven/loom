@@ -86,7 +86,8 @@ RULES = "the fleet's claim takeover rules"
 IDENTITIES = {
     # Claude Code sessions on the Mac, as agent-anthropic-claude-code[bot].
     "claude": ("claim:claude",),
-    # Codex sessions on the Mac, as agent-openai-codex-luna[bot].
+    # Codex sessions on the Mac, as agent-openai-codex-luna[bot], renamed
+    # agent-openai-codex[bot] after its rename.
     "codex": ("claim:codex",),
     # Claude Code and Codex agents in Rex. A backlog crusher that exports its own
     # identity (crush-<name>) owns only its claim; until each does, Rex owns the
