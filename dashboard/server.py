@@ -1695,9 +1695,15 @@ def _dispatch_brain_hot_spots(handler, state, path):
                                            datetime.now(timezone.utc))
             body, title, active = brain_view.render_brains(data), "Brains", "brains"
         elif path == "/brain":
+            all_tickets = payload.get("tickets")
+            flat_tickets = ([row for rows in all_tickets.values() if rows for row in rows]
+                            if isinstance(all_tickets, dict) else None)
             data = brain_view.build_brain(payload.get("brain_step"), payload.get("brain_step_error"),
                                           payload.get("improving", {}).get("journals", []),
-                                          payload.get("wait_rows"), waits_error)
+                                          payload.get("wait_rows"), waits_error,
+                                          tickets=flat_tickets,
+                                          incidents_error=payload.get("hot_spots_error", "")
+                                          if flat_tickets is None else "")
             body, title, active = brain_view.render_brain(data), "Brain", "brain"
         else:
             bot = os.environ.get("LOOM_REVIEW_BOT", "").strip() or hot_spots.DEFAULT_REVIEW_BOT

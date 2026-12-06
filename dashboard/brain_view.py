@@ -137,7 +137,64 @@ def split_next(text):
     return head, text[len(head):].strip()
 
 
-def build_brain(record, error, journals, wait_rows=(), waits_error=""):
+# The station names the incident a hold waits on in its status events
+# (bus/station.py HELD_FOR_RE); the dashboard reads the same shape from the
+# ticket body's status section. Events within a section are newest first
+# as written, and bus/status.body_events reads the LAST section when a
+# body carries several, so this mirrors that: last section, first match.
+HELD_FOR_RE = re.compile(r"factory incident ([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#([0-9]+)")
+_STATUS_SECTION_RE = re.compile(
+    r"<!-- loom:status-body v1 begin -->(.*?)<!-- loom:status-body v1 end -->", re.S)
+
+
+def _status_section_text(body):
+    sections = _STATUS_SECTION_RE.findall(str(body or "").replace("\r\n", "\n"))
+    return sections[-1] if sections else ""
+
+
+def _incident_ref(ticket):
+    return "%s#%s" % (ticket.get("repo"), ticket.get("number"))
+
+
+def _held_counts(tickets, refs):
+    """{incident ref: open wait:incident tickets naming it}."""
+    held = {ref: 0 for ref in refs}
+    for ticket in tickets or []:
+        if not ticket.get("open") or "wait:incident" not in (ticket.get("labels") or []):
+            continue
+        for match in HELD_FOR_RE.finditer(_status_section_text(ticket.get("body"))):
+            ref = "%s#%s" % (match.group(1), match.group(2))
+            if ref in held:
+                held[ref] += 1
+                break
+    return held
+
+
+def factory_incidents(tickets, now, error=""):
+    """Open loom:factory incidents with ages and held-ticket counts.
+
+    A held ticket counts for the incident its newest status event names;
+    events naming a closed or absent incident, and tickets with no hold
+    event, count for none. `tickets` None (source unreadable) is reported
+    as unavailable, never as an empty list.
+    """
+    if tickets is None:
+        return {"items": [], "unavailable": True,
+                "error": error or "ticket source unreadable"}
+    incidents = [t for t in tickets or []
+                 if t.get("open") and "loom:factory" in (t.get("labels") or [])]
+    held = _held_counts(tickets, {_incident_ref(t) for t in incidents})
+    items = [{"ref": _incident_ref(t), "repo": t.get("repo"),
+              "number": t.get("number"), "title": str(t.get("title") or ""),
+              "url": str(t.get("html_url") or ""), "created_at": t.get("created_at"),
+              "age": _age(t.get("created_at"), now), "held": held[_incident_ref(t)]}
+             for t in incidents]
+    items.sort(key=lambda i: str(i["created_at"] or "9999"))
+    return {"items": items, "unavailable": False, "error": ""}
+
+
+def build_brain(record, error, journals, wait_rows=(), waits_error="",
+                tickets=None, incidents_error="", now=None):
     """Everything /brain shows, computed from the step record and journals."""
     ordered, seen = [], set()
     # One tick journals to every goal home it touched: keep each body once.
@@ -155,7 +212,9 @@ def build_brain(record, error, journals, wait_rows=(), waits_error=""):
             "journal_reason": "" if ordered else "no goal journal found",
             "markers": MARKER_RE.findall(newest),
             "ticks": [_tick(j) for j in ordered[:RECENT_TICKS]],
-            "ranking": rank_waits(wait_rows, waits_error)}
+            "ranking": rank_waits(wait_rows, waits_error),
+            "incidents": factory_incidents(
+                tickets, now or datetime.now(timezone.utc), incidents_error)}
 
 
 def _journal_holders(journals):
@@ -454,10 +513,30 @@ def _render_ticks(data):
     return '<section><h2 class="label">Recent ticks</h2>%s</section>' % inner
 
 
+def render_factory_incidents(incidents):
+    esc = html.escape
+    if incidents.get("unavailable"):
+        inner = '<p class="empty-state">Factory incidents unavailable: %s.</p>' % esc(
+            incidents.get("error") or "ticket source unreadable")
+    elif not incidents["items"]:
+        inner = '<p class="empty-state">No open factory incidents.</p>'
+    else:
+        inner = '<ol class="factory-incidents">%s</ol>' % "".join(
+            '<li><p><a href="%s">%s</a> %s</p>'
+            '<p class="machine-fact">%s%s</p></li>' % (
+                esc(i["url"]), esc(i["ref"]), esc(i["title"]), esc(i["age"]),
+                " / %d ticket%s held" % (i["held"], "" if i["held"] == 1 else "s"))
+            for i in incidents["items"])
+    return '<section class="card factory-incidents-card"><h2 class="label">Factory incidents</h2>%s</section>' % inner
+
+
 def render_brain(data):
     ranking = ('<section class="card ranking-card"><h2 class="label">Ranked by tickets affected x hours lost</h2>'
                '%s</section>' % render_ranking(data["ranking"]))
     main = _lock_line(data) + _render_progress(data) + _render_next(data) + _render_thoughts(data)
-    side = ranking + _render_markers(data) + _render_ticks(data)
+    side = (ranking + render_factory_incidents(data.get("incidents") or
+                                                 {"items": [], "unavailable": True,
+                                                  "error": "ticket source unreadable"})
+            + _render_markers(data) + _render_ticks(data))
     return '<div class="brain-layout"><div class="brain-main">%s</div><div class="brain-side">%s</div></div>' % (
         main, side)
