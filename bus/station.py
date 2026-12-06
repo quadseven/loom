@@ -6897,12 +6897,11 @@ class Station:
                         yield lane, kind, os.path.join(folder, entry), entry[:-3]
 
     def report_outcomes(self) -> None:
-        """Reconcile base flakes and report finished briefs that still need acknowledgment."""
+        """Report finished briefs and then check their sidecars for base flakes."""
         path = os.path.join(self.state, "reported.json")
         reported = _read_json(path, {})
         if not isinstance(reported, dict):
             raise StateError("state file %s does not hold an object" % path)
-        self._reconcile_reported_flakes(reported)
         self.retry_waiting_no_change()
         for lane, kind, brief, name in self._finished_briefs():
             key = "%s/%s" % (lane, name)
@@ -6922,6 +6921,7 @@ class Station:
                     scorecard.Scorecard(self.state, self.now).clear_zero_done(lane)
         if self._prune_reported(reported):
             _write_json(path, reported)
+        self._reconcile_base_flakes()
 
     def _prune_reported(self, reported: Dict[str, Any]) -> bool:
         """Drop each reported.json key whose brief is gone from its lane's
@@ -10286,26 +10286,19 @@ class Station:
         m = re.search(r"^%s:[ \t]*(.*?)[ \t]*$" % name, text, re.M)
         return m.group(1) if m else ""
 
-    def _reconcile_reported_flakes(self, reported: Dict[str, Any]) -> None:
-        """Revisit duplicate-creation races, batching completed sidecars by repo.
-
-        There is no local event counter: the issue body remains the shared store.
-        Missing sidecars cost no GitHub reads, and replayed ids cause no writes.
-        """
+    def _reconcile_base_flakes(self) -> None:
+        """Batch completed sidecars by repo independently of outcome reporting."""
         from bus import base_flake_tracker
         grouped: Dict[str, List[Any]] = {}
         for lane, _kind, brief, name in self._finished_briefs():
-            if "%s/%s" % (lane, name) not in reported:
-                continue
             path = Path(self.s.home) / "logs" / lane / (name + ".base-flakes.jsonl")
             if not path.exists():
                 continue
             try:
                 with open(brief, encoding="utf-8") as stream:
-                    match = ISSUE_LINE_RE.search(stream.read(65536))
-                if not match or not self._repo_ok(match.group(1)):
+                    repo = self._field(stream.read(65536), "Repo")
+                if not self._repo_ok(repo):
                     continue
-                repo = match.group(1)
                 rows = base_flake_tracker.read_events(path)
                 grouped.setdefault(repo, []).extend(dict(row, lane=lane) for row in rows
                                                     if isinstance(row, dict))
@@ -10316,16 +10309,10 @@ class Station:
                 break
             try:
                 base_flake_tracker.publish(self.gh, repo, rows, None, self.now)
-            except RateLimited:
-                raise
             except GitHubError as err:
                 _say("could not reconcile base flakes for %s: %s" % (repo, err))
-
-    def _record_base_flakes(self, repo: str, lane: str, name: str) -> None:
-        """Publish the completed brief's retry sidecar before acknowledging its outcome."""
-        from bus import base_flake_tracker
-        path = Path(self.s.home) / "logs" / lane / (name + ".base-flakes.jsonl")
-        base_flake_tracker.publish(self.gh, repo, base_flake_tracker.read_events(path), lane, self.now)
+                if isinstance(err, RateLimited):
+                    raise
 
     def _report(self, lane: str, kind: str, path: str, name: str) -> bool:
         with open(path, encoding="utf-8") as fh:
@@ -10338,7 +10325,6 @@ class Station:
         repo, number = m.group(1), int(m.group(2))
         if not self._repo_ok(repo):
             return True
-        self._record_base_flakes(repo, lane, name)
         if self._field(text, "Deliverable") == "verify":
             return self._report_verify(lane, kind, repo, number, name)
         if self._field(text, "Deliverable") == "review":
