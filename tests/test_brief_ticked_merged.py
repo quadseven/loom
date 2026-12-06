@@ -18,17 +18,20 @@ VERDICT = brief_check.Verdict(brief_check.STALE, "pr-%s#77" % REPO,
 
 
 class TickedMerged(Base):
-    def run_hold(self, body):
+    def run_hold(self, body, wait=False):
         self.fake.add(12, state="queued", lane="claude", body=body)
-        self.fake.issues[12]["labels"].append({"name": "awaiting-live-check"})
+        if wait:
+            self.fake.issues[12]["labels"].append({"name": "awaiting-live-check"})
         runner = station.Station(GitHub("token", transport=self.fake), self.settings)
         notes = []
-        with mock.patch.object(brief_check, "check", return_value=VERDICT), \
+        with mock.patch.object(brief_check, "check", return_value=VERDICT) as check, \
                 mock.patch.object(runner, "_routine",
                                   side_effect=lambda r, n, t: notes.append(t)), \
                 mock.patch.object(runner, "_apply_brief_hold",
                                   return_value=True) as ask:
             held = runner._brief_holds(REPO, self.fake.issues[12], [])
+        if wait:
+            check.assert_not_called()
         return held, notes, ask
 
     def test_every_box_ticked_moves_to_merged_without_its_lane(self):
@@ -41,9 +44,13 @@ class TickedMerged(Base):
         self.assertNotIn("lane:claude", names)
         self.assertTrue(any("#77" in n for n in notes))
 
-    def test_the_move_keeps_awaiting_live_check(self):
-        self.run_hold(TICKED)
+    def test_awaiting_live_check_skips_the_stale_move(self):
+        held, notes, ask = self.run_hold(TICKED, wait=True)
+        self.assertTrue(held)
+        self.assertEqual(notes, [])
+        ask.assert_not_called()
         self.assertIn("awaiting-live-check", self.fake.names(12))
+        self.assertNotIn("loom:merged", self.fake.names(12))
 
     def test_an_unticked_box_keeps_the_existing_hold(self):
         held, notes, ask = self.run_hold(OPEN)

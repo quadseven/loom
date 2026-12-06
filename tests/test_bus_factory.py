@@ -5530,6 +5530,15 @@ class SilentLane(Base):
 
 
 class Helpers(unittest.TestCase):
+    def test_unreadable_person_hold_settlement_is_treated_as_unsettled(self):
+        f = factory.Factory(FakeGitHub(), [REPO], NOW, trusted=[ME["login"]])
+        issue = {"number": 77, "labels": []}
+        for failure in (GitHubError("read refused", 502), OSError("read failed")):
+            with self.subTest(failure=type(failure).__name__), \
+                 mock.patch.object(factory.brief_check, "person_hold_settled",
+                                   side_effect=failure):
+                self.assertFalse(f._person_hold_settled(REPO, issue))
+
     def test_a_finding_reposted_under_a_new_thread_id_still_counts_as_stuck(self):
         # The review bot may post the same finding again as a new thread, a
         # few lines lower after the round's edits: comparing ids alone read
