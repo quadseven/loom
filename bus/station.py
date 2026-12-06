@@ -20700,6 +20700,7 @@ def run(settings: Settings, gh: Optional[GitHub] = None, **hooks: Any) -> int:
         # The cross-host guard (loom#3050), when LOOM_STATION_LEASE=1: only the
         # station holding the lease runs, and its state writes are fenced by
         # the lease's epoch. The flock above stays as the same-host guard.
+        keeper = None
         try:
             lease = station_lease.select(os.environ, settings.home)
             if lease is not None:
@@ -20707,6 +20708,10 @@ def run(settings: Settings, gh: Optional[GitHub] = None, **hooks: Any) -> int:
                     _say("another station holds the lease; standing down")
                     return 0
                 state_store.use(station_lease.FencedStore(state_store.active(), lease))
+                # Beat through the pass's silent steps (loom#3624): a step
+                # longer than the TTL with no state write would otherwise
+                # lose the lease to a standby mid-pass.
+                keeper = station_lease.Keeper.begin(os.environ, settings.home, lease)
         except (ValueError, StateError) as err:
             _say("stopping: %s" % err)
             return 1
@@ -20715,6 +20720,8 @@ def run(settings: Settings, gh: Optional[GitHub] = None, **hooks: Any) -> int:
             return _inbox_pass(settings, state, gh, hooks, lease)
         finally:
             _disarm_pass_deadline(deadline)
+            if keeper is not None:
+                keeper.stop()
     finally:
         os.close(fd)
 

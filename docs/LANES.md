@@ -1957,7 +1957,10 @@ default and nothing changes until it is set.
 
 - One station holds it at a time, under a name (`LOOM_STATION_ID`, default the
   host name). It lives `LOOM_STATION_LEASE_TTL` seconds (default 180) without
-  a renewal; a pass renews it as it writes state.
+  a renewal; a pass renews it as it writes state, and a keeper thread renews
+  it every third of the TTL through a step that writes nothing, on a
+  connection of its own, so a pass longer than the TTL cannot lose the lease
+  mid-run.
 - A station that finds a peer's live lease logs "another station holds the
   lease; standing down" and exits 0, as it does for the file lock.
 - A peer takes an expired lease at a higher epoch. The epoch is the fencing
