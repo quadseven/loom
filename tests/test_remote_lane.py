@@ -265,6 +265,27 @@ class RemoteLaneTests(unittest.TestCase):
         self.assertEqual(lane._recover_and_count(gh, ["example/project"], "muse", later + 60), 1)
         self.assertNotIn("loom:queued", labels(gh))
 
+    def test_a_reclaim_after_a_hand_back_edits_the_claim_comment_and_resets_it(self):
+        # The second take edits this lane's claim comment in place rather
+        # than posting a new one, and the new take is its first claim time.
+        gh = FakeGitHub()
+        lane.claim(gh, ["example/project"], now=1000)
+        lane._recover_and_count(gh, ["example/project"], "muse", 1000 + lane.PR_AGE + 1)
+        self.assertIn("loom:queued", labels(gh))
+        gh.issues[4]["labels"].append({"name": "lane:muse"})  # the brain re-assigns the lane
+        later = 1000 + lane.PR_AGE + 100
+        self.assertIsNotNone(lane.claim(gh, ["example/project"], now=later))
+        # The hand-back failure note stays its own comment; the reclaim adds
+        # none: two posts in all (the first claim and the hand-back), and the
+        # reclaim itself is the one edit.
+        self.assertEqual(len(gh.comments[4]), 2)
+        posts = [c for c in gh.calls if c[0] == "POST" and c[1].endswith("/issues/4/comments")]
+        patches = [c for c in gh.calls if c[0] == "PATCH" and "/issues/comments/" in c[1]]
+        self.assertEqual((len(posts), len(patches)), (2, 1))
+        self.assertEqual(lane._claims(gh.comments[4], "muse"), [(0, float(later), float(later))])
+        self.assertEqual(gh.comments[4][0]["body"],
+                         signature.sign(lane_markers.claim_body("muse", 4, float(later)), "muse"))
+
     def test_three_heartbeats_with_no_claim_comment_post_one_and_edit_it_twice(self):
         gh = FakeGitHub()
         gh.issues[4]["labels"] = [{"name": "loom:running"}, {"name": "lane:muse"}]

@@ -262,11 +262,24 @@ def _rejection_reason(item: Any, lane: str) -> Optional[str]:
 
 
 def _take(gh: GitHub, repo: str, issue: Dict[str, Any], lane: str,
-          base: str, now: float) -> Dict[str, Any]:
+          base: str, now: float,
+          comments: Optional[Sequence[Dict[str, Any]]] = None) -> Dict[str, Any]:
     number = int(issue["number"])
     labels = [x for x in _names(issue) if x != "loom:queued"] + ["loom:running"]
     gh.rest("PUT", "/repos/%s/issues/%d/labels" % (repo, number), {"labels": labels})
-    notify.post(gh, repo, number, _claim_body(lane, number, now), notify.RECORD)
+    # A reclaim after hand-back edits this lane's claim comment in place
+    # (as heartbeat does) instead of posting a second one: the marker keeps
+    # the comment count at one per ticket, and the new body carries the new
+    # take as its first claim time, so the reclaim is not aged by the old
+    # claim. Only a first take, with no marker to edit, posts.
+    seen = list(comments) if comments is not None else _comments(gh, repo, number)
+    held = [c for c in _claims(seen, lane) if seen[c[0]].get("id")]
+    if held:
+        index = held[-1][0]
+        gh.rest("PATCH", "/repos/%s/issues/comments/%d" % (repo, int(seen[index]["id"])),
+                {"body": _claim_body(lane, number, now)})
+    else:
+        notify.post(gh, repo, number, _claim_body(lane, number, now), notify.RECORD)
     return {"repo": repo, "number": number, "base": base,
             "brief": tickets.render_brief(repo, issue, lane)}
 
@@ -315,7 +328,7 @@ def _claim_candidate(gh: GitHub, repo: str, issue: Dict[str, Any], lane: str, no
         return None, "branch %s already has pull request #%s" % (branch, pr.get("number", ""))
     if any(now - at < CLAIM_AGE for _, at, _ in _claims(comments, lane)):
         return None, "claim active"
-    return _take(gh, repo, fresh, lane, base, now), ""
+    return _take(gh, repo, fresh, lane, base, now, comments), ""
 
 
 def claim(gh: GitHub, repos: Sequence[str], lane: str = "muse",
