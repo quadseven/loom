@@ -14,17 +14,27 @@ documented installer or outbox installer, at the paths that script expects;
 then verify the gate with a real Muse merge. This repo alone cannot supply or
 verify that VM installation.
 
+Muse merges stay behind that gate: a merge by Muse counts only when a
+non-author fleet reviewer has posted an approving verdict for the current
+head (the `fleet:review` marker), the same rule shadow mode set on
+2026-11-15. No direct merge path is added for Muse.
+
 For the direct channel, the tick's read command is the `buzz messages thread`
 command in Step 0 below, using the channel and event IDs shown there. If it
-fails, record the exact command and complete error. On the lane machine,
+fails, record the exact command and complete error. A read that returns the
+channel's messages is not a failure, even when the tick does not act on them:
+when the prompt-injection check flags the contents the worker discards the
+read, and the honest line is `read OK, contents flagged, not acted on`, not
+`cannot read`. A flagged read is no reason to ask for channel membership or a
+new credential. On the lane machine,
 `lanes/mac/brain.sh` runs this read before the tick, with `LOOM_BUZZ_BIN` or
 the `buzz` on `PATH` (docs/LANES.md, The brain tick); when its prompt says
 the read already failed, report that and do not run it again. A private-channel
 membership or permission error requires an operator to add Muse's existing
 public key to that channel; do not generate or give Muse another credential.
-This checkout cannot determine whether the failure is membership, permission,
-or another cause, and it does not contain the failing output. After access is
-fixed, verify that a test mention is read and answered within one tick.
+That path is for a real CLI error, not for flagged contents, and this checkout
+does not contain the failing output either way. After the read is clean, verify
+that a test mention is answered within one tick.
 
 At the start of each tick, run `git -C loom pull`. Clone
 `https://github.com/quadseven/loom` into `loom` first if it is not present.
