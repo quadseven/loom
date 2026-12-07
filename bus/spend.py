@@ -18,9 +18,10 @@ import calendar
 import json
 import math
 import os
+import re
 import sys
 import time
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens",
               "cache_read_input_tokens")
@@ -140,6 +141,42 @@ def load(home: str) -> List[Dict[str, Any]]:
     except FileNotFoundError:
         pass
     return rows
+
+
+# The end of a ticket name after its repo: tickets.ticket_name is
+# "owner.name-N", and "-rN" marks a retry (bus/tickets.py).
+_TICKET_SUFFIX_RE = re.compile(r"[0-9]+(?:-r[0-9]+)?")
+
+
+def repo_of_ticket(ticket: Any, repos: Iterable[str]) -> Optional[str]:
+    """The repo a spend row's ticket belongs to, or None. A row carries the
+    brief's ticket name, "owner.name-N" (with -rN for a retry), so each repo's
+    own prefix is matched and the rest must be a ticket number: a longer repo
+    name that starts with a shorter one's prefix is not mistaken for it."""
+    name = str(ticket or "")
+    for repo in repos:
+        prefix = repo.replace("/", ".") + "-"
+        if name.startswith(prefix) and _TICKET_SUFFIX_RE.fullmatch(name[len(prefix):]):
+            return repo
+    return None
+
+
+def repo_summary(home: str, repo: str, since: float) -> Tuple[float, int]:
+    """(known dollars, runs of unknown cost) one repo spent at or after
+    `since`, from the ticket each ledger row carries. Rows of other repos and
+    older rows are left out, and a run with no result counts as unknown, never
+    zero."""
+    spent = 0.0
+    unknown = 0
+    for row in load(home):
+        if row["at"] < since or repo_of_ticket(row.get("ticket"), [repo]) != repo:
+            continue
+        cost = _number(row.get("cost_usd"))
+        if cost is None:
+            unknown += 1
+        else:
+            spent += cost
+    return spent, unknown
 
 
 def parse_when(value: str) -> float:

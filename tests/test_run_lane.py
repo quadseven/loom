@@ -7629,6 +7629,37 @@ exit %d
         self.run_lane()
         self.assertEqual(self.calls(), [])
 
+    def budget_brief(self, value="45m 2f"):
+        self.drop_brief(text=BRIEF.replace("Difficulty: medium\n",
+                                           "Difficulty: medium\nBudget: %s\n" % value))
+
+    def fetch_log(self, lines):
+        path = self.loom / "logs" / "codex" / "T042-fix-the-thing.fetches"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join("https://example.com/%d 200\n" % n
+                                for n in range(1, lines + 1)))
+
+    def test_a_run_over_its_fetch_budget_parks_as_work_naming_it(self):
+        self.budget_brief()
+        self.fetch_log(3)
+        self.run_lane()
+        self.assertEqual(self.failure_line(),
+                         "[work] run budget: the run used 3 page fetches of its 2 fetch budget")
+        self.assertTrue((self.inbox / "failed" / "T042-fix-the-thing.md").exists())
+        self.assertFalse(any(c.startswith("gh pr create") for c in self.calls()))
+
+    def test_a_run_within_its_fetch_budget_opens_its_pull_request(self):
+        self.budget_brief()
+        self.fetch_log(2)
+        self.run_lane()
+        self.assertTrue(any(c.startswith("gh pr create") for c in self.calls()))
+
+    def test_a_malformed_budget_line_parks_the_brief(self):
+        self.budget_brief("soon")
+        self.run_lane()
+        self.assertIn("[work] brief Budget:", self.failure_line())
+        self.assertTrue((self.inbox / "failed" / "T042-fix-the-thing.md").exists())
+
     def failure_line(self, ticket="T042-fix-the-thing", lane="codex"):
         lines = [l for l in (self.loom / "logs" / lane / (ticket + ".log")).read_text().splitlines()
                  if " failed: " in l]

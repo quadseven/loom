@@ -3224,7 +3224,9 @@ footers count, including drafts; ordinary personal PRs do not. Keep every brain
 App in the configured briefing identities so its work contributes to the cap.
 `LOOM_REPO_OPEN_PR_CAP` defaults to 8. A positive integer changes the default;
 space-separated `OWNER/REPO=cap` entries override it for individual repositories.
-For example, `8 example/project=5` sets that repository to five. Invalid values
+For example, `8 example/project=5` sets that repository to five. A repo in
+`LOOM_BUSINESS_REPOS` defaults to 4 instead, since its owner should never face
+a pile of documents, and an explicit entry still overrides that. Invalid values
 refuse startup rather than silently removing the limit.
 
 At or above the cap, the ticket keeps its queued/briefed state and its status
@@ -3238,3 +3240,12 @@ the normal pass replaces that marker after its count reads, so optional counts
 cannot prevent the heartbeat from publishing near the request limit. Public
 status hides private repository names. This is a per-pass
 snapshot, not a reservation system for builds already running in other lanes.
+
+A business repo also has a weekly spend cap, `LOOM_BUSINESS_WEEKLY_USD`
+(docs/BUSINESS-MODE.md, section 15). The station sums the anthropic spend
+ledger rows of that repo's own tickets for the current week, from Monday 00:00
+UTC, and a new build waits once the known spend reaches the cap, with one
+status line naming the spend and the cap. Fix rounds and verify runs still run,
+as they do over the pull request cap. The weekly business digest prints the
+repo's spend against the cap. A row with no recorded cost counts as unknown,
+never as zero, and the digest says how many were left out.

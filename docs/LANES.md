@@ -1021,12 +1021,21 @@ inbox never means a briefed ticket is stale. Not load:
 - a ticket the station holds for a factory incident (`factory_held.json`);
 - a ticket the unproven-work gate refused this pass;
 - a briefed build ticket of a repo whose counted open pull requests reach its
-  cap (`LOOM_REPO_OPEN_PR_CAP`, default 8), read from the station's per-pass
+  cap (`LOOM_REPO_OPEN_PR_CAP`, default 8, and 4 for a `LOOM_BUSINESS_REPOS`
+  repo), read from the station's per-pass
   count, not from how far the claim pass got. Its brief cannot be written, so
   the factory puts it back to `loom:queued` with no lane label. A briefed fix
   round is claimed over the cap, so it stays load. A queued ticket of such a repo
   waits (`its repo is at its open pull request cap`) instead of being briefed
   onto a lane. An unread count is no cap here.
+- a briefed build ticket of a business repo at its weekly spend cap
+  (`LOOM_BUSINESS_WEEKLY_USD`), which the station does not claim. Its fix
+  rounds and verify runs still run.
+
+A business brief also carries a `Budget:` line (docs/BRIEF_FORMAT.md, 45m 40f
+by default). The runner bounds the agent with its minutes and parks the brief
+as a work failure, naming the budget, when the minutes or the fetch broker's
+logged reads are spent (bus/run_budget.py).
 
 A running ticket is always load; one whose run ended is settled to
 `loom:failed` (`settle_ended_runs`). A briefed ticket no lane claims for

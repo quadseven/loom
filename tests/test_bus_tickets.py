@@ -890,3 +890,38 @@ class KeptBranchTest(unittest.TestCase):
         self.assertEqual(plain, kept)
         self.assertIn("ended (a timeout or a limit) after editing, and the runner kept its edits on "
                       "branch loom/9-t-timedout-1.", plain)
+
+
+class BudgetHeaderTest(unittest.TestCase):
+    """The per-run Budget: line (bus/run_budget.py, docs/BRIEF_FORMAT.md)."""
+
+    def issue(self, body):
+        return {"number": 9, "title": "T", "body": body}
+
+    def test_a_budget_header_parses(self):
+        headers, _ = parse("Budget: 45m 40f\n\nbody\n")
+        self.assertEqual(headers.get("Budget"), "45m 40f")
+
+    def test_a_ticket_budget_reaches_the_brief(self):
+        text = render_brief(REPO, self.issue("Budget: 2m 3f\n\n## Why\nx"), "codex")
+        self.assertIn("\nBudget: 2m 3f\n", text)
+
+    def test_the_business_default_is_added_only_when_the_ticket_names_none(self):
+        self.assertIn("\nBudget: 45m 40f\n",
+                      render_brief(REPO, self.issue("## Why\nx"), "codex", budget="45m 40f"))
+        text = render_brief(REPO, self.issue("Budget: 5m 6f\n\n## Why\nx"), "codex",
+                            budget="45m 40f")
+        self.assertIn("\nBudget: 5m 6f\n", text)
+        self.assertNotIn("45m 40f", text)
+
+    def test_no_budget_line_renders_none(self):
+        self.assertNotIn("Budget:", render_brief(REPO, self.issue("## Why\nx"), "codex"))
+
+    def test_a_bad_budget_header_is_refused(self):
+        for value in ("45", "0m 40f", "45m 0f", "soon"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse("Budget: %s\n" % value)
+
+    def test_a_body_line_that_looks_like_a_budget_header_is_refused(self):
+        with self.assertRaises(ValueError):
+            parse("Difficulty: medium\n\nBudget: 45m 40f\n")

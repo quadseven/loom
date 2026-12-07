@@ -314,6 +314,10 @@ DIGEST_MARKER = "<!-- loom:digest v1 -->"
 BUSINESS_DIGEST_LABEL = "loom:business-digest"
 BUSINESS_DIGEST_TITLE = "Weekly business digest"
 BUSINESS_DIGEST_MARKER = "<!-- loom:business-digest v1 -->"
+# A business repo's defaults (docs/BUSINESS-MODE.md, section 15): a smaller
+# open pull request cap than a code repo's 8, and the per-run Budget line.
+BUSINESS_OPEN_PR_CAP = 4
+BUSINESS_RUN_BUDGET = "45m 40f"
 # Room kept for the mention, which _send adds in front.
 MENTION_ROOM = 40
 # The hourly grug:idle search: GitHub search serves at most 100 per page and
@@ -1300,7 +1304,12 @@ class Settings:
         self.disk_watch = disk_watch or disk_watchdog.Config(trigger_gb=0)
         # The review sweep (bus/review_sweep.py); off unless LOOM_REVIEW_SWEEP=on.
         self.review_sweep = review_sweep or review_sweep_mod.Config()
-        self.repo_open_pr_caps = {"*": 8, **(repo_pr_caps or {})}
+        # A business repo defaults to the smaller cap; an explicit
+        # OWNER/REPO=cap still wins (LOOM_REPO_OPEN_PR_CAP).
+        caps = {"*": 8, **(repo_pr_caps or {})}
+        for business in business_repos:
+            caps.setdefault(business, BUSINESS_OPEN_PR_CAP)
+        self.repo_open_pr_caps = caps
         # LOOM_PASS_DEADLINE: seconds a whole pass may run before it dumps its
         # stack and exits (PASS_DEADLINE). 0, the default for a Settings
         # built in code, arms nothing.
@@ -2686,6 +2695,9 @@ class Station:
         self._repo_pr_counts: Dict[str, Optional[int]] = {}
         # This pass's briefed tickets _repo_pr_held refused, "owner/repo#n".
         self._cap_held: set = set()
+        # repo -> (known dollars, runs of unknown cost) this business week,
+        # read once a pass for the weekly spend cap.
+        self._business_spend: Dict[str, Tuple[float, int]] = {}
         self._lanes_issues: Dict[str, int] = {}
         # Free bytes on the loom home's disk, read once a pass (_disk_free).
         self._free: Optional[int] = None
@@ -3224,7 +3236,8 @@ class Station:
                                     defaults=answer.default_notes(comments, self.s.authors,
                                                                   answer.operators(trusted=self.s.authors)),
                                     operator_review=fix is not None and
-                                    answer.newest_held_pr(comments, self.s.authors) == fix.pr)
+                                    answer.newest_held_pr(comments, self.s.authors) == fix.pr,
+                                    budget=BUSINESS_RUN_BUDGET if repo in self.s.business_repos else "")
         claiming = self._write_brief(lane, name, text)
         # No assignment: the claim:<login> label below marks the claim for
         # another operator's Loom (tickets.owned_elsewhere reads both), and an
@@ -3916,6 +3929,7 @@ class Station:
         # This pass's unproven-work gate refusals (loom#564).
         self._gate_holds = {}
         self._cap_held = set()
+        self._business_spend = {}
         self._repair_flying = {}
         # A runaway held because one dead lane kept failing it goes back to a
         # free lane on its own (loom#565), before claims.
@@ -6468,6 +6482,7 @@ class Station:
         return (self._fix_blocks(repo, issue, fix)
                 or (fix is not None and self._fix_overlap_still_blocks(repo, issue, fix))
                 or (fix is None and (self._repo_pr_held(repo, issue)
+                                     or self._business_spend_held(repo, issue)
                                      or self._brief_holds(repo, issue, comments))))
 
     # AI-REVIEW 2026-11-12 [gpt-6-luna/subscription] 3026-Elder-complexity (PR #3026):
@@ -6651,12 +6666,46 @@ class Station:
         return fix is None
 
     def _last_repo_pr_hold(self, repo: str, number: int) -> Optional[str]:
+        return self._last_hold(repo, number, "open pull request")
+
+    def _last_hold(self, repo: str, number: int, marker: str) -> Optional[str]:
+        """The ticket's newest "held:" status event that names `marker`, so
+        one unchanged hold is recorded once and a changed one is restated."""
         notes = []
         for text in self._status_texts(repo, number):
             events = [event for _, event in reversed(status.parse(text))] if status.is_status(text) else [text]
             notes.extend(event for event in events if event.startswith("held: ")
-                         and "open pull request" in event)
+                         and marker in event)
         return notes[-1] if notes else None
+
+    def _business_spend_held(self, repo: str, issue: Dict[str, Any]) -> bool:
+        """Whether a new build of a business repo waits at its weekly spend cap
+        (LOOM_BUSINESS_WEEKLY_USD, per repo from the anthropic spend ledger).
+        Only new builds: a fix round and a verify run are work already in
+        flight and still run (docs/BUSINESS-MODE.md, section 15). The hold is
+        recorded once per ticket, like the pull request cap's."""
+        cap = self.s.business_weekly_usd
+        if cap is None or repo not in self.s.business_repos:
+            return False
+        spent, unknown = self._business_spend_of(repo)
+        if spent < cap:
+            return False
+        number = int(issue["number"])
+        reason = "held: %s is at its weekly spend cap (spent %.2f of %.2f USD)" % (
+            repo, spent, cap)
+        if self._last_hold(repo, number, "weekly spend cap") != reason:
+            self._routine(repo, number, reason)
+        _say(reason)
+        self._cap_held.add("%s#%d" % (repo, number))
+        return True
+
+    def _business_spend_of(self, repo: str) -> Tuple[float, int]:
+        """(known dollars, runs of unknown cost) this business week for one
+        repo, read once a pass."""
+        if repo not in self._business_spend:
+            self._business_spend[repo] = spend.repo_summary(
+                self.s.home, repo, self._business_week_start())
+        return self._business_spend[repo]
 
     def _repo_pr_lines(self) -> List[str]:
         lines = []
@@ -12758,7 +12807,7 @@ class Station:
         out += self._business_open_disagreements(repo)
         out += self._business_fact_check_failures(repo)
         out += self._business_sources_dead(repo)
-        out += self._business_spend_cap(since)
+        out += self._business_spend_cap(repo, since)
         out += self._business_next_epic_questions(repo)
         return "\n".join(out).rstrip() + "\n"
 
@@ -12847,14 +12896,18 @@ class Station:
         lines.append("")
         return lines
 
-    def _business_spend_cap(self, since: float) -> List[str]:
+    def _business_spend_cap(self, repo: str, since: float) -> List[str]:
         lines = ["## Spend against the weekly cap", ""]
         cap = self.s.business_weekly_usd
-        summary = spend.summarize(self.s.home, spend.Budget(usd=cap, since=since), self.now)
         if cap is None:
             lines.append("- No weekly spend cap set (LOOM_BUSINESS_WEEKLY_USD).")
         else:
-            lines.append("- Weekly cap: $%.2f; spent this week: $%.2f." % (cap, summary.spent))
+            spent, unknown = spend.repo_summary(self.s.home, repo, since)
+            text = "- Weekly cap: $%.2f; spent this week: $%.2f." % (cap, spent)
+            if unknown:
+                text += (" %d run%s of unknown cost not counted."
+                         % (unknown, "" if unknown == 1 else "s"))
+            lines.append(text)
         lines.append("")
         return lines
 

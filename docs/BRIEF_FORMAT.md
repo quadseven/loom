@@ -73,6 +73,14 @@ request: a pass closes the incident and moves the brief to `done/`, a fail
 updates the incident and parks the brief (docs/LANES.md). Any `Deliverable:`
 value other than `answer`, `verify`, `review` or `base-check` parks the brief.
 
+`Budget:` caps one run: `Budget: 45m 40f` is at most 45 minutes of agent time
+and 40 page reads through the fetch broker (docs/BUSINESS-MODE.md, section
+15). The runner lowers its agent timeout to the minutes, gives the fetch
+broker the fetch budget, and a run that reaches either parks as a work
+failure naming the budget. The station writes it on a business repo's briefs
+(45m 40f by default), and a ticket may carry its own. A malformed value is
+refused like any other bad header.
+
 The ticket's `Not before:`, `After:`, `Priority:` and `Foundational:` lines
 decide when and in what order the station claims it (docs/BRAIN.md); they
 stay on the ticket and are not written into the brief.

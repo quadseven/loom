@@ -17,7 +17,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple, Union
 
-from . import answer, human_claims, proof, status
+from . import answer, human_claims, proof, run_budget, status
 from .labels import VERIFY_HANDOFF_LABEL
 from .stale_claims import outside_hold
 
@@ -174,9 +174,9 @@ def rewritten_source(body: Any) -> Optional[int]:
     return int(found.group(1)) if found else None
 
 
-HEADER_RE = re.compile(r"(Difficulty|Priority|Foundational|Model|Base|Not before|After|Deliverable|Repairs incident|Kind):[ \t]*(.*)")
+HEADER_RE = re.compile(r"(Difficulty|Priority|Foundational|Model|Base|Budget|Not before|After|Deliverable|Repairs incident|Kind):[ \t]*(.*)")
 _HEADER_KEYS_RE = re.compile(
-    r"(?:^|(?<=[ \t]))(Difficulty|Priority|Foundational|Model|Base|Not before|After|Deliverable|Repairs incident):")
+    r"(?:^|(?<=[ \t]))(Difficulty|Priority|Foundational|Model|Base|Budget|Not before|After|Deliverable|Repairs incident):")
 
 
 def _packed_header_lines(line: str) -> list:
@@ -212,7 +212,7 @@ AFTER_RE = re.compile(r"%s(?:[ \t]*,[ \t]*%s)*" % (_AFTER_ITEM, _AFTER_ITEM))
 _AFTER_REF_RE = re.compile(r"([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#([0-9]+)")
 # The runner reads the first line starting with one of these, so a body line
 # that looks like a header must not follow the real header lines.
-FIELD_LINE_RE = re.compile(r"(Repo|Branch|Lane|Issue|Model|Base|Fix-PR|Deliverable|Repairs incident):")
+FIELD_LINE_RE = re.compile(r"(Repo|Branch|Lane|Issue|Model|Base|Budget|Fix-PR|Deliverable|Repairs incident):")
 SLUG_MAX = 40
 # An issue rewritten in place (brain.brief --refs, loom#1229) keeps its
 # original title and text under this last section, quoted line by line, so
@@ -289,6 +289,10 @@ _HEADER_RULES = {
                      lambda v: "Foundational: must be yes"),
     "Deliverable": (lambda v: v == "answer",
                     lambda v: "Deliverable: must be answer"),
+    # The per-run budget the lane runner enforces (bus/run_budget.py):
+    # minutes of agent time and page fetches, like "45m 40f".
+    "Budget": (lambda v: bool(run_budget.LINE_RE.fullmatch(v)),
+               lambda v: "Budget: %r is not '<minutes>m <fetches>f', like '45m 40f'" % v),
     "Kind": (lambda v: v in ("research", "study", "memo", "outreach", "plan"),
              lambda v: "Kind: must be one of research, study, memo, outreach, or plan"),
 }
@@ -992,7 +996,8 @@ def render_brief(repo: str, issue: Dict[str, Any], lane: str, attempt: int = 1,
                   has_contract: bool = True, resume: Optional[Union[str, KeptBranch]] = None,
                   notes: Sequence[Tuple[str, str, str]] = (),
                   linked: Sequence[str] = (), demoted_models: str = "",
-                  claim: str = "", defaults: Sequence[str] = (), operator_review: bool = False) -> str:
+                  claim: str = "", defaults: Sequence[str] = (), operator_review: bool = False,
+                  budget: str = "") -> str:
     number = int(issue["number"])
     title = " ".join(str(issue.get("title") or "").split())
     headers, body = parse(issue.get("body"))
@@ -1021,6 +1026,10 @@ def render_brief(repo: str, issue: Dict[str, Any], lane: str, attempt: int = 1,
         out.append("Claim: %s" % claim)
     out += ["%s: %s" % (k, v) for k, v in headers.items()
             if k not in ("Not before", "After", "Priority", "Foundational", "Claim")]
+    if budget and "Budget" not in headers:
+        # The business default (docs/BUSINESS-MODE.md, section 15): a ticket
+        # that names its own Budget keeps it.
+        out.append("Budget: %s" % budget)
     if "Model" not in headers and headers.get("Difficulty") == "hard":
         # A hard ticket runs the lane's strongest model, not its default.
         from .factory import HARD_MODELS  # factory imports this module

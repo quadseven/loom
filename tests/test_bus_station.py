@@ -18486,9 +18486,16 @@ class BusinessDigestTest(Base):
         os.makedirs(os.path.dirname(spend_file), exist_ok=True)
         last_week = datetime(2030, 5, 5, 23, 0, 0, tzinfo=timezone.utc).timestamp()
         this_week = datetime(2030, 5, 6, 8, 0, 0, tzinfo=timezone.utc).timestamp()
+        ticket = "%s-99" % REPO.replace("/", ".")
         with open(spend_file, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"at": int(last_week), "slot": "anthropic-1", "cost_usd": 42.0}) + "\n")
-            fh.write(json.dumps({"at": int(this_week), "slot": "anthropic-1", "cost_usd": 7.5}) + "\n")
+            fh.write(json.dumps({"at": int(last_week), "slot": "anthropic-1",
+                                 "ticket": ticket, "cost_usd": 42.0}) + "\n")
+            fh.write(json.dumps({"at": int(this_week), "slot": "anthropic-1",
+                                 "ticket": ticket, "cost_usd": 7.5}) + "\n")
+            # Another repo's spend is not this repo's.
+            fh.write(json.dumps({"at": int(this_week), "slot": "anthropic-1",
+                                 "ticket": "example-owner.other-repo-4",
+                                 "cost_usd": 100.0}) + "\n")
         self.runner().business_digest()
         self.assertIn("Weekly cap: $100.00; spent this week: $7.50.", self.digest_body())
 

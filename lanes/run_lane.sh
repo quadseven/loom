@@ -352,6 +352,9 @@ clear_run_marker() {
 trap 'clear_run_marker; release_heavy_repo; release_check_slot; drop_build_output; drop_run_scratch; drop_check_home; stop_keepalive; github_auth_cleanup; rm -rf "$LOCK"' EXIT
 
 AGENT_TIMEOUT="${LOOM_AGENT_TIMEOUT:-3600}"
+# The lane's own bound, kept so each brief's Budget: minutes can lower it for
+# that brief only (bus/run_budget.py) and the next brief starts from it again.
+AGENT_TIMEOUT_MAX="$AGENT_TIMEOUT"
 NET_TIMEOUT="${LOOM_NET_TIMEOUT:-120}"
 CHECK_TIMEOUT="${LOOM_CHECK_TIMEOUT:-1800}"
 CHECK_WORKERS="${LOOM_CHECK_WORKERS:-2}"
@@ -5368,6 +5371,8 @@ agent_egress_watchdog() {
 }
 
 spend() { PYTHONPATH="$LOOM_ROOT" python3 -B -m bus.spend "$@"; }
+# The brief's Budget: line, minutes and page fetches (bus/run_budget.py).
+run_budget() { PYTHONPATH="$LOOM_ROOT" python3 -B -m bus.run_budget "$@"; }
 
 # The anthropic lanes spend API credits. The CLI's JSON result carries the
 # run's cost: the lane log gets the human-readable result, and
@@ -5716,6 +5721,21 @@ for BRIEF in "$INBOX"/*.md; do
   [ "$DELIVERABLE" != base-check ] || ISSUE_NUMBER=""
   LOG="$LOGDIR/$TICKET.log"
   LOG_TAIL_OK=0
+  # The brief's own run budget (bus/run_budget.py): its minutes lower this
+  # brief's agent timeout, and its fetch budget goes to the fetch broker.
+  BUDGET_SPEC="$(field Budget "$BRIEF" || true)"
+  BUDGET_MINUTES=0 BUDGET_FETCHES=0
+  AGENT_TIMEOUT="$AGENT_TIMEOUT_MAX"
+  if [ -n "$BUDGET_SPEC" ]; then
+    if BUDGET_VALUES="$(run_budget parse "$BUDGET_SPEC" 2>> "$LOG")"; then
+      BUDGET_MINUTES="${BUDGET_VALUES%% *}"
+      BUDGET_FETCHES="${BUDGET_VALUES##* }"
+      [ $((BUDGET_MINUTES * 60)) -ge "$AGENT_TIMEOUT" ] || AGENT_TIMEOUT=$((BUDGET_MINUTES * 60))
+    else
+      park "$BRIEF" "brief Budget: is not '<minutes>m <fetches>f': $BUDGET_SPEC"
+      continue
+    fi
+  fi
 
   # Ticket names become paths in the sandbox profile and the clone.
   if ! [[ "$TICKET" =~ ^[A-Za-z0-9._-]+$ ]]; then
@@ -6058,6 +6078,13 @@ for BRIEF in "$INBOX"/*.md; do
   # The job's proof that an agent started: without it a cluster run fails in
   # Actions (lanes/k8s/lane_job.py run), whatever this runner exits.
   [ "${LOOM_CLUSTER_RUNNER:-}" != 1 ] || : > "$LOGDIR/$TICKET.agent-ran"
+  # The run budget's clock, and the fetch log the fetch broker appends to
+  # (one line per read) with the budget it may not pass. The lane's logs are
+  # outside the sandbox tree, so the agent cannot rewrite its own count. The
+  # log is per ticket name, which carries the attempt, so it is never stale.
+  RUN_STARTED=$SECONDS
+  FETCH_LOG="$LOGDIR/$TICKET.fetches"
+  export LOOM_FETCH_LOG="$FETCH_LOG" LOOM_FETCH_BUDGET="$BUDGET_FETCHES"
   ( set -m
     (if [ -n "$HEAVY_LOCK" ]; then
        # This process group can outlive the runner. Keep its own PID in the lock.
@@ -6312,6 +6339,19 @@ for BRIEF in "$INBOX"/*.md; do
     ask_renew_key "$AUTH_WHY"
     park "$BRIEF" "agent exited $STATUS: $AUTH_WHY$TIMEDOUT_NOTE" auth
     break
+  fi
+  # The brief's run budget (bus/run_budget.py): its minutes bounded the agent
+  # above, and the fetch broker's logged reads are counted here. Either one
+  # spent parks the brief as a work failure that names the budget.
+  if [ -n "$BUDGET_SPEC" ]; then
+    BUDGET_SECONDS=$((SECONDS - RUN_STARTED))
+    BUDGET_READS=0
+    [ ! -f "$FETCH_LOG" ] || BUDGET_READS="$(wc -l < "$FETCH_LOG" | tr -d ' ')"
+    [[ "$BUDGET_READS" =~ ^[0-9]+$ ]] || BUDGET_READS=0
+    if ! BUDGET_WHY="$(run_budget over --minutes "$BUDGET_MINUTES" --seconds "$BUDGET_SECONDS" --fetches "$BUDGET_FETCHES" --used-fetches "$BUDGET_READS")"; then
+      park "$BRIEF" "$BUDGET_WHY" work
+      continue
+    fi
   fi
   if [ "$STATUS" -ne 0 ]; then park "$BRIEF" "agent exited $STATUS${FAIL_REASON:+: $FAIL_REASON}$TIMEDOUT_NOTE" "$FAIL_CLASS"; continue; fi
   if [ "$DELIVERABLE" = verify ]; then

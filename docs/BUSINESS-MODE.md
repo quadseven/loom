@@ -1,6 +1,8 @@
 # Business mode
 
-Status: design, not built. Written 2026-11-15. Tracked by epic #3061.
+Status: design, being built. Written 2026-11-15. Tracked by epic #3061.
+The open pull request cap, the per-run budget and the weekly spend cap are
+enforced by the station and the lane runner (#3074).
 
 Business mode points the Loom factory at a startup's private business
 repository instead of a code backlog. The lanes act as autonomous staff: they
