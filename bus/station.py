@@ -68,6 +68,7 @@ from . import rebuttal
 from . import readiness
 from . import lane_state, remote_checks, runners
 from . import station_beat
+from . import station_digest
 from . import scope_fit
 from . import shadow
 from . import urgency
@@ -13371,6 +13372,13 @@ class Station:
         except OSError as err:
             return ["Shadow ledger %s could not be read (%s)." % (path, type(err).__name__)]
 
+    def _digest_outage_lines(self, since: float) -> List[str]:
+        """GitHub outage windows overlapping since the last digest
+        (bus/station_digest.py), from the configured read-only history
+        source. Nothing when no source is configured; a source that
+        cannot be read or parsed is reported, never read as empty."""
+        return station_digest.digest_lines(since, self.now)
+
     def _digest_send(self, text: str) -> bool:
         """Every chunk of the digest to the channel, as the bot or through
         the webhook; False when any chunk failed or the secret is unreadable."""
@@ -13441,6 +13449,7 @@ class Station:
             lines.append(factory_line)
         lines.append(self._digest_merge_line(start))
         lines += self._digest_shadow_lines(start)
+        lines += self._digest_outage_lines(start)
         lines += scorecard.Scorecard(self.state, self.now).demotion_lines().values()
         if not self._digest_send("\n".join(lines)):
             _say("report digest %s not sent; next pass tries again" % slot)
