@@ -5182,6 +5182,10 @@ def human(gh: GitHub, repo: str, number: int, ask: str, *,
     try:
         settled = brief_check.person_hold_settled(
             gh, repo, issue, trusted_authors() if trusted is None else trusted)
+    except RateLimited:
+        # A rate limit is not "unsettled": stop instead of posting a fresh ask
+        # about a hold that may already be settled.
+        raise
     except (GitHubError, OSError):
         print("brain: could not read whether the person hold for %s#%d is settled; keeping the ask"
               % (repo, number), file=sys.stderr)

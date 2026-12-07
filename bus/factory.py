@@ -4565,6 +4565,10 @@ class Factory:
         """Keep an unreadable settlement from aborting a factory pass."""
         try:
             return brief_check.person_hold_settled(self.gh, repo, issue, sorted(self.trusted))
+        except RateLimited:
+            # A rate limit is not "unsettled": stop the pass and retry next beat
+            # instead of labelling a hold that may already be settled.
+            raise
         except (GitHubError, OSError):
             _say("could not read the settled person hold for %s#%s; treating it as unsettled"
                  % (repo, issue.get("number", "?")))

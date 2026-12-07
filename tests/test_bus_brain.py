@@ -5643,6 +5643,15 @@ class HumanAndRefsTests(unittest.TestCase):
             {"labels": ["needs:human"]},
         ])
 
+    def test_a_rate_limited_settlement_read_posts_no_ask(self):
+        fake = Fake(reply(200, item(6)), reply(201, {}), reply(200, {}))
+        with unittest.mock.patch.object(brain.brief_check, "person_hold_settled",
+                                        side_effect=brain.RateLimited("budget", 403, "", 0)):
+            with self.assertRaises(brain.RateLimited):
+                brain.human(GitHub("t", transport=fake), REPO, 6,
+                            "Kind: hardware\nBuy a test phone.\n")
+        self.assertEqual([call for call in fake.calls if call[0] != "GET"], [])
+
     def test_human_refusals_write_nothing(self):
         cases = [(item(6, labels=["loom:human"]), "Kind: money\nBuy it."),
                  (item(6), "Kind: money\nBuy it.\nDefault: Buy\nReversible: yes"),

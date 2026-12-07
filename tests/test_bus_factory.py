@@ -5480,6 +5480,15 @@ class Helpers(unittest.TestCase):
                                    side_effect=failure):
                 self.assertFalse(f._person_hold_settled(REPO, issue))
 
+    def test_a_rate_limited_settlement_read_stops_the_pass(self):
+        f = factory.Factory(FakeGitHub(), [REPO], NOW, trusted=[ME["login"]])
+        issue = {"number": 77, "labels": []}
+        limited = RateLimited("budget", 403, "", 0)
+        with mock.patch.object(factory.brief_check, "person_hold_settled",
+                               side_effect=limited):
+            with self.assertRaises(RateLimited):
+                f._person_hold_settled(REPO, issue)
+
     def test_a_finding_reposted_under_a_new_thread_id_still_counts_as_stuck(self):
         # The review bot may post the same finding again as a new thread, a
         # few lines lower after the round's edits: comparing ids alone read
