@@ -230,6 +230,49 @@ class PinTest(unittest.TestCase):
         pin.run(gh, SOURCE, NEW, "unittest", [spec], lambda _: b"archive", lambda _: None)
         self.assertEqual(gh.created, 0)
 
+    def test_a_target_may_watch_several_paths(self):
+        # The station's pin watches the dashboard and
+        # the runner code paths, so a runner-code merge also opens a bump.
+        spec = dict(SPEC, watch=["dashboard/", "bus/"])
+        self.assertEqual(pin.targets(json.dumps([spec]))[0]["watch"], ["dashboard/", "bus/"])
+        for bad in ([], [""], ["dashboard/", 7], ["../x"]):
+            with self.assertRaisesRegex(ValueError, "watch"):
+                pin.targets(json.dumps([dict(SPEC, watch=bad)]))
+
+    def test_a_watch_list_matches_any_listed_prefix(self):
+        self.assertTrue(pin.touches({"files": [{"filename": "bus/runners.py"}]},
+                                    ["dashboard/", "bus/"]))
+        self.assertTrue(pin.touches({"files": [{"filename": "dashboard/app.py"}]},
+                                    ["dashboard/", "bus/"]))
+        self.assertTrue(pin.touches({"files": [{"filename": "lanes/run_lane.sh",
+                                                "previous_filename": "lanes/k8s/pod.sh"}]},
+                                    ["dashboard/", "lanes/k8s/"]))
+        self.assertFalse(pin.touches({"files": [{"filename": "docs/lanes.md"},
+                                                {"filename": "tests/test_pin.py"}]},
+                                     ["dashboard/", "bus/"]))
+
+    def test_a_merge_under_a_second_watched_path_opens_the_pin_pull_request(self):
+        gh = FakeGitHub()
+        gh.files = [{"filename": "bus/runners.py"}]
+        pin.run(gh, SOURCE, NEW, "unittest", [dict(SPEC, watch=["dashboard/", "bus/"])],
+                lambda _: b"archive", lambda _: None)
+        self.assertEqual(gh.created, 1)
+        self.assertEqual(gh.labels, [pin.PIN_LABEL])
+        # The generated body names the watched paths, so a bump that came
+        # from bus/ does not claim a dashboard change.
+        self.assertIn("watched path (dashboard/, bus/)", gh.pull["body"])
+
+    def test_a_merge_touching_no_watched_path_opens_no_pin_pull_request(self):
+        gh = FakeGitHub()
+        gh.files = [{"filename": "docs/lanes.md"}]
+        logs = []
+        pin.run(gh, SOURCE, NEW, "unittest", [dict(SPEC, watch=["dashboard/", "bus/"])],
+                lambda _: b"archive", logs.append)
+        self.assertEqual(gh.created, 0)
+        self.assertIsNone(gh.branch)
+        self.assertTrue(any("nothing under dashboard/, bus/ changed" in line for line in logs),
+                        logs)
+
 
 class PinRebuildTest(unittest.TestCase):
     """The pin branch is rebuilt from the default branch's head on every
