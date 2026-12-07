@@ -114,10 +114,12 @@ if ! github_auth_mint --cache-file "$STATE_DIR/app-token.json"; then
   exit 1
 fi
 deploy
-if [ -n "${LOOM_PIN_TARGETS:-}" ] && [ "${LOOM_DEPLOY:-1}" != 0 ] &&
-   [ "$(g symbolic-ref --short -q HEAD)" = "$BRANCH" ]; then
-  LOOM_SELF_REPO="${LOOM_SELF_REPO:-$(g remote get-url origin | sed -E 's#^.*[:/]([^/]+/[^/]+)$#\1#; s#\.git$##')}" \
-    python3 -m bus.pin || say "pin pass failed; will retry on the next station pass"
+if [ -n "${LOOM_PIN_TARGETS:-}" ]; then
+  if [ -z "${LOOM_SELF_REPO:-}" ] && g symbolic-ref --short -q HEAD >/dev/null 2>&1; then
+    LOOM_SELF_REPO="$(g remote get-url origin | sed -E 's#^.*[:/]([^/]+/[^/]+)$#\1#; s#\.git$##')"
+    export LOOM_SELF_REPO
+  fi
+  python3 -m bus.pin || say "pin pass failed; will retry on the next station pass"
 fi
 # Not exec: the EXIT trap removes the gh config directory after the pass.
 cd "$REPO_ROOT" && python3 -m bus station
