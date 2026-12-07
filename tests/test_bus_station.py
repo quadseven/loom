@@ -11261,10 +11261,26 @@ class StatusTest(Base):
         jobs = "PID\tStatus\tLabel\n%d\t0\tcom.loom.station\n" % os.getpid()
         with mock.patch.object(station.sys, "platform", "darwin"), \
                 mock.patch.object(station.subprocess, "run", return_value=mock.Mock(stdout=jobs)), \
-                mock.patch.dict(os.environ, {"LOOM_RUNNER_SLOTS": "free-openrouter"}):
+                mock.patch.dict(os.environ, {"LOOM_RUNNER_SLOTS": "free-openrouter codex-4"}):
             st._refresh_lane_jobs()
         self.assertTrue(os.path.isfile(os.path.join(usage, "codex-4.json")))
         self.assertNotEqual(st._lane_state("codex-4").reason, "No lane job")
+
+    def test_a_slot_the_allowlist_does_not_name_loses_its_stale_heartbeat(self):
+        # The setting routes only the slots it names: an unnamed slot has
+        # neither a local job nor a runner, so the station no longer feeds
+        # it and its stale heartbeat goes.
+        self.heartbeat("codex-4", age=3600)
+        st = station.Station(GitHub("token", transport=self.fake), self.settings)
+        usage = os.path.join(self.home, "state", "usage")
+        os.utime(os.path.join(usage, "codex-4.json"),
+                 (st.now - 3600, st.now - 3600))
+        jobs = "PID\tStatus\tLabel\n%d\t0\tcom.loom.station\n" % os.getpid()
+        with mock.patch.object(station.sys, "platform", "darwin"), \
+                mock.patch.object(station.subprocess, "run", return_value=mock.Mock(stdout=jobs)), \
+                mock.patch.dict(os.environ, {"LOOM_RUNNER_SLOTS": "free-openrouter"}):
+            st._refresh_lane_jobs()
+        self.assertFalse(os.path.isfile(os.path.join(usage, "codex-4.json")))
 
     def test_existing_issue_is_reused(self):
         self.fake.lanes_issues = [{"number": 1}]

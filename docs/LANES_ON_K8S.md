@@ -124,8 +124,8 @@ today's heavy capacity. The station dispatches only what the pool can start
 after the 30 minute queue limit.
 
 Concurrency is per slot, so slots are the parallelism: codex-2 to codex-8
-first, codex-9 to codex-16 after the sizing ticket. New slots deploy by merge
-through `TRACKED_SLOTS`, which needs no plist change.
+first, codex-9 to codex-16 after the sizing ticket. A new slot deploys by
+merge when `LOOM_RUNNER_SLOTS` names it, which needs no plist change.
 
 ## Constraints that stay
 

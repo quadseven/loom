@@ -140,40 +140,28 @@ class RunnersTest(unittest.TestCase):
     def test_no_slot_is_a_runner_slot_by_default(self):
         self.assertEqual(runners.runner_slots({}), [])
         self.assertEqual(runners.runner_slots({"LOOM_RUNNER_SLOTS": "codex claude zen, free-kilo"}),
-                         ["claude", "zen", "free-kilo", "free-openrouter", "zai", "workersai",
-                          "opencode-go-1", "opencode-go-2", "opencode-go-3", "opencode-go-4",
-                          "anthropic-2", "anthropic-3", "anthropic-4", "anthropic-5",
-                          "anthropic-6", "anthropic-7", "anthropic-8",
-                          "codex-2", "codex-3", "codex-4", "codex-5",
-                          "codex-6", "codex-7", "codex-8"])
+                         ["claude", "zen", "free-kilo"])
 
     def test_copilot_can_be_configured_as_a_runner_slot(self):
-        self.assertEqual(runners.runner_slots({"LOOM_RUNNER_SLOTS": "copilot"}),
-                         ["copilot", "free-openrouter", "zai", "zen", "workersai", "opencode-go-1",
-                          "opencode-go-2", "opencode-go-3", "opencode-go-4",
-                          "anthropic-2", "anthropic-3", "anthropic-4", "anthropic-5",
-                          "anthropic-6", "anthropic-7", "anthropic-8",
-                          "codex-2", "codex-3", "codex-4", "codex-5",
-                          "codex-6", "codex-7", "codex-8"])
+        self.assertEqual(runners.runner_slots({"LOOM_RUNNER_SLOTS": "copilot"}), ["copilot"])
 
-    def test_a_station_with_runner_slots_also_runs_the_tracked_slots(self):
-        # A plist changes only by reinstalling, which also replaces every
-        # lane; a tracked slot deploys by merge, beside the Mac lane it will
-        # replace (loom#2413).
+    def test_runner_slots_is_an_explicit_allowlist(self):
+        # Naming the Codex slots routes those seven alone. The tracked
+        # workersai and opencode-go slots stay on the Mac lanes that feed
+        # them: a slot is fed one way, and a plist changes only by
+        # reinstalling, which also replaces every lane (loom#2413).
+        self.assertEqual(
+            runners.runner_slots({"LOOM_RUNNER_SLOTS":
+                                  "codex-2 codex-3 codex-4 codex-5 codex-6 codex-7 codex-8"}),
+            ["codex-2", "codex-3", "codex-4", "codex-5", "codex-6", "codex-7", "codex-8"])
         self.assertEqual(runners.runner_slots({"LOOM_RUNNER_SLOTS": "free-gemma"}),
-                         ["free-gemma", "free-openrouter", "zai", "zen", "workersai", "opencode-go-1",
-                          "opencode-go-2", "opencode-go-3", "opencode-go-4",
-                          "anthropic-2", "anthropic-3", "anthropic-4", "anthropic-5",
-                          "anthropic-6", "anthropic-7", "anthropic-8",
-                          "codex-2", "codex-3", "codex-4", "codex-5",
-                          "codex-6", "codex-7", "codex-8"])
+                         ["free-gemma"])
 
     def test_the_base_anthropic_slot_can_be_selected_explicitly(self):
         slots = runners.runner_slots({"LOOM_RUNNER_SLOTS": "anthropic, free-gemma"})
-        self.assertEqual(slots[:2], ["anthropic", "free-gemma"])
-        self.assertEqual([slot for slot in slots if slot.startswith("anthropic-")],
-                         ["anthropic-%d" % n for n in range(2, 9)])
-        self.assertEqual(slots[-7:], ["codex-%d" % n for n in range(2, 9)])
+        self.assertEqual(slots, ["anthropic", "free-gemma"])
+        self.assertNotIn("anthropic-2", slots)
+        self.assertNotIn("codex-2", slots)
 
     def test_workersai_is_a_tracked_slot_with_its_account_parameter(self):
         settings = runners.lane_settings("workersai", {
@@ -221,7 +209,10 @@ class RunnersTest(unittest.TestCase):
     def test_a_runner_slot_takes_public_repos_only(self):
         with mock.patch.dict(os.environ, {"LOOM_RUNNER_SLOTS": "opencode-go-2"}):
             self.assertTrue(station.needs_public_repo("opencode-go-2", "opencode-go/beam-free"))
-            self.assertTrue(station.needs_public_repo("opencode-go-3", "opencode-go/beam-free"))
+            # The allowlist routes the named slot only, so an unnamed
+            # sibling opencode-go slot is no runner slot and keeps its
+            # lane's own public rule.
+            self.assertFalse(station.needs_public_repo("opencode-go-3", "opencode-go/beam-free"))
         with mock.patch.dict(os.environ, {"LOOM_RUNNER_SLOTS": ""}):
             self.assertFalse(station.needs_public_repo("opencode-go-2", "opencode-go/beam-free"))
 

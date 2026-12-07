@@ -3325,14 +3325,15 @@ uses its broker session file. API lanes include anthropic, opencode-go, zen,
 openrouter, zai, workersai, the free provider slots and spark (both through
 the gateway). The agy lane stays local.
 
-Enabling cluster runners also includes the tracked slots `anthropic-2`
-through `anthropic-8`. To move the base `anthropic` slot as well, include it
-in `LOOM_RUNNER_SLOTS`. Stop any local runner for a slot before taking its
-briefs on the cluster, and include the moved slots in `LOOM_RUNNER_SLOTS`
-when reinstalling to keep those local jobs disabled. The pods need the
-Claude CLI, access to the Anthropic API, and permission to read the shared
-`LOOM_ANTHROPIC_KEY_SSM` parameter. The API key uses the same staged SSM
-path as OpenCode Go.
+`LOOM_RUNNER_SLOTS` is an explicit allowlist: only the slots it names run on
+cluster runners, so naming `codex-2` through `codex-8` moves those alone and
+leaves the tracked workersai and opencode-go slots on the lanes that feed
+them. To move the base `anthropic` slot, name it too. Stop any local runner
+for a slot before taking its briefs on the cluster, and include the moved
+slots in `LOOM_RUNNER_SLOTS` when reinstalling to keep those local jobs
+disabled. The pods need the Claude CLI, access to the Anthropic API, and
+permission to read the shared `LOOM_ANTHROPIC_KEY_SSM` parameter. The API
+key uses the same staged SSM path as OpenCode Go.
 
 The runner image carries the lane runner's tools, not every tool a repo's
 check calls. A base check that fails there before the agent runs (exit 125
@@ -3480,10 +3481,11 @@ skips both. The real controls are:
   any outside collaborator's pull request (managed in the private
   infrastructure code).
 
-`bus/runners.py` TRACKED_SLOTS names slots that run here wherever any runner
-slot does, with the settings the station's plist lacks. They deploy by merge,
-beside the Mac lane they will replace, because a plist changes only through a
-reinstall that replaces every lane. docs/LANE_RUNNERS_PLAN.md holds the plan.
+`bus/runners.py` TRACKED_SLOTS holds the runner slots' settings, which the
+station's plist lacks. A tracked slot runs here only when `LOOM_RUNNER_SLOTS`
+names it, so naming one deploys it by merge, beside the Mac lane it will
+replace, because a plist changes only through a reinstall that replaces every
+lane. docs/LANE_RUNNERS_PLAN.md holds the plan.
 
 For tracked opencode-go slots only, a missing station key-path setting falls
 back to that slot's installed `com.loom.<slot>.plist` in

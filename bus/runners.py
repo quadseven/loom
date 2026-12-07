@@ -83,10 +83,10 @@ INPUT_LIMIT = 65535
 # lanes whose key the workflow's role can read, and gateway-served spark/free.
 RUNNER_LANES = ("codex", "claude", "anthropic", "opencode-go", "zen", "openrouter", "zai",
                 "workersai", "free", "spark", "copilot")
-# Slots that run on cluster runners wherever any runner slot does, with the
-# settings the station's plist does not hold. A plist changes only by a
-# reinstall, which replaces every lane; these deploy by merge, beside the Mac
-# lane they will replace (docs/LANE_RUNNERS_PLAN.md).
+# The runner slots' settings, which the station's plist does not hold. A slot
+# runs on cluster runners only when LOOM_RUNNER_SLOTS names it: naming one of
+# these slots needs no plist change, because a plist changes only by a
+# reinstall, which replaces every lane (docs/LANE_RUNNERS_PLAN.md).
 TRACKED_SLOTS = {
     "free-openrouter": {"LOOM_FREE_OPENROUTER_MODEL": "free/openrouter"},
     "zai": {"LOOM_ZAI_MODEL": "zai/glm-4.7-flash",
@@ -207,13 +207,13 @@ def _prefix(name: str) -> str:
 
 
 def runner_slots(env: Optional[Dict[str, str]] = None) -> List[str]:
-    """The slots LOOM_RUNNER_SLOTS sends to cluster runners, then TRACKED_SLOTS:
-    known slots of a RUNNER_LANES provider only. Empty by default, so nothing
-    changes until the operator sets it."""
+    """The slots LOOM_RUNNER_SLOTS names, exactly: an explicit allowlist, so
+    naming codex-2 through codex-8 routes those alone and not the tracked
+    workersai or opencode-go slots a station feeds locally. Known slots of a
+    RUNNER_LANES provider only, base codex excluded. Empty by default, so
+    nothing changes until the operator sets it."""
     env = os.environ if env is None else env
     names = [n for n in re.split(r"[\s,]+", str(env.get("LOOM_RUNNER_SLOTS") or "").strip()) if n]
-    if names:
-        names += list(TRACKED_SLOTS)
     return [n for n in dict.fromkeys(names)
             if n in LANES and provider(n) in RUNNER_LANES and n != "codex"]
 
