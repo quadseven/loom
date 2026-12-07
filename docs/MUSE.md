@@ -14,6 +14,11 @@ documented installer or outbox installer, at the paths that script expects;
 then verify the gate with a real Muse merge. This repo alone cannot supply or
 verify that VM installation.
 
+Muse merges stay behind that gate: a merge by Muse counts only when a
+non-author fleet reviewer has posted an approving verdict for the current
+head (the `fleet:review` marker), the same rule shadow mode set on
+2026-11-15. No direct merge path is added for Muse.
+
 For the direct channel, the tick's read command is the `buzz messages thread`
 command in Step 0 below, using the channel and event IDs shown there. If it
 fails, record the exact command and complete error. On the lane machine,
