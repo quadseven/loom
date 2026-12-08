@@ -6,12 +6,13 @@ import re
 import unittest
 from pathlib import Path
 
+from bus.metrics import GENERIC_TERMS
+
 REPO = Path(__file__).resolve().parents[1]
 BRIEFS = REPO / "station" / "brief-templates"
 NAMES = ("BRIEF.md", "LEAD.md", "CLOSER.md", "DESK.md", "ESCALATION.md")
 PRIVATE = re.compile(
-    r"(?i)\b(?:wow|warcraft|guild|raid|realm|dungeon|playerbot)\b"
-    r"|claude-stuff|/var/lib/rex|quadseven|\bEvan\b"
+    GENERIC_TERMS.pattern + r"|claude-stuff|/var/lib/rex|quadseven|\bEvan\b"
 )
 REF = re.compile(r"\b[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?#\d+")
 
