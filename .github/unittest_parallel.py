@@ -61,22 +61,30 @@ def worker_count(item_count: int, cpu_count: int | None,
 
 
 def is_git_shim(path: Path) -> bool:
-    """Whether a git executable is the fleet session shim, by its header text."""
+    """Whether a git executable is a wrapper script, by its header text.
+
+    The fleet session shim says so in its header. Any other git whose file
+    starts with a shebang is a script too, and a real git is a compiled
+    binary: an agent harness can put a scripted git wrapper early on PATH,
+    and a test child that resolves it has every commit rewritten (identity
+    trailers) and some subcommands reshaped. Wrappers leave the child PATH
+    whenever a compiled git remains."""
     try:
         with path.open("r", errors="replace") as handle:
             head = "".join(handle.readline() for _ in range(5))
     except OSError:
         return False
-    return "git shim" in head
+    return "git shim" in head or head.startswith("#!")
 
 
 def child_env(test_dir: Path) -> dict[str, str]:
-    """Environment for test children: isolated Git config, no fleet git shim.
+    """Environment for test children: isolated Git config, no git wrapper.
 
     Every test child runs Git only against throwaway repositories, so the
     session shim's pre-push privacy scan guards nothing there and only fails
-    in a sandbox that cannot reach its deny list. Directories whose git is
-    the shim leave PATH and FLEET_* variables are dropped. With no other git
+    in a sandbox that cannot reach its deny list, and a scripted wrapper
+    would rewrite the commits they assert on. Directories whose git is a
+    wrapper leave PATH and FLEET_* variables are dropped. With no other git
     on PATH, PATH stays as it was."""
     env = os.environ.copy()
     for key in tuple(env):
@@ -222,8 +230,8 @@ def main() -> int:
     # and must never meet the fleet git shim, whose pre-push scan reaches the
     # publication deny list and AWS.
     if real_git(child_env(test_dir)) is None:
-        print("no real git on PATH (only the fleet git shim, or none); "
-              "install git or add its directory to PATH before running tests",
+        print("no real git on PATH (only scripted git wrappers, or none); "
+              "install a compiled git or add its directory to PATH before running tests",
               file=sys.stderr)
         return 2
     push_error = local_push_check(test_dir)
