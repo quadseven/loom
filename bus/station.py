@@ -559,6 +559,11 @@ ROLL_SIGNAL_EVERY = 3600
 ROLL_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,99}")
 PIN_SHIP_SETTLE = 3600
 PIN_SHIPS_FILE = "pin_ships.json"
+# The pinned cluster station runs the dashboard pin pass (bus.pin) from its
+# own pass when LOOM_PIN_TARGETS names a target and LOOM_DEPLOY=0 (loom#3864),
+# at most once every PIN_PASS_EVERY seconds; PIN_PASS_FILE keeps the last run.
+PIN_PASS_EVERY = 300
+PIN_PASS_FILE = "pin_pass.json"
 # Compare answers by "repo commit revision" for two full commit SHAs: whether
 # one carries the other never changes, so each pair is asked once (loom#2357).
 # A 404 or an answer with no status is never kept; the oldest go past the cap.
@@ -1231,6 +1236,7 @@ class Settings:
                  scope_model: str = "",
                  metrics_goal: str = "",
                  transcript_url: str = "",
+                 transcript_spool_dir: str = "",
                  fabric_key_ssm: str = "",
                  transcript_token_ssm: str = "",
                  watched: Optional[List[Tuple[str, str]]] = None,
@@ -1432,6 +1438,7 @@ class Settings:
         self.metrics_reserve = metrics_reserve
         self.metrics_seconds = metrics_seconds
         self.transcript_url = transcript_url
+        self.transcript_spool_dir = transcript_spool_dir
         # SSM name of the Fabric workspace key (bus/fabric.py); empty, no question.
         self.fabric_key_ssm = fabric_key_ssm
         self.fabric_review_notes = fabric_review_notes
@@ -1502,6 +1509,7 @@ class Settings:
                    metrics_seconds=_positive_int(env.get("LOOM_METRICS_SECONDS", ""),
                                                  metrics.STEP_SECONDS),
                    transcript_url=env.get("LOOM_TRANSCRIPT_URL", "").strip(),
+                   transcript_spool_dir=env.get("LOOM_TRANSCRIPT_SPOOL_DIR", "").strip(),
                    fabric_key_ssm=env.get("LOOM_FABRIC_KEY_SSM", "").strip(),
                    fabric_review_notes=env.get("LOOM_FABRIC_REVIEW_NOTES", "").strip(),
                    review_sweep=review_sweep_mod.Config.from_env(env),
@@ -17004,18 +17012,25 @@ class Station:
     def _report_transcript_coverage(self, runs: Optional[List[invariants.Run]]) -> None:
         if not runs:
             return
-        if not (self.s.transcript_url and self.s.transcript_token_ssm):
+        direct = bool(self.s.transcript_url and self.s.transcript_token_ssm)
+        if not direct and not self.s.transcript_spool_dir:
             _say("transcript coverage: dashboard upload settings are missing")
             return
-        token = self._transcript_token()
-        if token is None:
-            return
-        try:
-            url = brain_memory.dashboard_url(self.s.transcript_url, transcripts.COVERAGE_PATH)
-            slots = self.fetch_transcript_coverage(url, token).get("slots")
-        except (OSError, ValueError):
-            _say("transcript coverage: dashboard read unavailable")
-            return
+        if direct:
+            token = self._transcript_token()
+            if token is None:
+                return
+            try:
+                url = brain_memory.dashboard_url(self.s.transcript_url, transcripts.COVERAGE_PATH)
+                slots = self.fetch_transcript_coverage(url, token).get("slots")
+            except (OSError, ValueError):
+                _say("transcript coverage: dashboard read unavailable")
+                return
+        else:
+            slots = transcripts.coverage_slots(self.s.transcript_spool_dir, self.now)
+            if slots is None:
+                _say("transcript coverage: dashboard read unavailable")
+                return
         if not isinstance(slots, list) or not all(isinstance(slot, str) for slot in slots):
             _say("transcript coverage: dashboard sent an invalid slot list")
             return
@@ -17024,12 +17039,22 @@ class Station:
             _say("transcript coverage: no stored run in the last 24 hours for " + ", ".join(sorted(missing)))
 
     def upload_transcripts(self) -> None:
-        """Upload each finished run's transcript to the dashboard once. A
+        """Upload or spool each finished run's transcript once. A
         failed upload is tried again on the next pass, UPLOAD_TRIES times in
         all. The first pass records the runs already finished as old: only
         runs that finish after uploads are turned on are sent."""
-        if not (self.s.transcript_url and self.s.transcript_token_ssm):
+        direct = bool(self.s.transcript_url and self.s.transcript_token_ssm)
+        spool = self.s.transcript_spool_dir if not direct else ""
+        if not direct and not spool:
             return
+        if spool:
+            try:
+                removed = transcripts.prune_spool(spool, time.time())
+            except OSError as err:
+                _say("could not inspect the transcript spool (%s)" % type(err).__name__)
+                return
+            if removed:
+                _say("removed %d expired transcript spool file(s)" % removed)
         path = os.path.join(self.state, "transcripts.json")
         ledger = _read_json(path, None)
         first = ledger is None
@@ -17037,6 +17062,13 @@ class Station:
             ledger = {}
         if not isinstance(ledger, dict):
             raise StateError("state file %s does not hold an object" % path)
+        # A cluster may inherit the direct uploader's ledger. Turning on the
+        # spool must not backfill every old lane run missing from that ledger.
+        spool_started = ledger.get("__spool_started__") if spool else None
+        if spool and not isinstance(spool_started, (int, float)):
+            spool_started = int(time.time())
+            ledger["__spool_started__"] = spool_started
+            _write_json(path, ledger)
         token: Optional[str] = None
         sent = 0
         for key, tick, build in self._transcript_runs():
@@ -17046,7 +17078,7 @@ class Station:
                 continue
             if not isinstance(rec, int) or isinstance(rec, bool) or sent >= UPLOAD_PER_PASS:
                 continue
-            if token is None:
+            if direct and token is None:
                 token = self._transcript_token()
                 if token is None:
                     return
@@ -17058,6 +17090,21 @@ class Station:
                 _say("skipped the transcript of %s: %s" % (key, err))
                 self._record(ledger, key, tick, "no ticket")
                 _write_json(path, ledger)
+                continue
+            if spool:
+                finished = datetime.fromisoformat(body["finished_at"].replace("Z", "+00:00"))
+                if finished.timestamp() < spool_started:
+                    self._record(ledger, key, tick, "old")
+                    _write_json(path, ledger)
+                    continue
+                try:
+                    transcripts.spool_body(spool, key, tick, body)
+                except (OSError, ValueError) as err:
+                    _say("could not spool the transcript of %s (%s)" % (key, type(err).__name__))
+                    return
+                self._record(ledger, key, tick, "spooled")
+                _write_json(path, ledger)
+                sent += 1
                 continue
             try:
                 self.upload(self.s.transcript_url, token, body)
@@ -19761,7 +19808,7 @@ class Station:
                 _say("cannot list lane %s's inbox, so no lane log is removed: %s" % (lane, err))
                 return None
         pending: Set[str] = set()
-        if self.s.transcript_url and self.s.transcript_token_ssm:
+        if (self.s.transcript_url and self.s.transcript_token_ssm) or self.s.transcript_spool_dir:
             ledger = _read_json(os.path.join(self.state, "transcripts.json"), None, strict=False)
             if not isinstance(ledger, dict):
                 return None
@@ -20282,6 +20329,28 @@ class Station:
         self._remote_ticker = remote_checks.Ticker(make, _say)
         self._remote_ticker.start()
 
+    def run_pinned_pin_pass(self) -> None:
+        """Run the dashboard pin pass (bus.pin) from the station pass in
+        pinned mode (loom#3864). The cluster pod runs the pinned tarball with
+        no .git and LOOM_DEPLOY=0, so nothing else calls the pass and it reads
+        the revision from the API. It runs only when LOOM_PIN_TARGETS names a
+        target, and at most once every PIN_PASS_EVERY seconds."""
+        if not os.environ.get("LOOM_PIN_TARGETS", "").strip():
+            return
+        if os.environ.get("LOOM_DEPLOY", "1") != "0":
+            return
+        path = os.path.join(self.state, PIN_PASS_FILE)
+        saved = _read_json(path, {}, strict=False)
+        last = saved.get("at") if isinstance(saved, dict) else None
+        if isinstance(last, (int, float)) and not isinstance(last, bool) \
+                and 0 <= self.now - last < PIN_PASS_EVERY:
+            return
+        from . import pin
+        if pin.main():
+            _say("pin pass failed; will retry on the next station pass")
+            return
+        _write_json(path, {"at": self.now})
+
     def run_pass(self) -> None:
         self.start_remote_check_ticker()
         self.capture_pod_logs()
@@ -20317,6 +20386,15 @@ class Station:
                 raise
             except (GitHubError, OSError, runners.ReportError) as err:
                 _say("tend_remote_checks failed: %s" % err)
+            # The pinned cluster station has no other caller for the dashboard
+            # pin pass; it runs here, throttled, before the heavy reads
+            # (loom#3864). Its own client spends no part of the pass target.
+            try:
+                self._timed(self.run_pinned_pin_pass)
+            except RateLimited:
+                raise
+            except (GitHubError, OSError, ValueError) as err:
+                _say("run_pinned_pin_pass failed: %s" % err)
             self.report_outcomes()
             # A ticket left loom:running after its run ended counts as lane
             # load, so it is settled before queued tickets look for a lane.
@@ -20658,6 +20736,7 @@ def run(settings: Settings, gh: Optional[GitHub] = None, **hooks: Any) -> int:
         # The cross-host guard (loom#3050), when LOOM_STATION_LEASE=1: only the
         # station holding the lease runs, and its state writes are fenced by
         # the lease's epoch. The flock above stays as the same-host guard.
+        keeper = None
         try:
             lease = station_lease.select(os.environ, settings.home)
             if lease is not None:
@@ -20665,6 +20744,10 @@ def run(settings: Settings, gh: Optional[GitHub] = None, **hooks: Any) -> int:
                     _say("another station holds the lease; standing down")
                     return 0
                 state_store.use(station_lease.FencedStore(state_store.active(), lease))
+                # Beat through the pass's silent steps (loom#3624): a step
+                # longer than the TTL with no state write would otherwise
+                # lose the lease to a standby mid-pass.
+                keeper = station_lease.Keeper.begin(os.environ, settings.home, lease)
         except (ValueError, StateError) as err:
             _say("stopping: %s" % err)
             return 1
@@ -20673,6 +20756,8 @@ def run(settings: Settings, gh: Optional[GitHub] = None, **hooks: Any) -> int:
             return _inbox_pass(settings, state, gh, hooks, lease)
         finally:
             _disarm_pass_deadline(deadline)
+            if keeper is not None:
+                keeper.stop()
     finally:
         os.close(fd)
 

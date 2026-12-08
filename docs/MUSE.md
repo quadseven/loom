@@ -239,6 +239,46 @@ line as it is, so the next reader can see which host answered. Exit 2 means
 no usable base: say which sources it named. Never claim a count from a
 failed read.
 
+## Investigation notebooks
+
+For a product fault that crosses its existing escalation threshold, recurs,
+or stays unexplained after a substantive investigation, keep one Datadog
+notebook per canonical GitHub issue when notebook writes are available. This
+includes repeated WoW stuck reports. Group members with the same cause under
+the issue; do not create a notebook for each member or each poll. The issue
+remains the canonical ticket and acceptance record.
+
+Use `pup` with the installed version's help. Check `pup notebooks list` for
+the issue before creating a notebook, then record the notebook ID and URL in
+the private issue ledger. Start the first Markdown cell with the canonical
+issue link. Before each later edit, get the current notebook and check a
+stable issue, UTC time, and event marker so a retry does not duplicate an
+entry. Add an entry only when the diagnosis, state, or proof changes.
+
+Keep the notebook detailed and static. Record the UTC onset and recovery,
+affected group, expected and observed behavior, failure boundary, timeline,
+build or commit, proven findings separately from hypotheses, tests and
+results, mitigation, owner, next check, and final verification. Link relevant
+issues and pull requests. For a Datadog finding, link the exact log, trace,
+or monitor view and record its narrow query, absolute UTC window, result
+count, and only a few redacted fields that prove the point. If telemetry is
+absent, state that limitation and link the available issue or source evidence;
+never invent a Datadog observation.
+
+Protect usage: inspect existing linked evidence first. Search only a known
+service and symptom, in an absolute window of at most two hours, with at most
+50 results. Start with one query per relevant service and incident window;
+sample another window only to test a concrete hypothesis. Record the query
+count. Use Markdown cells rather than live query widgets, auto refresh, broad
+templates, or scheduled searches. Do not enable ingestion, agents, indexes,
+monitors, or integrations for this workflow. Do not put credentials, personal
+data, private network details, or raw log dumps into a notebook.
+
+Check CLI availability and notebook permissions before writing. If `pup` is
+missing or a read-only credential returns 403, keep investigating in the
+GitHub issue and record that notebook writing is unavailable. Do not change
+credentials or permissions to complete this step.
+
 ## Operate, do not report
 
 When a diagnosis needs live evidence, read it directly before deciding or

@@ -11261,10 +11261,26 @@ class StatusTest(Base):
         jobs = "PID\tStatus\tLabel\n%d\t0\tcom.loom.station\n" % os.getpid()
         with mock.patch.object(station.sys, "platform", "darwin"), \
                 mock.patch.object(station.subprocess, "run", return_value=mock.Mock(stdout=jobs)), \
-                mock.patch.dict(os.environ, {"LOOM_RUNNER_SLOTS": "free-openrouter"}):
+                mock.patch.dict(os.environ, {"LOOM_RUNNER_SLOTS": "free-openrouter codex-4"}):
             st._refresh_lane_jobs()
         self.assertTrue(os.path.isfile(os.path.join(usage, "codex-4.json")))
         self.assertNotEqual(st._lane_state("codex-4").reason, "No lane job")
+
+    def test_a_slot_the_allowlist_does_not_name_loses_its_stale_heartbeat(self):
+        # The setting routes only the slots it names: an unnamed slot has
+        # neither a local job nor a runner, so the station no longer feeds
+        # it and its stale heartbeat goes.
+        self.heartbeat("codex-4", age=3600)
+        st = station.Station(GitHub("token", transport=self.fake), self.settings)
+        usage = os.path.join(self.home, "state", "usage")
+        os.utime(os.path.join(usage, "codex-4.json"),
+                 (st.now - 3600, st.now - 3600))
+        jobs = "PID\tStatus\tLabel\n%d\t0\tcom.loom.station\n" % os.getpid()
+        with mock.patch.object(station.sys, "platform", "darwin"), \
+                mock.patch.object(station.subprocess, "run", return_value=mock.Mock(stdout=jobs)), \
+                mock.patch.dict(os.environ, {"LOOM_RUNNER_SLOTS": "free-openrouter"}):
+            st._refresh_lane_jobs()
+        self.assertFalse(os.path.isfile(os.path.join(usage, "codex-4.json")))
 
     def test_existing_issue_is_reused(self):
         self.fake.lanes_issues = [{"number": 1}]
@@ -14182,6 +14198,48 @@ class TranscriptUploadTest(Base):
         self.assertFalse(os.path.exists(
             os.path.join(self.home, "state", "station", "transcripts.json")))
 
+    def test_a_non_codex_run_is_spooled_without_dashboard_network_or_token(self):
+        self.settings.transcript_url = ""
+        self.settings.transcript_token_ssm = ""
+        self.settings.transcript_spool_dir = os.path.join(self.home, "state", "transcript-spool")
+        self.go()
+        self.finish("S1", lane="spark")
+        self.go()
+        pending = list(Path(self.settings.transcript_spool_dir, "pending").glob("*.json"))
+        self.assertEqual(len(pending), 1)
+        body = json.loads(pending[0].read_text())
+        self.assertEqual((body["ticket"], body["slot"], body["outcome"]),
+                         (self.ref("S1"), "spark", "done"))
+        self.assertEqual(self.ledger()["spark/S1"], "spooled")
+        self.assertEqual((self.sent, self.reads), ([], 0))
+        self.go()
+        self.assertEqual(len(list(Path(self.settings.transcript_spool_dir, "pending").glob("*.json"))), 1)
+
+    def test_a_full_spool_retries_and_keeps_the_lane_log(self):
+        self.settings.transcript_url = ""
+        self.settings.transcript_spool_dir = os.path.join(self.home, "state", "transcript-spool")
+        self.go()
+        self.finish("S2", lane="spark")
+        with mock.patch.object(station.transcripts, "spool_body", side_effect=OSError("full")):
+            out = self.go()
+        self.assertIn("could not spool the transcript of spark/S2 (OSError)", out)
+        self.assertNotIn("spark/S2", self.ledger())
+        st = station.Station(GitHub("token", transport=self.fake), self.settings)
+        self.assertIn("spark/S2", st._logs_kept()[1])
+        self.go()
+        self.assertEqual(self.ledger()["spark/S2"], "spooled")
+
+    def test_enabling_spool_with_an_existing_ledger_does_not_backfill_old_runs(self):
+        self.settings.transcript_url = ""
+        self.settings.transcript_spool_dir = os.path.join(self.home, "state", "transcript-spool")
+        self.finish("OLD", lane="spark")
+        log = os.path.join(self.home, "logs", "spark", "OLD.log")
+        os.utime(log, (1_700_000_000, 1_700_000_000))
+        self.write(os.path.join(self.home, "state", "station", "transcripts.json"), "{}")
+        self.go()
+        self.assertEqual(self.ledger()["spark/OLD"], "old")
+        self.assertEqual(list(Path(self.settings.transcript_spool_dir, "pending").glob("*.json")), [])
+
     def test_a_failed_ssm_token_read_logs_its_safe_reason(self):
         # loom#2692: logged by type alone, the cause stayed unknown for days.
         from bus import github
@@ -14271,8 +14329,10 @@ class TranscriptUploadTest(Base):
 
     def test_settings_come_from_the_environment(self):
         s = station.Settings.from_env({"LOOM_TRANSCRIPT_URL": " %s " % UPLOAD_URL,
-                                       "LOOM_TRANSCRIPT_TOKEN_SSM": " /x/token "})
+                                       "LOOM_TRANSCRIPT_TOKEN_SSM": " /x/token ",
+                                       "LOOM_TRANSCRIPT_SPOOL_DIR": " /example/spool "})
         self.assertEqual((s.transcript_url, s.transcript_token_ssm), (UPLOAD_URL, "/x/token"))
+        self.assertEqual(s.transcript_spool_dir, "/example/spool")
 
     def test_install_passes_both_settings_to_the_station(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -18431,4 +18491,42 @@ class BusinessDigestTest(Base):
             fh.write(json.dumps({"at": int(this_week), "slot": "anthropic-1", "cost_usd": 7.5}) + "\n")
         self.runner().business_digest()
         self.assertIn("Weekly cap: $100.00; spent this week: $7.50.", self.digest_body())
+
+
+class PinnedPinPassTest(Base):
+    """The cluster station pod runs only `python3 -m bus station`, so the
+    dashboard pin pass must run from the station pass in pinned mode
+    (loom#3864). It runs only when LOOM_PIN_TARGETS names a target."""
+
+    def make_station(self, now=None):
+        return station.Station(GitHub("token", transport=self.fake), self.settings,
+                               now=time.time() if now is None else now)
+
+    def test_a_pinned_station_runs_the_pin_pass_when_targets_are_set(self):
+        with mock.patch.dict(os.environ, {"LOOM_PIN_TARGETS": "[]", "LOOM_DEPLOY": "0"}), \
+                mock.patch("bus.pin.main", return_value=0) as run:
+            self.make_station().run_pinned_pin_pass()
+        run.assert_called_once_with()
+
+    def test_a_station_without_targets_skips_the_pin_pass(self):
+        saved = os.environ.pop("LOOM_PIN_TARGETS", None)
+        try:
+            with mock.patch.dict(os.environ, {"LOOM_DEPLOY": "0"}), \
+                    mock.patch("bus.pin.main") as run:
+                self.make_station().run_pinned_pin_pass()
+        finally:
+            if saved is not None:
+                os.environ["LOOM_PIN_TARGETS"] = saved
+        run.assert_not_called()
+
+    def test_the_pin_pass_waits_between_runs(self):
+        now = time.time()
+        with mock.patch.dict(os.environ, {"LOOM_PIN_TARGETS": "[]", "LOOM_DEPLOY": "0"}), \
+                mock.patch("bus.pin.main", return_value=0) as run:
+            first = self.make_station(now=now)
+            first.run_pinned_pin_pass()
+            first.run_pinned_pin_pass()
+            self.assertEqual(run.call_count, 1)
+            self.make_station(now=now + station.PIN_PASS_EVERY).run_pinned_pin_pass()
+            self.assertEqual(run.call_count, 2)
 

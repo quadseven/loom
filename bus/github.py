@@ -102,6 +102,27 @@ class ShadowHeld(GitHubError, ValueError):
         self.entry = entry or {}
 
 
+def public_deny_terms() -> List[str]:
+    """The shared leak-scan deny-list every public write is checked against:
+    the bus write guard (loom#3843) and the gh-path text check
+    (bus/check_text.py, loom#3845) both read it here, so the two cannot
+    drift. LOOM_LEAK_DENY_SSM names the parameter. An unreadable or empty
+    list raises GitHubError, so a caller refuses the write rather than
+    checking against nothing; the error never carries the list."""
+    parameter = os.environ.get("LOOM_LEAK_DENY_SSM", "/infra/leak-scan/deny-list").strip()
+    region = os.environ.get("LOOM_AWS_REGION", "us-east-1").strip() or "us-east-1"
+    try:
+        raw = read_ssm(parameter, region)
+        terms = _text.parse_deny_terms(raw)
+    except AwsCliUnavailable as err:
+        raise GitHubError("refusing public write: %s" % err) from err
+    except Exception as err:
+        raise GitHubError("refusing public write: could not read the leak-scan deny-list") from err
+    if not terms:
+        raise GitHubError("refusing public write: leak-scan deny-list is empty")
+    return terms
+
+
 class PrivateTrackerReference(GitHubError):
     """A public write whose text references a private tracker on the shared
     deny-list (loom#3843). Raised before any API write happens; the message
@@ -881,18 +902,7 @@ class GitHub:
 
     def _deny_terms_for_public_post(self) -> List[str]:
         if self._public_deny_terms is None:
-            parameter = os.environ.get("LOOM_LEAK_DENY_SSM", "/infra/leak-scan/deny-list").strip()
-            region = os.environ.get("LOOM_AWS_REGION", "us-east-1").strip() or "us-east-1"
-            try:
-                raw = read_ssm(parameter, region)
-                terms = _text.parse_deny_terms(raw)
-            except AwsCliUnavailable as err:
-                raise GitHubError("refusing public write: %s" % err) from err
-            except Exception as err:
-                raise GitHubError("refusing public write: could not read the leak-scan deny-list") from err
-            if not terms:
-                raise GitHubError("refusing public write: leak-scan deny-list is empty")
-            self._public_deny_terms = terms
+            self._public_deny_terms = public_deny_terms()
         return self._public_deny_terms
 
     def _private_tracker_terms_for_public_post(self) -> List[str]:
