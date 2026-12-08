@@ -52,7 +52,8 @@ from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Se
 
 from dashboard import operators
 
-from . import answer, ask_state, brain, criteria_gate, decision_claim, issue_reads, status
+from . import (answer, ask_state, brain, capability, criteria_gate, decision_claim,
+               issue_reads, status)
 from .github import GitHub, auth_from_env, urllib_transport
 from .labels import needs_human
 
@@ -107,6 +108,7 @@ class Item(NamedTuple):
     claims: Tuple[str, ...] = ()
     answer: Optional[str] = None
     merged: Tuple[str, ...] = ()
+    capability: str = ""
 
 
 def _names(issue: Dict[str, Any]) -> List[str]:
@@ -195,7 +197,8 @@ def judge(repo: str, issue: Dict[str, Any], comments: Sequence[Any], events: Seq
                 str((chosen or {}).get("html_url") or issue.get("html_url") or ""),
                 brain.comment_login(latest), str(latest.get("created_at") or ""),
                 tuple(n for n in names if n.startswith("claim:")),
-                ask_state.answer_of(issue, comments, events, trusted, ops, answerers), merged)
+                ask_state.answer_of(issue, comments, events, trusted, ops, answerers), merged,
+                capability.key_of(str(issue.get("body") or "")))
 
 
 def unchanged_since(gh: Any, issue: Dict[str, Any]) -> str:
@@ -369,19 +372,44 @@ def brain_batch(items: Sequence[Item], trusted: Sequence[str], size: int,
     return fresh[:max(size, 0)]
 
 
+def capability_count(items: Sequence[Item]) -> int:
+    """How many capabilities the needs-you items stand for: items sharing one
+    capability count once, so the count reads as a capability list (a burst
+    of hand-offs for one missing access profile is one need, not six). An
+    item naming no capability counts as itself."""
+    return len({item.capability or item.ref for item in items})
+
+
+def capability_lines(items: Sequence[Item]) -> List[str]:
+    """One line per capability that more than one needs-you item shares, so a
+    burst reads as one need with every task named. Empty when none is shared."""
+    grouped: Dict[str, List[str]] = {}
+    for item in items:
+        if item.capability:
+            grouped.setdefault(item.capability, []).append(item.ref)
+    shared = [(found_key, refs) for found_key, refs in grouped.items() if len(refs) > 1]
+    return ["- capability %s: %d tasks (%s)" % (found_key, len(refs), ", ".join(sorted(refs)))
+            for found_key, refs in sorted(shared, key=lambda pair: (-len(pair[1]), pair[0]))]
+
+
 def render(items: Sequence[Item], unread: Sequence[str],
            batch: Optional[Sequence[Item]] = None) -> str:
     """The report. A section with nothing in it is left out, except Needs you.
-    With a batch (even an empty one) the report ends with the brain's review
-    section."""
+    The Needs you count is of capabilities, not tasks (capability_count), and
+    a capability several items share is summarized under them. With a batch
+    (even an empty one) the report ends with the brain's review section."""
     out: List[str] = []
     for section, heading in HEADINGS:
         found = sorted((i for i in items if i.section == section), key=lambda i: i.ref)
         if not found and section != NEEDS_YOU:
             continue
-        out.append("%s: %s" % (heading, len(found) if found or unread else "nothing"))
+        count = (capability_count(found) if section == NEEDS_YOU else len(found)) \
+            if found or unread else "nothing"
+        out.append("%s: %s" % (heading, count))
         for item in found:
             out += _lines(item)
+        if section == NEEDS_YOU:
+            out += capability_lines(found)
         out.append("")
     if batch is not None:
         out.append("%s: %s" % (BRAIN_HEADING, len(batch) if batch else "nothing"))
