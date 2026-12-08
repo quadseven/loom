@@ -470,7 +470,10 @@ class LaneJobTest(unittest.TestCase):
     def real_key(self):
         """A real report public key in the job dir (openssl, as the station makes it)."""
         priv = self.tmp / "station.pem"
-        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+        # 3072 to match bus/runners.py, the real generator; 2048 is weak by
+        # the org's post-quantum key-size bar (RSA under 3072 bits), fixtures
+        # included.
+        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072",
                         "-out", str(priv)], check=True, capture_output=True)
         pub = subprocess.run(["openssl", "pkey", "-in", str(priv), "-pubout"], check=True,
                              capture_output=True, text=True).stdout
