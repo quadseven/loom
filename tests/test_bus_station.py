@@ -18492,3 +18492,41 @@ class BusinessDigestTest(Base):
         self.runner().business_digest()
         self.assertIn("Weekly cap: $100.00; spent this week: $7.50.", self.digest_body())
 
+
+class PinnedPinPassTest(Base):
+    """The cluster station pod runs only `python3 -m bus station`, so the
+    dashboard pin pass must run from the station pass in pinned mode
+    (loom#3864). It runs only when LOOM_PIN_TARGETS names a target."""
+
+    def make_station(self, now=None):
+        return station.Station(GitHub("token", transport=self.fake), self.settings,
+                               now=time.time() if now is None else now)
+
+    def test_a_pinned_station_runs_the_pin_pass_when_targets_are_set(self):
+        with mock.patch.dict(os.environ, {"LOOM_PIN_TARGETS": "[]", "LOOM_DEPLOY": "0"}), \
+                mock.patch("bus.pin.main", return_value=0) as run:
+            self.make_station().run_pinned_pin_pass()
+        run.assert_called_once_with()
+
+    def test_a_station_without_targets_skips_the_pin_pass(self):
+        saved = os.environ.pop("LOOM_PIN_TARGETS", None)
+        try:
+            with mock.patch.dict(os.environ, {"LOOM_DEPLOY": "0"}), \
+                    mock.patch("bus.pin.main") as run:
+                self.make_station().run_pinned_pin_pass()
+        finally:
+            if saved is not None:
+                os.environ["LOOM_PIN_TARGETS"] = saved
+        run.assert_not_called()
+
+    def test_the_pin_pass_waits_between_runs(self):
+        now = time.time()
+        with mock.patch.dict(os.environ, {"LOOM_PIN_TARGETS": "[]", "LOOM_DEPLOY": "0"}), \
+                mock.patch("bus.pin.main", return_value=0) as run:
+            first = self.make_station(now=now)
+            first.run_pinned_pin_pass()
+            first.run_pinned_pin_pass()
+            self.assertEqual(run.call_count, 1)
+            self.make_station(now=now + station.PIN_PASS_EVERY).run_pinned_pin_pass()
+            self.assertEqual(run.call_count, 2)
+

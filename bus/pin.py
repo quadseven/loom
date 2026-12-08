@@ -295,18 +295,38 @@ def _pin_client() -> GitHub:
     return GitHub(token_from_env())
 
 
-def main() -> int:
+def default_head(gh: GitHub, source: str) -> str:
+    """The commit at the head of the source repo's default branch, read from
+    the API. The pinned cluster pod has no .git to ask locally (loom#3864)."""
+    repo_data = gh.rest("GET", "/repos/%s" % source).data
+    default_branch = repo_data.get("default_branch") if isinstance(repo_data, dict) else None
+    if not isinstance(default_branch, str) or not default_branch:
+        raise ValueError("could not read default branch for %s" % source)
+    ref = gh.rest("GET", "/repos/%s/git/ref/heads/%s"
+                  % (source, quote(default_branch, safe=""))).data
+    revision = ref.get("object", {}).get("sha") if isinstance(ref, dict) else None
+    if not isinstance(revision, str) or not SHA.fullmatch(revision):
+        raise ValueError("could not read default branch head for %s" % source)
+    return revision
+
+
+def main(gh: GitHub | None = None,
+         fetch: Callable[[str], bytes] = download) -> int:
     try:
         specs = targets(os.environ["LOOM_PIN_TARGETS"])
         source = os.environ["LOOM_SELF_REPO"]
-        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-        state = os.path.join(os.environ.get("LOOM_HOME", os.path.expanduser("~/loom")),
-                             "state", "station", "deployed.json")
-        with open(state, encoding="utf-8") as stream:
-            if json.load(stream).get("revision") != revision:
-                raise ValueError("checkout is not the recorded deployment")
-        run(_pin_client(), source, revision,
-            os.environ.get("LOOM_DEPLOY_CHECK", "unittest"), specs)
+        gh = gh or _pin_client()
+        if os.environ.get("LOOM_DEPLOY", "1") == "0":
+            revision = default_head(gh, source)
+        else:
+            revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+            state = os.path.join(os.environ.get("LOOM_HOME", os.path.expanduser("~/loom")),
+                                  "state", "station", "deployed.json")
+            with open(state, encoding="utf-8") as stream:
+                if json.load(stream).get("revision") != revision:
+                    raise ValueError("checkout is not the recorded deployment")
+        run(gh, source, revision,
+            os.environ.get("LOOM_DEPLOY_CHECK", "unittest"), specs, fetch)
     except (GitHubError, KeyError, OSError, ValueError) as exc:
         print("pin: %s" % exc, file=sys.stderr)
         return 1

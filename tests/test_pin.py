@@ -3,8 +3,11 @@ import base64
 import hashlib
 import json
 import os
+import shutil
+import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 from urllib.parse import quote
 
 from bus import hunt_plan, pin
@@ -48,6 +51,7 @@ class FakeGitHub:
         self.files = [{"filename": "dashboard/server.py"}]
         self.labels = []
         self.list_hides_pull = False
+        self.source_head = NEW
 
     def rest(self, method, path, body=None, ok=()):
         self.calls.append((method, path, body))
@@ -56,6 +60,10 @@ class FakeGitHub:
                                       "conclusion": "success" if self.green else "failure"}]})
         if path == "/repos/%s" % TARGET:
             return SimpleNamespace(data={"default_branch": "main"})
+        if path == "/repos/%s" % SOURCE:
+            return SimpleNamespace(data={"default_branch": "main"})
+        if path == "/repos/%s/git/ref/heads/main" % SOURCE:
+            return SimpleNamespace(data={"object": {"sha": self.source_head}})
         if path.startswith("/repos/%s/contents/" % TARGET):
             return self.contents(method, path, body)
         if path == "/repos/%s/git/commits/%s" % (TARGET, self.base_sha):
@@ -321,6 +329,38 @@ class PinRebuildTest(unittest.TestCase):
         self.assertEqual(after, before)
         self.assertFalse(any(c[0] == "PATCH" and "/git/ref" in c[1] for c in gh.calls))
         self.assertFalse(any(c[0] == "PUT" and "/contents/" in c[1] for c in gh.calls))
+
+
+class PinnedModeTest(unittest.TestCase):
+    """The cluster station pod runs a pinned tarball with no .git and
+    LOOM_DEPLOY=0, so bus.pin takes the revision from the API (loom#3864)."""
+
+    def pinned_env(self):
+        return mock.patch.dict(os.environ, {
+            "LOOM_PIN_TARGETS": json.dumps([SPEC]),
+            "LOOM_SELF_REPO": SOURCE,
+            "LOOM_DEPLOY": "0"}, clear=False)
+
+    def test_pinned_mode_reads_default_branch_from_api_and_opens_one_pin(self):
+        gh = FakeGitHub()
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(tmp)  # a pinned tarball has no .git here
+        with self.pinned_env():
+            self.assertEqual(pin.main(gh, lambda _: b"archive"), 0)
+        self.assertEqual(gh.created, 1)
+        self.assertIn('LOOM_REVISION="%s"' % NEW, gh.branch)
+        self.assertIn(hashlib.sha256(b"archive").hexdigest(), gh.pull["body"])
+        self.assertTrue(any(call[1] == "/repos/%s/git/ref/heads/main" % SOURCE
+                            for call in gh.calls))
+
+    def test_default_head_rejects_a_default_branch_that_is_not_a_commit(self):
+        gh = FakeGitHub()
+        gh.source_head = "not-a-sha"
+        with self.assertRaisesRegex(ValueError, "default branch head"):
+            pin.default_head(gh, SOURCE)
 
 
 class PinAuthTest(unittest.TestCase):

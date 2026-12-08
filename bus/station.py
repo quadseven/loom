@@ -559,6 +559,11 @@ ROLL_SIGNAL_EVERY = 3600
 ROLL_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,99}")
 PIN_SHIP_SETTLE = 3600
 PIN_SHIPS_FILE = "pin_ships.json"
+# The pinned cluster station runs the dashboard pin pass (bus.pin) from its
+# own pass when LOOM_PIN_TARGETS names a target and LOOM_DEPLOY=0 (loom#3864),
+# at most once every PIN_PASS_EVERY seconds; PIN_PASS_FILE keeps the last run.
+PIN_PASS_EVERY = 300
+PIN_PASS_FILE = "pin_pass.json"
 # Compare answers by "repo commit revision" for two full commit SHAs: whether
 # one carries the other never changes, so each pair is asked once (loom#2357).
 # A 404 or an answer with no status is never kept; the oldest go past the cap.
@@ -20324,6 +20329,28 @@ class Station:
         self._remote_ticker = remote_checks.Ticker(make, _say)
         self._remote_ticker.start()
 
+    def run_pinned_pin_pass(self) -> None:
+        """Run the dashboard pin pass (bus.pin) from the station pass in
+        pinned mode (loom#3864). The cluster pod runs the pinned tarball with
+        no .git and LOOM_DEPLOY=0, so nothing else calls the pass and it reads
+        the revision from the API. It runs only when LOOM_PIN_TARGETS names a
+        target, and at most once every PIN_PASS_EVERY seconds."""
+        if not os.environ.get("LOOM_PIN_TARGETS", "").strip():
+            return
+        if os.environ.get("LOOM_DEPLOY", "1") != "0":
+            return
+        path = os.path.join(self.state, PIN_PASS_FILE)
+        saved = _read_json(path, {}, strict=False)
+        last = saved.get("at") if isinstance(saved, dict) else None
+        if isinstance(last, (int, float)) and not isinstance(last, bool) \
+                and 0 <= self.now - last < PIN_PASS_EVERY:
+            return
+        from . import pin
+        if pin.main():
+            _say("pin pass failed; will retry on the next station pass")
+            return
+        _write_json(path, {"at": self.now})
+
     def run_pass(self) -> None:
         self.start_remote_check_ticker()
         self.capture_pod_logs()
@@ -20359,6 +20386,15 @@ class Station:
                 raise
             except (GitHubError, OSError, runners.ReportError) as err:
                 _say("tend_remote_checks failed: %s" % err)
+            # The pinned cluster station has no other caller for the dashboard
+            # pin pass; it runs here, throttled, before the heavy reads
+            # (loom#3864). Its own client spends no part of the pass target.
+            try:
+                self._timed(self.run_pinned_pin_pass)
+            except RateLimited:
+                raise
+            except (GitHubError, OSError, ValueError) as err:
+                _say("run_pinned_pin_pass failed: %s" % err)
             self.report_outcomes()
             # A ticket left loom:running after its run ended counts as lane
             # load, so it is settled before queued tickets look for a lane.
