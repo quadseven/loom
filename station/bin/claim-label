@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# claim-label <name> [owner/repo]: print a lane's claim label, claim:<name>,
+# and, given a repo, make sure that repo has the label, creating it when it is
+# missing. The ticket picker calls it for the repo of each ticket it hands out,
+# and the chat lane before each claim, so a claim never fails on a missing one.
+#
+# Session claims and the watcher claim are never a lane's. Names listed in
+# LOOM_CLAIM_RESERVED (spaces or commas) are refused; the default is the
+# fleet's existing reserved set.
+#
+# Deployment settings, all optional:
+#   LOOM_CLAIM_TOKEN_DIR  directory of per-App GitHub tokens
+#                         (default: the station token mount)
+#   LOOM_CLAIM_APP        force the App token name
+#   LOOM_CLAIM_GROUP      a keyless lane group; its lanes use the free token
+#   LOOM_CLAIM_COLOR      the label colour (default 5319e7)
+# The existing deployment variable names are accepted as fallbacks so a
+# station can take this script before its own names are renamed.
+set -uo pipefail
+TOKEN_DIR="${LOOM_CLAIM_TOKEN_DIR:-${REX_AGENT_TOKEN_DIR:-/run/rex-agent-tokens}}"
+COLOR="${LOOM_CLAIM_COLOR:-5319e7}"
+RESERVED="${LOOM_CLAIM_RESERVED:-quadseven ccqw claude rex}"
+RESERVED="${RESERVED//,/ }"
+n="${1:-}"; repo="${2:-}"
+[[ "$n" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || { echo "claim-label: invalid lane name '$n'" >&2; exit 2; }
+case " $RESERVED " in
+  *" $n "*)
+    echo "claim-label: claim:$n is a session claim, not a lane's; rename the conf" >&2
+    exit 2
+    ;;
+esac
+label="claim:$n"
+echo "$label"
+[ -n "$repo" ] || exit 0
+[[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "claim-label: invalid repo '$repo'" >&2; exit 2; }
+# The same bot the ticket picker searches as; outside a station, gh's own
+# sign-in. A keyless lane group holds only the free token and acts as that
+# App or not at all: with no free token it refuses rather than falling back
+# to another sign-in.
+app=codex; [ -n "${CLAUDECODE:-}" ] && [ -z "${CODEX_THREAD_ID:-}" ] && app=claude
+app="${LOOM_CLAIM_APP:-$app}"
+group="${LOOM_CLAIM_GROUP:-${REX_CRUSH_GROUP:-}}"
+if [ "$group" = free ] || [ "${REX_AGENT_APP:-}" = free ]; then app=free; fi
+token="$(cat "$TOKEN_DIR/$app" 2>/dev/null)" || token=""
+if [ "$app" = free ] && [ -z "$token" ]; then
+  echo "claim-label: no keyless-lane token; refused" >&2
+  exit 1
+fi
+run_gh() { if [ -n "$token" ]; then GH_TOKEN="$token" gh "$@"; else gh "$@"; fi; }
+if out="$(run_gh label create "$label" -R "$repo" --color "$COLOR" \
+  --description "Held by the Loom lane $n" 2>&1)"; then
+  echo "claim-label: created $label in $repo" >&2
+  exit 0
+fi
+case "$out" in *"already exists"*) exit 0 ;; esac
+echo "claim-label: could not create $label in $repo: $(printf '%s' "$out" | tail -c 300)" >&2
+exit 1
