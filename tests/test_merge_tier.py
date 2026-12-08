@@ -39,9 +39,9 @@ RUNNER_POOL = ("production/manifests/runner-pool-a/values.yaml",
                "production/manifests/runner-pool-b/values.yaml", "tests/test_runner_pools.py")
 PATCH_BASELINE = ("pulumi/ssm-hybrid/__main__.py", "pulumi/ssm-hybrid/test_baseline.py")
 SYSTEMD_ROLE = ("production/playbooks/connector.yml", "production/roles/connector/tasks/main.yml",
-                "production/oke/manifests/connector/deployment.yaml")
+                "production/example/manifests/connector/deployment.yaml")
 CONFIG_OVERRIDE = ("dev-world/config/module.overrides.conf", "dev-world/kustomization.yaml")
-LOOM_PIN = ("production/oke/manifests/loom/pin.env",)
+LOOM_PIN = ("production/example/manifests/loom/pin.env",)
 # Lane changes the audit found good, which stay Loom's to merge.
 APP_CHANGE = ("dashboard.py", "tests/test_dashboard.py")
 DOCS_CHANGE = ("docs/runbooks/vm-egress-proxies.md",)
@@ -150,7 +150,7 @@ class Tiers(unittest.TestCase):
     def test_a_test_or_doc_named_deploy_file_is_never_low_risk(self):
         # Security review: docs and tests were matched before deploy rules.
         for path in ("tests/manifests/app/deployment.yaml", "tests/main.tf",
-                     "production/oke/manifests/app/test_values.yaml", "docs/Dockerfile",
+                     "production/example/manifests/app/test_values.yaml", "docs/Dockerfile",
                      "tests/fixtures/requirements.txt", "docs/charts/app/values.yaml"):
             with self.subTest(path=path):
                 self.assertNotEqual(merge_tier.file_tier(path), merge_tier.DOCS_TESTS)

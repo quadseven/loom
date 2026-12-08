@@ -155,7 +155,7 @@ TICKET_5783 = "Difficulty: medium\n\n## Why\n" + PR_5814_BODY.split(
 README_ENTRY = {"filename": "README.md", "status": "modified", "additions": 87, "deletions": 101}
 README_BASE = "".join("Homelab overview line %d\n" % n for n in range(1, 129)) + "end"
 
-MANIFEST = "production/oke/manifests/app-dev/kustomization.yaml"
+MANIFEST = "production/example/manifests/app-dev/kustomization.yaml"
 # The hostname pin hunk of the same pull request, in the JSON patch form a
 # kustomization carries: the changed line is the value, the key is on the
 # path line beside it.
@@ -177,7 +177,7 @@ on:
   push:
     branches: [main]
     paths:
-      - "production/oke/manifests/**"
+      - "production/example/manifests/**"
 """
 
 
@@ -374,7 +374,7 @@ class Placement(unittest.TestCase):
         texts = {"sync.yml": SYNC_WORKFLOW, "all.yml": "on: push\njobs: {}\n",
                  "list.yml": "on: [push, pull_request]\n", "pr.yml": "on:\n  pull_request:\n"}
         filters = ship_paths.push_filters(texts)
-        self.assertEqual(filters, {"sync.yml": ["production/oke/manifests/**"],
+        self.assertEqual(filters, {"sync.yml": ["production/example/manifests/**"],
                                    "all.yml": ["**"], "list.yml": ["**"]})
         self.assertEqual(ship_paths.covering(["charts/x/deploy.yaml"], filters),
                          ["all.yml", "list.yml"])
@@ -600,7 +600,7 @@ class FactoryHold(Base):
     def test_a_placement_change_no_workflow_covers_is_still_held(self):
         # Security review: a manifest no workflow scopes is not "not deployed".
         self.gh.contents[".github/workflows/sync.yml"] = SYNC_WORKFLOW.replace(
-            "production/oke/manifests/**", "other/**")
+            "production/example/manifests/**", "other/**")
         self.gh.patches[MANIFEST] = PIN_PATCH
         self.ready(PLAIN_BODY, files=(MANIFEST, "tests/test_a.py"))
         self.go()
@@ -608,7 +608,7 @@ class FactoryHold(Base):
         self.assertIn("no push workflow covers it", self.humans[0][1])
 
     def test_a_manual_paths_listing_lets_a_placement_change_land(self):
-        self.gh.contents[".loom/manual-paths"] = "production/oke/manifests/app-dev/**\n"
+        self.gh.contents[".loom/manual-paths"] = "production/example/manifests/app-dev/**\n"
         self.gh.contents[".github/workflows/sync.yml"] = SYNC_WORKFLOW
         self.gh.patches[MANIFEST] = PIN_PATCH
         self.ready(PLAIN_BODY, files=(MANIFEST, "tests/test_a.py"))
@@ -670,7 +670,7 @@ class FactoryHold(Base):
         for rules in (".loom/manual-paths", ".github/workflows/sync.yml"):
             with self.subTest(rules=rules):
                 self.setUp()
-                self.gh.contents[".loom/manual-paths"] = "production/oke/manifests/app-dev/**\n"
+                self.gh.contents[".loom/manual-paths"] = "production/example/manifests/app-dev/**\n"
                 self.gh.contents[".github/workflows/sync.yml"] = SYNC_WORKFLOW
                 self.gh.patches[MANIFEST] = PIN_PATCH
                 self.ready(PLAIN_BODY, files=(MANIFEST, rules, "tests/test_a.py"))
