@@ -19,7 +19,7 @@ BURST = (
     "the App needs the operator token for its release step",
     "the token grant is not visible from the deployment App",
     "the release App cannot mint the operator token",
-    "the deployment App has no way to use the operator token",
+    "the deployment App should be allowed to spend the operator token",
 )
 
 

@@ -85,6 +85,25 @@ def references(body: str) -> List[str]:
     return _REFERENCE.findall(str(body or ""))
 
 
+def _listed(body: str, line: str) -> str:
+    """`body` with `line` added under its blocked-tasks section: after the
+    section's last task, or right under the heading when it lists none yet.
+    A body with no section gets one."""
+    if TASK_HEADING not in body:
+        return body.rstrip("\n") + "\n\n" + TASK_HEADING + "\n\n" + line + "\n"
+    head, _, tail = body.partition(TASK_HEADING)
+    lines = tail.split("\n")
+    last = None
+    for index, old in enumerate(lines):
+        if old.startswith("#"):
+            break
+        if _TASK.match(old):
+            last = index
+    at = last + 1 if last is not None else (2 if lines[:2] == ["", ""] else 1)
+    lines.insert(at, line)
+    return head + TASK_HEADING + "\n".join(lines)
+
+
 def attach(body: str, text: str, ref: str = "") -> Tuple[str, bool]:
     """(body, added): `body` with blocked task `text` listed once and its
     ticket `ref` named once. A task already listed, by the same words or at
@@ -97,23 +116,7 @@ def attach(body: str, text: str, ref: str = "") -> Tuple[str, bool]:
     same = any(" ".join(old.lower().split()) == want.lower() for old in listed) \
         or any(jaccard(words(old), words(want)) >= SIMILAR for old in listed)
     if want and not same:
-        line = task(want)
-        if TASK_HEADING in body:
-            # Keep the new task in its section: after its last task line, or
-            # right under the heading when it lists none yet.
-            head, _, tail = body.partition(TASK_HEADING)
-            lines = tail.split("\n")
-            last = None
-            for index, old in enumerate(lines):
-                if old.startswith("#"):
-                    break
-                if _TASK.match(old):
-                    last = index
-            at = last + 1 if last is not None else (2 if lines[:2] == ["", ""] else 1)
-            lines.insert(at, line)
-            body = head + TASK_HEADING + "\n".join(lines)
-        else:
-            body = body.rstrip("\n") + "\n\n" + TASK_HEADING + "\n\n" + line + "\n"
+        body = _listed(body, task(want))
         added = True
     if ref and ref not in references(body):
         body = body.rstrip("\n") + "\n\n" + REFERENCE % ref + "\n"
