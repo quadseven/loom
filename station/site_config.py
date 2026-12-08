@@ -174,7 +174,7 @@ def _overrides(env: Mapping[str, str], source: str) -> dict[str, Any]:
         try:
             data[name] = json.loads(raw)
         except ValueError as exc:
-            raise SiteConfigError(f"{key}: not valid JSON: {exc}") from exc
+            raise SiteConfigError(f"{source}: {key} is not valid JSON: {exc}") from exc
     return data
 
 
