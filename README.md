@@ -2,17 +2,17 @@
 
 Loom is a software factory that turns a goal issue into tickets, has AI coding lanes build them, reviews and merges the pull requests, ships them, and checks the result.
 
-Last checked against the code: 2026-12-02.
+Last checked against the code: 2026-12-08.
 
 ## Status
 
-- Live. The station, the lanes and the brain run as launchd agents on one operator-run macOS machine. The running copy is a plain clone of this repo.
-- Not paused on 2026-11-01: the station deployed the head of main that day, and the journal in issue 30 holds no pause. The code has no pause switch. A pause is the operator's word, carried out by booting out the launchd agents, so read the journal and the station log for the current state.
-- Shadow mode is on. For the 17 repos in `LOOM_SHADOW_REPOS`, Loom records merges and closes instead of taking them, except the evidence close. This repo is not in that list, so Loom merges its own pull requests.
-- Some lanes run on Kubernetes through `.github/workflows/lane.yml`. The operator's dashboard also runs on Kubernetes. Its address is not in this repo.
-- Unverified: a fresh install on a new machine, and the moved text in `docs/OVERVIEW.md` and `docs/ROLL_PINS.md`.
+- Loom now runs on Rex. Each Rex server is a station, each area lead is a brain that reports to the mastermind, and each worker running one engine on one ticket is a lane. `GLOSSARY.md` defines the terms.
+- The station code is moving into this repo from a private deployment repo, a pinned commit at a time (infra#9613). The deployment repo keeps the manifests, secrets and site settings, and runs this repo's code at a pinned commit, never the head of main.
+- Retired: the launchd factory described in the rest of this file and in `docs/`. It stopped on 2026-12-04 (infra#8836) and does not restart. Its code stays on main until the retirement finishes, and then leaves; git history keeps it.
 
 ## Quick start
+
+The steps below install the retired launchd factory. They stay only until its code leaves main; do not use them to start Loom.
 
 Tests and a local dashboard need only Python 3 and `gh`. The full factory needs macOS with launchd, plus `gh`, `jq`, coreutils `timeout`, a GitHub identity, and AWS SSM for lane keys. Cluster lanes need a self-hosted runner set and an AWS role of the operator's own (`docs/LANES.md`).
 
@@ -64,6 +64,8 @@ These do not follow that path:
 Never edit or pull the runtime clone by hand: local changes stop the deploy.
 
 ## Layout
+
+Everything below belongs to the retired launchd factory.
 
 - `bus/`: the station, brain, factory and gates. `python3 -m bus <command>` is the entry point.
 - `lanes/`: the lane runner, the agent sandbox, the Mac installer and the cluster job.
