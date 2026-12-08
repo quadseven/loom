@@ -18,7 +18,7 @@ section takes the raw value, the others take JSON). An override is how a test
 or a one-off run supplies a value without writing a file.
 
     config = load_site_config()
-    repo = config.require("areas.wow.repo")
+    repo = config.require("areas.checkout.repo")
     token_dir = config.get("paths.token_dir", "/run/loom-agent-tokens")
 
 `load_site_config` never invents a value. With no document and no override the

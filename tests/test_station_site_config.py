@@ -28,7 +28,7 @@ DOCUMENT = {
     "ssm": {"deny_list": "/example/leak-scan/deny-list"},
     "stations": [{"name": "station-one", "role": "watchers"}],
     "paths": {"fleet": "/var/lib/example/fleet"},
-    "areas": {"wow": {"repo": "example-owner/realm", "realm": "example-dev"}},
+    "areas": {"checkout": {"repo": "example-owner/service", "service": "example-api"}},
 }
 
 
@@ -106,15 +106,15 @@ class AreasTest(unittest.TestCase):
 
     def test_area_facts_are_found_by_their_dotted_path(self):
         config = site_config.load_site_config(path=self.path, env={})
-        self.assertEqual(config.require("areas.wow.repo"), "example-owner/realm")
-        self.assertEqual(config.require("areas.wow.realm"), "example-dev")
+        self.assertEqual(config.require("areas.checkout.repo"), "example-owner/service")
+        self.assertEqual(config.require("areas.checkout.service"), "example-api")
 
     def test_an_unknown_area_or_fact_raises(self):
         config = site_config.load_site_config(path=self.path, env={})
         with self.assertRaises(site_config.SiteConfigError):
             config.require("areas.backlog")
         with self.assertRaises(site_config.SiteConfigError):
-            config.require("areas.wow.missing")
+            config.require("areas.checkout.missing")
 
 
 class ConventionalPathTest(unittest.TestCase):
@@ -192,7 +192,7 @@ class FailClosedTest(unittest.TestCase):
             ("repos", "example-owner/one"),
             ("services", {"map": 1}),
             ("stations", ["station-one"]),
-            ("areas", {"wow": "not a map"}),
+            ("areas", {"checkout": "not a map"}),
         ):
             with self.subTest(name):
                 path = write({name: value})
@@ -210,11 +210,11 @@ class EnvironmentOverrideTest(unittest.TestCase):
     def test_a_structured_section_takes_json(self):
         env = {
             "LOOM_SITE_REPOS": '["example-owner/one"]',
-            "LOOM_SITE_AREAS": '{"wow": {"repo": "example-owner/realm"}}',
+            "LOOM_SITE_AREAS": '{"checkout": {"repo": "example-owner/service"}}',
         }
         config = site_config.load_site_config(env=env)
         self.assertEqual(config.require("repos.0"), "example-owner/one")
-        self.assertEqual(config.require("areas.wow.repo"), "example-owner/realm")
+        self.assertEqual(config.require("areas.checkout.repo"), "example-owner/service")
 
     def test_an_override_wins_over_the_document(self):
         path = write(DOCUMENT)
