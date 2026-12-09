@@ -16,8 +16,8 @@ from typing import Any, Callable, Container, Dict, Iterable, List, Optional, Seq
 from urllib.parse import quote
 
 from . import runners
-from .github import (GitHub, GitHubError, RateLimited, ShadowHeld, _next_link, _utc, auth_from_env,
-                     rest_login, unreadable)
+from .github import (GitHub, GitHubError, RateLimited, ShadowHeld, _json_or_none, _next_link,
+                     _utc, auth_from_env, rest_login, unreadable)
 from . import already_done, audit, change_class, close_audit, closing, criteria_gate, handoff, hunt_plan, journal, live_check_due, lock, merge_effect, notify, pr_repair, proof, quiet, stale_claims, sweep, text, ticket_move, tickets
 from . import answer, ci_facts, ci_gap, comment_findings, decision_claim, fixrounds, history, hold_boxes, human_claims, hunk_overlap, issue_reads, landing, merge_tier, merge_verdict, naming, operator_hold, per_repo, rebuttal, shadow
 from .merge_verdict import by_bot, head_commit as _head_commit
@@ -3817,8 +3817,28 @@ def _link_to_goal(gh: GitHub, repo: str, goal: int, issue: Dict[str, Any],
     try:
         gh.rest("POST", "/repos/%s/issues/%d/sub_issues" % (repo, goal), payload)
     except GitHubError as exc:
-        print("#%s: GitHub refused the sub-issue link to goal #%d (%s)"
-              % (issue.get("number"), goal, exc), file=sys.stderr)
+        reason = ""
+        body = _json_or_none(exc.body)
+        if isinstance(body, dict):
+            parts = []
+            msg = body.get("message")
+            if isinstance(msg, str) and msg.strip():
+                parts.append(msg.strip())
+            errors = body.get("errors")
+            if isinstance(errors, list):
+                for err in errors:
+                    if isinstance(err, dict):
+                        em = err.get("message")
+                        if isinstance(em, str) and em.strip():
+                            parts.append(em.strip())
+                    elif isinstance(err, str) and err.strip():
+                        parts.append(err.strip())
+            if parts:
+                reason = ": " + "; ".join(parts)
+                if len(reason) > 162:
+                    reason = reason[:162]
+        print("#%s: GitHub refused the sub-issue link to goal #%d (%s)%s"
+              % (issue.get("number"), goal, exc, reason), file=sys.stderr)
         return False
     return True
 
