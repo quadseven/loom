@@ -784,7 +784,10 @@ and goal, then one more when the brain is back. A GitHub read error never
 counts as stale; that pass makes no decision.
 
 A live brain hides a stopped one in that check, since any fresh journal
-counts. `LOOM_BRAIN_BACKUP_HOLDERS` (holder names, as a journal's
+counts. A deliberately stopped brain is not a
+stalled one: with `LOOM_BRAIN=0` (the value the installer removes the brain job
+with) the station sends no brain-stopped or backup-holder page at all, and its
+`brain` row is written as usual. `LOOM_BRAIN_BACKUP_HOLDERS` (holder names, as a journal's
 `Tick <time>, <holder>` line gives them, such as `lane-machine`; empty is off)
 judges each named holder on its own journal ticks from the same read: when a
 holder's newest tick is over 2 hours old, or it has none in the last day, the
@@ -1711,7 +1714,10 @@ with a Discord bot, at most every 30 seconds:
   only, else `LOOM_DISCORD_DEFAULT_GOAL` (`owner/name#N`). The station reacts
   with a checkmark and replies "Noted for the brain" with the note's link,
   naming the goal only when the message named one; a message that names no goal
-  when no default is set gets a "Not noted" reply instead. The last message
+  when no default is set gets a "Not noted" reply instead. While the brain is stopped
+  on purpose (`LOOM_BRAIN=0`) nothing is noted: the station replies "Loom is
+  paused; work goes through the Rex fleet." to the message, with no reaction,
+  and the message counts as read. The last message
   id is kept in `$LOOM_HOME/state/station/operator.json`, so each message is
   noted once; the first read only looks back 10 minutes.
 - A comment on an open goal home starting with

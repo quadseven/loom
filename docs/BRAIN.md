@@ -1591,6 +1591,10 @@ that fails posts nothing, so a bad API answer cannot start a second comment.
   withheld; they stay in the lane log and on the ticket. A public repo's
   detail that fails the public repo leak scan is withheld the same way.
 
+## Signed chat messages
+
+A Discord message the station sends ends in a provenance line, `Posted by: <identity>, engine <e>, model <m>, lane <l>, run <r>` (`bus/provenance.py`), so a reader can tell a lane from the station from the brain. A field nobody knows is written `unknown`, never guessed, and a message whose every field but the lane would be unknown carries no line at all: a line of `unknown` everywhere says nothing and only lengthens every message (loom#3944). GitHub posts keep their full block, machine-readable comment included.
+
 ## A close says why first
 
 Every close and reopen goes through `bus/closing.py` (loom#2444). It posts a
