@@ -6265,6 +6265,15 @@ class Factory:
             return reason
         if brief_check.area_verdict(issue, areas) is None:
             return ""
+        if len(areas) == 1:
+            area = areas[0]
+            if area not in _labels(issue):
+                self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
+                             {"labels": [area]})
+                issue["labels"] = list(issue.get("labels") or []) + [{"name": area}]
+                self.actions += 1
+                _say("added %s to queued %s#%d" % (area, repo, number))
+            return ""
         if "needs-brain" not in _labels(issue):
             self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
                          {"labels": ["needs-brain"]})
