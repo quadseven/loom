@@ -6402,7 +6402,9 @@ class BranchHygiene(Base):
     (its checks still running, so it waits) unless the test says otherwise,
     so what moves is the hygiene pass."""
 
-    WAITING = (("unittest", "in_progress"), (factory.DEFAULT_REVIEW_CHECK, "in_progress"))
+    # The review check has finished on the head: hygiene never updates a
+    # head still waiting for its review (ChurnFreeHygiene).
+    WAITING = (("unittest", "in_progress"), (factory.DEFAULT_REVIEW_CHECK, "completed"))
 
     def updates(self):
         return [w[1] for w in self.gh.writes if w[1].endswith("/update-branch")]
@@ -6652,6 +6654,72 @@ class BranchHygiene(Base):
         self.go()
         self.assertEqual(self.fixed, [])
         self.assertEqual(self.merged, [])
+
+
+class ChurnFreeHygiene(Base):
+    """Hygiene updates a behind pull request only when the update unblocks
+    it. A merge commit from the base is a new head: the review bot's
+    approval on the old one is dismissed and its review runs again. A pull
+    request whose base merged other work every half hour was brought up to
+    date about twenty times in a day, each time after its review approved
+    the head, and so never had an approved head to land."""
+
+    REVIEWED = (("unittest", "in_progress"), (factory.DEFAULT_REVIEW_CHECK, "completed"))
+
+    def updates(self):
+        return [w[1] for w in self.gh.writes if w[1].endswith("/update-branch")]
+
+    def behind_pull(self, runs=REVIEWED):
+        self.gh.ticket(5, "pr")
+        self.gh.pull(50, 5, created=7200, runs=runs)
+        self.gh.behind[50] = 3
+
+    def approve(self, sha):
+        self.gh.reviews[50] = [{"id": 1, "state": "APPROVED", "commit_id": sha,
+                                "submitted_at": iso(600),
+                                "user": {"login": factory.DEFAULT_REVIEW_BOT + "[bot]",
+                                         "type": "Bot"}}]
+
+    def test_an_approved_head_is_never_updated(self):
+        self.behind_pull()
+        self.approve("sha50")
+        self.go()
+        self.assertEqual(self.updates(), [])
+
+    def test_an_approval_on_an_older_head_does_not_stop_the_update(self):
+        self.behind_pull()
+        self.approve("old")
+        self.go()
+        self.assertEqual(self.updates(), ["/repos/%s/pulls/50/update-branch" % REPO])
+
+    def test_a_head_waiting_for_its_review_is_not_updated_again(self):
+        for review in ("in_progress", "queued", None):
+            with self.subTest(review=review):
+                self.setUp()
+                runs = (("unittest", "in_progress"),)
+                if review:
+                    runs += ((factory.DEFAULT_REVIEW_CHECK, review),)
+                self.behind_pull(runs)
+                self.go()
+                self.assertEqual(self.updates(), [])
+
+    def test_a_pull_request_that_may_land_behind_is_not_updated(self):
+        # No rule requires up-to-date branches and the base changes it lacks
+        # do not touch its lines: it lands as it stands, so an update only
+        # dismisses its review.
+        self.gh.rules = [{"type": "required_status_checks",
+                          "parameters": {"strict_required_status_checks_policy": False}}]
+        self.behind_pull()
+        self.go()
+        self.assertEqual(self.updates(), [])
+
+    def test_an_overlapping_base_change_still_updates_on_a_lax_base(self):
+        self.gh.rules = [{"type": "required_status_checks",
+                          "parameters": {"strict_required_status_checks_policy": False}}]
+        self.behind_pull()
+        self.gh.compare_files[50] = [{"filename": "bus/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}]
+        self.go()
+        self.assertEqual(self.updates(), ["/repos/%s/pulls/50/update-branch" % REPO])
 
 
 class DegradedReviewHold(Base):
