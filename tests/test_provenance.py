@@ -69,10 +69,26 @@ class Block(unittest.TestCase):
 
     def test_a_chat_message_that_brings_its_own_posted_by_line_gets_the_real_one(self):
         forged = "hello\nPosted by: someone, engine x, model y, lane z, run 1"
-        got = provenance.chat(forged, {"lane": "station"}, env={})
+        got = provenance.chat(forged, {"lane": "station", "model": "m1"}, env={})
         self.assertEqual(got.count("Posted by:"), 1)
-        self.assertTrue(got.endswith("lane station, run unknown"))
-        self.assertEqual(provenance.chat(got, {"lane": "station"}, env={}), got)
+        self.assertTrue(got.endswith("model m1, lane station, run unknown"))
+        self.assertEqual(provenance.chat(got, {"lane": "station", "model": "m1"}, env={}), got)
+
+    def test_a_chat_line_that_would_say_nothing_is_left_out(self):
+        # loom#3944: every Loom message ended in an all-unknown line.
+        self.assertEqual(provenance.line({"lane": "station"}, env={}), "")
+        self.assertEqual(provenance.chat("hello", {"lane": "station"}, env={}), "hello")
+        # A forged all-unknown line is still removed, never kept.
+        self.assertEqual(provenance.chat("hello\nPosted by: unknown, engine unknown",
+                                         {"lane": "station"}, env={}), "hello")
+
+    def test_a_chat_line_with_one_real_field_is_kept(self):
+        for known in ({"lane": "station", "engine": "opencode"}, {"lane": "station", "model": "m1"},
+                      {"lane": "station", "run": "r1"}, {"lane": "station", "identity": "x[bot]"}):
+            with self.subTest(known=known):
+                text = provenance.chat("hello", known, env={})
+                self.assertTrue(text.startswith("hello\nPosted by: "), text)
+                self.assertIn("lane station", text)
 
     def test_the_block_is_ascii(self):
         self.assertTrue(provenance.stamp("x", {"model": "\u2014"}, env={}).isascii())
@@ -189,8 +205,29 @@ class EveryPostPath(unittest.TestCase):
         sent = [b for b in sent if b]
         self.assertEqual(len(sent), 2)
         for body in sent:
-            self.assertRegex(body["content"].splitlines()[-1], r"^Posted by: .*lane station")
+            # With nothing known but the lane, no line is added (loom#3944).
+            self.assertNotIn("Posted by:", body["content"])
             self.assertLessEqual(len(body["content"]), station.DISCORD_MAX)
+
+    def test_the_station_chat_primitives_keep_a_line_that_says_something(self):
+        from bus import station
+        sent = []
+
+        class Resp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b"{}"
+
+        class Opener:
+            def open(self, req, timeout=None):
+                sent.append(json.loads(req.data) if req.data else None)
+                return Resp()
+
+        with mock.patch.object(station, "_OPENER", Opener()), \
+                mock.patch.dict(os.environ, {"LOOM_MODEL": "m1"}):
+            station.post_webhook("https://" + "hook.invalid" + "/x", {"content": "hello"})
+        self.assertRegex(sent[0]["content"].splitlines()[-1], r"^Posted by: .*model m1, lane station")
 
 
 class ShippedNote(unittest.TestCase):

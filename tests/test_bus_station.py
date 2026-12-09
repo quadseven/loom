@@ -13544,6 +13544,36 @@ class BrainTest(Base):
         self.assertEqual(settings.brain_holders, ["lane-machine"])
         self.assertEqual(station.Settings.from_env({"LOOM_HOME": self.home}).brain_holders, [])
 
+    # loom#3944: a brain stopped on purpose (LOOM_BRAIN=0, the installer's
+    # own removed-job value) is not a stalled one.
+    def test_a_stopped_brain_reads_from_the_environment(self):
+        for value in ("0", "off", "false", "no", " 0 "):
+            self.assertTrue(station.Settings.from_env(
+                {"LOOM_HOME": self.home, "LOOM_BRAIN": value}).brain_stopped, value)
+        for value in ("", "1", "on", "yes"):
+            self.assertFalse(station.Settings.from_env(
+                {"LOOM_HOME": self.home, "LOOM_BRAIN": value}).brain_stopped, value)
+
+    def test_a_stopped_brain_is_told_nothing_of_a_stale_tick(self):
+        self.settings.brain_stopped = True
+        self.tick(outcome="failed", code=124, ok_age=3 * 3600)
+        self.go()
+        self.assertEqual(self.sent, [])
+
+    def test_a_stopped_brain_pages_no_backup_holder_either(self):
+        self.settings.brain_stopped = True
+        self.settings.brain_holders = ["lane-machine"]
+        self.fake.add_goal(50, [("alice-example", 600, "muse")])
+        self.go()
+        self.assertEqual(self.sent, [])
+
+    def test_a_stopped_brain_reports_its_lanes_as_usual(self):
+        self.settings.brain_stopped = True
+        self.tick(ok_age=60)
+        self.go()
+        self.assertIn("| brain | serving |", self.fake.posts[0])
+        self.assertEqual(self.sent, [])
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -13662,6 +13692,20 @@ class OperatorTest(Base):
         self.assertEqual(ack["message_reference"]["message_id"], mine)
         self.assertEqual(ack["allowed_mentions"], {"parse": []})
         self.assertEqual(ack["flags"], station.SUPPRESS_EMBEDS)
+
+    def test_a_stopped_brain_answers_plainly_and_files_nothing(self):
+        # loom#3944: while the brain is stopped on purpose, an ask gets a
+        # plain reply, not an acknowledgment the nothing works.
+        self.settings.brain_stopped = True
+        mine = self.say(1, "Please look at %s#41 today" % REPO)
+        self.go()
+        self.assertEqual(self.notes(41), [])
+        self.assertEqual(self.discord.reactions, [])
+        self.assertEqual(len(self.discord.sent), 1)
+        ack = self.discord.sent[0]
+        self.assertEqual(ack["content"], station.PAUSED_TEXT)
+        self.assertEqual(ack["message_reference"]["message_id"], mine)
+        self.assertEqual(ack["allowed_mentions"], {"parse": []})
 
     def test_a_reply_note_quotes_the_message_it_answers(self):
         self.settings.default_goal = "%s#41" % REPO

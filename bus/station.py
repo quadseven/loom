@@ -692,6 +692,15 @@ LANE_MODELS = {
 # brain"). The channel and the goal homes are read at most this often.
 OPERATOR_MARKER = "<!-- loom:operator v1 discord=%s -->"
 OPERATOR_CHECK = 30
+# LOOM_BRAIN=0 is a brain stopped on purpose (the installer removes its job
+# with that value): the Discord front end then answers an ask with a plain
+# reply that Loom is paused and files nothing, and the stall pager stays
+# quiet, for a stopped brain is not a stalled one (loom#3944).
+BRAIN_STOPPED_ENV = "LOOM_BRAIN"
+BRAIN_STOPPED_VALUES = ("0", "off", "false", "no")
+# The plain reply while the brain is stopped: no note is filed, and the
+# fleet, not Loom, does the work.
+PAUSED_TEXT = "Loom is paused; work goes through the Rex fleet."
 # The first read of the channel relays only messages this recent.
 OPERATOR_FIRST_LOOKBACK = 600
 # Replies are read since the last read less this overlap; forwarded comment
@@ -1279,6 +1288,7 @@ class Settings:
                  intake_per_run: int = READY_PER_RUN,
                  intake_all: bool = False,
                  brain_holders: Sequence[str] = (),
+                 brain_stopped: bool = False,
                  claim_referee: str = "off",
                  engine_claims: Sequence[str] = claim_referee.ENGINE_CLAIMS,
                  agy_workdir: str = "",
@@ -1418,6 +1428,9 @@ class Settings:
         # ticks, so a live brain elsewhere does not hide one that stopped
         # (Station.watch_brain_holders, loom#2141). Empty is off.
         self.brain_holders = list(brain_holders)
+        # LOOM_BRAIN=0: the brain is stopped on purpose, so the front end
+        # answers as paused and nothing pages it (loom#3944).
+        self.brain_stopped = bool(brain_stopped)
         self.mention = mention
         self.digest_hour = digest_hour
         self.business_repos = list(business_repos)
@@ -1566,6 +1579,8 @@ class Settings:
                    intake_all=env.get("LOOM_INTAKE_ALL", "").strip().lower() not in ("0", "off", "no"),
                    brain_holders=[h for h in words("LOOM_BRAIN_BACKUP_HOLDERS")
                                   if BRAIN_HOLDER_RE.fullmatch(h)],
+                   brain_stopped=(env.get(BRAIN_STOPPED_ENV, "").strip().lower()
+                                  in BRAIN_STOPPED_VALUES),
                    claim_referee=claim_referee.mode(env.get("LOOM_CLAIM_REFEREE", "")),
                    engine_claims=claim_referee.engines(env.get("LOOM_ENGINE_CLAIMS", "")),
                    agy_workdir=_agy_workdir(env),
@@ -18057,7 +18072,7 @@ class Station:
         say so or a journal on any goal is at most BRAIN_STALE old. Each
         holder in LOOM_BRAIN_BACKUP_HOLDERS is also judged on its own
         (watch_brain_holders)."""
-        if not self.s.webhook_ssm:
+        if not self.s.webhook_ssm or self.s.brain_stopped:
             return
         self.watch_brain_holders()
         brain = self._brain()
@@ -18087,7 +18102,7 @@ class Station:
         that stopped (loom#2141); a backup that stood down for a peer's lock
         is alive, not stopped (loom#2606). A GitHub read error makes no
         decision."""
-        if not self.s.brain_holders:
+        if not self.s.brain_holders or self.s.brain_stopped:
             return
         read, _, holders = self._journal()
         yields = self._holder_yields() if read else None
@@ -18323,6 +18338,13 @@ class Station:
         ledger moves, so the message is tried again next pass; the
         acknowledgements are best effort once the note is posted."""
         chan = self.s.channel_id
+        if self.s.brain_stopped:
+            self._bot(token, "POST", "/channels/%s/messages" % chan, {
+                "content": PAUSED_TEXT,
+                "message_reference": {"message_id": msg_id, "fail_if_not_exists": False},
+                "allowed_mentions": {"parse": []}})
+            _say("operator message %s answered paused; the brain is stopped" % msg_id)
+            return
         goal = self._goal_for(text)
         if goal is None:
             self._bot(token, "POST", "/channels/%s/messages" % chan, {

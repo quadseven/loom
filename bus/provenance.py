@@ -131,25 +131,38 @@ def stamp(body: str, known: Optional[Mapping[str, Any]] = None,
     return (head + "\n" if head else "") + gap + block(known, env) + "\n" + "\n".join(lines[cut:]) + newline
 
 
+# The fields that say something about a post beyond its lane: the lane is
+# always known (the station, the brain), so a line with only that is noise.
+_SAYING = ("identity", "engine", "model", "run")
+
+
 def line(known: Optional[Mapping[str, Any]] = None,
          env: Optional[Mapping[str, str]] = None) -> str:
-    """The visible line alone, for a channel with no HTML comments (Discord)."""
+    """The visible line alone, for a channel with no HTML comments (Discord),
+    or "" when it would carry no information: every field but the lane
+    unknown (loom#3944, where every message ended in the all-unknown line)."""
     f = fields(known, env)
+    if all(f[n] == UNKNOWN for n in _SAYING):
+        return ""
     return "Posted by: %s, engine %s, model %s, lane %s, run %s" % tuple(f[n] for n in FIELDS)
 
 
 def chat(content: str, known: Optional[Mapping[str, Any]] = None,
          env: Optional[Mapping[str, str]] = None, limit: int = 2000) -> str:
     """A chat message with the visible line last, the message cut to leave it
-    room. A trailing `Posted by:` line the text brings is removed first, so
-    the line that ends the message is always the real one, never a forged one."""
-    tail = "\n" + line(known, env)
+    room, or the message alone when the line would say nothing. A trailing
+    `Posted by:` line the text brings is removed first, so the line that ends
+    the message is always the real one, never a forged one."""
     text = str(content or "")
     while True:
         cut = re.search(r"\n?Posted by: [^\n]*\Z", text)
         if not cut:
             break
         text = text[:cut.start()]
+    last = line(known, env)
+    if not last:
+        return text[:limit]
+    tail = "\n" + last
     return text[:max(0, limit - len(tail))].rstrip() + tail
 
 
