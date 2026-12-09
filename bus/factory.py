@@ -4406,7 +4406,10 @@ class Factory:
         re-runs and fix rounds are the cheaper answer there, and an update
         would discard them), and at most HYGIENE_UPDATES_PER_REPO a repo a
         pass. The keep-current cooldown is shared, so a pull request the
-        held path just brought up to date is not updated again here."""
+        held path just brought up to date is not updated again here. Nor is
+        one an update would not unblock (_update_unneeded): its head still
+        waits for its review, the review bot approved it, or it may land
+        behind."""
         if _state(issue) not in ("pr", "answered", "briefed", "failed"):
             return
         sha = str((full.get("head") or {}).get("sha") or "")
@@ -4436,6 +4439,10 @@ class Factory:
             return
         if self.now - _KEPT_AT.get((repo, number), float("-inf")) < KEEP_CURRENT_COOLDOWN:
             return  # brought up to date less than the cooldown ago
+        unneeded = self._update_unneeded(repo, number, full, sha, runs)
+        if unneeded:
+            _say("hygiene: %s#%d is behind and not updated: %s" % (repo, number, unneeded))
+            return
         if self._hold_stands(repo, number, sha, _author(full)):
             return
         done = self.gh.rest("PUT", "/repos/%s/pulls/%d/update-branch" % (repo, number),
@@ -4448,6 +4455,42 @@ class Factory:
         self.hygiene_updates[repo] = self.hygiene_updates.get(repo, 0) + 1
         self.actions += 1
         _say("hygiene: brought %s#%d up to date with its base" % (repo, number))
+
+    def _update_unneeded(self, repo: str, number: int, full: Dict[str, Any], sha: str,
+                         runs: Sequence[Dict[str, Any]]) -> str:
+        """Why a behind, conflict-free pull request is better left behind,
+        or "" when an update unblocks it. An update is a new head: the
+        review bot's approval of the old one is dismissed and its review
+        runs again, so a busy base that moves every half hour kept one
+        pull request chasing it for a day and never let it land with an
+        approved head. Hygiene leaves it when its head still waits for its
+        review (the last update's review has not finished), when the review
+        bot approved this head (the landing path brings it up to date only
+        if it must, under the landing lock), and when it may land as it
+        stands (_may_land_behind: no rule requires up-to-date branches and
+        the base changes it lacks do not touch its lines)."""
+        check = self.check_for(repo)
+        if not any(r.get("name") == check and r.get("status") == "completed" for r in runs):
+            return "its head still waits for %s" % check
+        if self._bot_approved(repo, number, sha):
+            return "the review bot approved its head"
+        if self._may_land_behind(repo, full, number):
+            return "it may land as it stands"
+        return ""
+
+    def _bot_approved(self, repo: str, number: int, sha: str) -> bool:
+        """Whether the review bot's newest verdict on head commit `sha` is an
+        approval."""
+        bot = {self.review_bot.lower(), self.review_bot.lower() + "[bot]"}
+        verdicts = [r for r in self.gh.paginate("/repos/%s/pulls/%d/reviews" % (repo, number))
+                    if str(r.get("commit_id") or "") == sha
+                    and (r.get("user") or {}).get("type") == "Bot"
+                    and str((r.get("user") or {}).get("login") or "").lower() in bot
+                    and r.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")]
+        if not verdicts:
+            return False
+        newest = max(verdicts, key=lambda r: _ts(r.get("submitted_at")))
+        return newest.get("state") == "APPROVED"
 
     def _hygiene_skip(self, repo: str, reason: str, line: str) -> None:
         """Say a hygiene skip once a repo a pass, however many pull
