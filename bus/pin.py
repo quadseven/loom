@@ -42,8 +42,10 @@ def targets(value: str) -> list[dict[str, str]]:
                 or not VAR.fullmatch(item["sha256_var"]):
             raise ValueError("invalid pin target")
         watch = item.get("watch", DEFAULT_WATCH)
-        if not isinstance(watch, str) or not watch or watch.startswith("/") \
-                or ".." in watch.split("/"):
+        watches = [watch] if isinstance(watch, str) else watch
+        if not isinstance(watches, list) or not watches \
+                or not all(isinstance(one, str) and one and not one.startswith("/")
+                           and ".." not in one.split("/") for one in watches):
             raise ValueError("a pin target's watch must be a relative path prefix")
     return data
 
@@ -97,20 +99,25 @@ def compare(gh: GitHub, source: str, old: str, revision: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def touches(compared: dict, watch: str) -> bool:
-    """Whether the comparison changes a file under the watched prefix. A
-    comparison that cannot say (no file list, or GitHub's full list of
-    COMPARE_FILES_MAX that may hide more) counts as a change."""
+def touches(compared: dict, watch: str | list[str]) -> bool:
+    """Whether the comparison changes a file under a watched prefix. The
+    watch is one relative path prefix or a list of them, and any listed
+    prefix matching counts. A comparison that cannot say (no file list, or
+    GitHub's full list of COMPARE_FILES_MAX that may hide more) counts as a
+    change."""
+    watches = [watch] if isinstance(watch, str) else list(watch)
     files = compared.get("files")
     if not isinstance(files, list) or len(files) >= COMPARE_FILES_MAX:
         return True
-    prefix = watch if watch.endswith("/") else watch + "/"
-    for item in files:
-        if not isinstance(item, dict):
-            continue
-        for name in (item.get("filename"), item.get("previous_filename")):
-            if isinstance(name, str) and (name.startswith(prefix) or name == watch.rstrip("/")):
-                return True
+    for watch_one in watches:
+        prefix = watch_one if watch_one.endswith("/") else watch_one + "/"
+        for item in files:
+            if not isinstance(item, dict):
+                continue
+            for name in (item.get("filename"), item.get("previous_filename")):
+                if isinstance(name, str) and (name.startswith(prefix)
+                                              or name == watch_one.rstrip("/")):
+                    return True
     return False
 
 
@@ -128,18 +135,19 @@ def merged_titles(gh: GitHub, source: str, old: str, revision: str,
     return titles
 
 
-def body(source: str, revision: str, titles: list[str], digest: str = "") -> str:
+def body(source: str, revision: str, titles: list[str], digest: str = "",
+         watched: str = "dashboard/") -> str:
     lines = "\n".join("- %s" % title for title in titles) or "- No merged pull request title was returned."
     checksum = (" (sha256 `%s`, the same from two downloads)" % digest) if digest else ""
-    result = ("## Why\nThe dashboard deployment needs a reviewed pin for the latest "
-              "green Loom revision that changes the dashboard.\n\n## Summary\nUpdate the "
+    result = ("## Why\nThe pin's deployment needs a reviewed pin for the latest "
+              "green Loom revision that changes a watched path (%s).\n\n## Summary\nUpdate the "
               "Loom revision to `%s` and its verified tarball checksum%s.\n\n"
               "## Merged Loom pull requests\n%s\n\n"
               "## Acceptance criteria\n- [ ] The pin names revision `%s`.\n"
               "- [ ] The tarball checksum matches two independent downloads.\n"
-              "- [ ] The dashboard deployment is reviewed before merge.\n\n"
+              "- [ ] The pin's deployment is reviewed before merge.\n\n"
               "Size: S\n\n## Out of scope\n- Merging or deploying this pull request.\n"
-              % (revision, checksum, lines, revision))
+              % (watched, revision, checksum, lines, revision))
     if problems(result):
         raise ValueError("generated pin pull request body fails the Hunt Plan")
     return result
@@ -219,10 +227,11 @@ def pin_one(gh: GitHub, source: str, revision: str, spec: dict[str, str],
             "next pin" % (repo, active["number"], current[:12], revision[:12]))
         return
     watch = spec.get("watch", DEFAULT_WATCH)
+    watched = watch if isinstance(watch, str) else ", ".join(watch)
     compared = compare(gh, source, old, revision)
     if compared and not touches(compared, watch):
         log("pin: %s: nothing under %s changed since %s; no pin pull request"
-            % (repo, watch, old[:12]))
+            % (repo, watched, old[:12]))
         return
     digest = get_digest()
     # Rebuild the pin branch from the default branch's head on every update so
@@ -231,8 +240,9 @@ def pin_one(gh: GitHub, source: str, revision: str, spec: dict[str, str],
     head = gh.rest("GET", "/repos/%s/git/ref/heads/%s" % (repo, quote(base, safe=""))).data
     updated = replace(replace(old_text, spec["revision_var"], revision),
                       spec["sha256_var"], digest)
-    title = "Pin Loom dashboard to %s" % revision[:12]
-    plan = body(source, revision, merged_titles(gh, source, old, revision, compared), digest)
+    title = "Pin Loom to %s" % revision[:12]
+    plan = body(source, revision, merged_titles(gh, source, old, revision, compared), digest,
+                watched)
     commit_sha = _pin_commit(gh, repo, head["object"]["sha"], path, updated, title)
     if exists:
         # Build the complete commit before moving the ref, so the branch never
