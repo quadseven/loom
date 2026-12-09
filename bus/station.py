@@ -471,7 +471,11 @@ REWRITE_COLLECT_PER_PASS = REWRITE_PER_PASS
 # for each failure in a row, at most REWRITE_RETRY, before another try; the
 # goal's record keeps {"count", "until"} per issue under "failed". It was
 # tried again on every run, so a few failing issues took most of each run's
-# slots (loom#3791).
+# slots (loom#3791). When the command fails for a second distinct issue
+# while a first is still backed off, the command itself is refusing, so the
+# goal's record also holds {"count", "until"} per repo under "cmd_holds":
+# no new rewrites for the repo start while the hold is live, on the same
+# ladder, and a collected answer ends it (loom#3934).
 REWRITE_FAIL_BACKOFF = 2 * 3600
 # Through the bot, a report is one short line (the goal's short name and the
 # report's first line) with a thread on it holding the full report.
@@ -13627,9 +13631,10 @@ class Station:
     def _rewrite_goal(self, key: str, repo: str, goal: int, rec: Dict[str, Any],
                       budget: int, cmds: Dict[str, str],
                       jobs: Optional[Dict[str, Any]] = None) -> int:
-        """Start oldest-first the rewrites the goal's hourly allowance and the
-        pass allow, each as a background agent job kept in `jobs`
-        (_start_rewrite); returns how many started."""
+        """Start oldest-first the rewrites the goal's hourly allowance, the
+        pass, and any live command hold on the repo allow, each as a
+        background agent job kept in `jobs` (_start_rewrite); returns how
+        many started."""
         jobs = {} if jobs is None else jobs
         runs = [t for t in rec.get("runs", []) if isinstance(t, (int, float))
                 and 0 <= self.now - t < 3600]
@@ -13639,6 +13644,8 @@ class Station:
                        or not 0 <= self.now - at < REWRITE_RETRY]:
             del tried[number]
         failed = self._rewrite_backoffs(rec)
+        if self.now < self._rewrite_cmd_holds(rec).get(repo, {}).get("until", 0):
+            return 0  # the repo's agent command is failing across issues
         room = min(REWRITE_PER_HOUR - len(runs), budget)
         if room <= 0:
             return 0
@@ -13718,6 +13725,52 @@ class Station:
         wait = min(REWRITE_RETRY, REWRITE_FAIL_BACKOFF * 2 ** min(count - 1, 16))
         failed[str(number)] = {"count": count, "until": self.now + wait}
         rec["failed"] = failed
+
+    def _rewrite_cmd_holds(self, rec: Dict[str, Any]) -> Dict[str, Dict[str, float]]:
+        """The goal record's command holds, by repo, without malformed entries
+        or ones a full REWRITE_RETRY past their end: a hold that long ended
+        no longer stops new rewrites (loom#3934)."""
+        holds = rec.get("cmd_holds")
+        holds = holds if isinstance(holds, dict) else {}
+        kept = {r: h for r, h in holds.items()
+                if isinstance(r, str) and r and isinstance(h, dict)
+                and self._num(h.get("until")) and self._num(h.get("count"))
+                and self.now - h["until"] < REWRITE_RETRY}
+        if kept:
+            rec["cmd_holds"] = kept
+        else:
+            rec.pop("cmd_holds", None)
+        return kept
+
+    def _rewrite_cmd_hold(self, rec: Dict[str, Any], repo: str, number: int) -> None:
+        """Record that the agent command refused a rewrite for `number`: when
+        another distinct issue of the repo is still inside its backoff, the
+        command itself is failing, so new rewrites for the whole repo wait
+        REWRITE_FAIL_BACKOFF, doubled per distinct failed issue, at most
+        REWRITE_RETRY; a wave that fails after the hold expired escalates by
+        one issue. One issue failing alone stays the per-issue backoff's job,
+        and the failures keep being recorded: the invariant stays truthful,
+        the storm just stops (loom#3934)."""
+        failed = self._rewrite_backoffs(rec)
+        holds = self._rewrite_cmd_holds(rec)
+        held = holds.get(repo) or {}
+        live = sum(1 for n, f in failed.items()
+                   if n != str(number) and f["until"] > self.now)
+        if not held and not live:
+            return
+        if held and not live and self.now > held["until"]:
+            count = int(held["count"]) + 1
+        else:
+            count = max(int(held.get("count", 0)), live + 1, 1)
+        wait = min(REWRITE_RETRY, REWRITE_FAIL_BACKOFF * 2 ** min(count - 2, 16))
+        until = self.now + wait
+        if until <= held.get("until", 0):
+            return
+        holds[repo] = {"count": count, "until": until}
+        rec["cmd_holds"] = holds
+        _say("rewrite %s: the agent command has failed for %d issue(s); new "
+             "rewrites wait until %s"
+             % (repo, count, time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(until))))
 
     def _rewrite_failed(self, repo: str, number: int, err: Exception) -> None:
         _say("rewrite %s#%d wrote nothing: %s" % (repo, number, err))
@@ -13804,6 +13857,7 @@ class Station:
                 rec["tried"].pop(str(number), None)
             if isinstance(rec, dict):
                 self._rewrite_back_off(rec, number)
+                self._rewrite_cmd_hold(rec, repo, number)
             self._rewrite_failed(repo, number, err)
             command_failed = True
             action = ""
@@ -13819,9 +13873,18 @@ class Station:
         self._rewrite_procs.pop(job_key, None)
         shutil.rmtree(folder, ignore_errors=True)
         # The command answered (or the job ended some other way): the next
-        # command failure starts the backoff from its first step again.
-        if not command_failed and isinstance(rec, dict) and isinstance(rec.get("failed"), dict):
-            rec["failed"].pop(str(number), None)
+        # command failure starts the backoff from its first step again, and
+        # the repo's command hold ends (loom#3934).
+        if not command_failed and isinstance(rec, dict):
+            if isinstance(rec.get("failed"), dict):
+                rec["failed"].pop(str(number), None)
+            holds = rec.get("cmd_holds")
+            if isinstance(holds, dict) and holds.pop(repo, None) is not None:
+                if action:
+                    _say("rewrite %s: the agent command answered; its hold on "
+                         "new rewrites ends" % repo)
+                if not holds:
+                    rec.pop("cmd_holds", None)
         if action:
             _say("rewrite %s#%d: %s" % (repo, number, action))
             self._event("rewrite_succeeded", action, "%s#%d" % (repo, number))
