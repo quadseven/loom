@@ -2812,7 +2812,7 @@ class Factory:
                       note=GAVE_UP + " (%s; ran on %s). "
                            "The brain rewrites this brief smaller, or asks the "
                            "operator one exact question." % (why, ", ".join(ran) or "none"))
-        _say("%s#%d is past the last rung; left failed for the brain" % (repo, number))
+            _say("%s#%d is past the last rung; left failed for the brain" % (repo, number))
 
     def _trusted_open(self, repo: str, pr: Dict[str, Any],
                       open_threads: Sequence[str]) -> List[Dict[str, Any]]:
