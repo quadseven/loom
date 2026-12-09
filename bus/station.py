@@ -5255,9 +5255,15 @@ class Station:
         except RateLimited:
             raise
         except (GitHubError, OSError, ValueError) as err:
-            return branch, read, ("status %d" % err.status
-                                  if isinstance(err, GitHubError) and err.status
-                                  else type(err).__name__)
+            if isinstance(err, GitHubError) and err.status:
+                reason = "status %d" % err.status
+            elif isinstance(err, ValueError):
+                # Loom's own reads raise fixed ValueError messages; name the
+                # message so the log says which read failed (loom#3948).
+                reason = "ValueError: %s" % _clip(str(err), 120)
+            else:
+                reason = type(err).__name__
+            return branch, read, reason
 
     @staticmethod
     def _note_text(raw: Any) -> str:
