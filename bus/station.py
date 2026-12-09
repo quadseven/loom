@@ -18102,7 +18102,7 @@ class Station:
         that stopped (loom#2141); a backup that stood down for a peer's lock
         is alive, not stopped (loom#2606). A GitHub read error makes no
         decision."""
-        if not self.s.brain_holders or self.s.brain_stopped:
+        if not self.s.brain_holders:
             return
         read, _, holders = self._journal()
         yields = self._holder_yields() if read else None
