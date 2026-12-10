@@ -3937,11 +3937,13 @@ class Factory:
             _say("%s#%d: ticket #%d could not be put under an epic (%s); held, no lane round"
                  % (repo, number, ticket, err))
             return True
-        notify.post(self.gh, repo, ticket,
-                    "%s\n%s failed on pull request #%d only because this ticket belonged to no "
-                    "epic, which a lane cannot fix, so the factory put it under epic #%d instead "
-                    "of sending the pull request back." % (marker, self.plan_check, number, epic),
-                    notify.REPAIR)
+        # A routine successful repair, like the plan-body repair below: an
+        # event on the ticket's status, not a fresh comment (loom#3855).
+        # The marker stays readable there, so the once-per-head guard holds.
+        self._status_note(repo, ticket,
+                          "%s\n%s failed on pull request #%d only because this ticket belonged to no "
+                          "epic, which a lane cannot fix, so the factory put it under epic #%d instead "
+                          "of sending the pull request back." % (marker, self.plan_check, number, epic))
         self.actions += 1
         _say("put %s#%d under epic #%d after %s held #%d" % (repo, ticket, epic, self.plan_check, number))
         return True

@@ -461,6 +461,13 @@ class FakeGitHub:
             return reply(201, {"number": 1})
         if method == "PATCH":
             self.edits.append(data["body"])
+            # As GitHub does: the edited comment reads back with its new body.
+            edited = re.match(r"issues/comments/(\d+)$", rest)
+            if edited:
+                for comments in self.comments.values():
+                    for comment in comments:
+                        if comment.get("id") == int(edited.group(1)):
+                            comment["body"] = data["body"]
             # GitHub answers a comment edit with the comment, naming its issue.
             return reply(200, getattr(self, "edit_answer",
                                       {"issue_url": "https://api.github.com/repos/%s/issues/1" % REPO}))
@@ -6179,12 +6186,18 @@ class ClaimTest(Base):
         self.fake.issues[5]["state"] = "closed"
         self.fake.issues[5]["state_reason"] = "not_planned"
         self.fake.add(12, body="After: #5\n" + BODY_WITH_CRITERIA)
+        # The ticket already carries its status comment, as a claimed one does.
+        self.fake.comments[12] = [{"id": 501, "user": {"login": "alice-example"},
+                                   "body": status.render([("2030-01-01T00:00:00Z", "Queued")])}]
         self.run_pass()
         self.assertEqual(self.listing(), ["example-owner.example-repo-12.md"])
-        said = [c["body"] for c in self.fake.comments[12]]
-        self.assertEqual(len(said), 2, said)
-        self.assertIn("<!-- loom:after-release 5 -->", said[0])
-        self.assertIn("#5 was closed as not planned", said[0])
+        # The release and the claim are events on the one status comment,
+        # not a fresh comment each (loom#3855).
+        self.assertEqual(len(self.fake.comments[12]), 1, self.fake.comments[12])
+        self.assertTrue(status.is_status(self.fake.comments[12][0]["body"]))
+        said = [c["body"] for c in status.expand(self.fake.comments[12], AUTHORS)]
+        self.assertTrue(any("<!-- loom:after-release 5 -->" in x
+                            and "#5 was closed as not planned" in x for x in said), said)
 
     def test_the_release_is_said_once_however_many_passes_run(self):
         self.fake.add(5, title="Dropped")
@@ -6195,8 +6208,8 @@ class ClaimTest(Base):
         self.fake.issues[12]["labels"] = [{"name": "loom:ticket"}, {"name": "loom:briefed"},
                                           {"name": "lane:codex"}]
         self.run_pass()
-        self.assertEqual(sum("loom:after-release" in str(c["body"])
-                             for c in self.fake.comments[12]), 1)
+        events = [c["body"] for c in status.expand(self.fake.comments[12], AUTHORS)]
+        self.assertEqual(sum("loom:after-release" in x for x in events), 1, events)
 
     def test_an_after_line_that_cannot_be_read_holds_the_ticket(self):
         self.fake.add(12, body="After: #404\n" + BODY_WITH_CRITERIA)
