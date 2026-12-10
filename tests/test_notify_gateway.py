@@ -41,7 +41,7 @@ RECORD_POSTS = {
     "bus/lane.py": 3,
     # _write_marker: only a ticket's first build marker; later ones edit it.
     "bus/muse_build.py": 1,
-    "bus/station.py": 8,
+    "bus/station.py": 7,
     "bus/station_beat.py": 1,
     "bus/watch.py": 1,
 }

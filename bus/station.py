@@ -6174,10 +6174,13 @@ class Station:
         for dep in released:
             if str(dep.number) in said:
                 continue
-            notify.post(self.gh, repo, number,
-                        "<!-- loom:after-release %d -->\nNot held by After: any more: "
-                        "%s was closed as not planned, so this ticket no longer waits "
-                        "for it." % (dep.number, dep.short), notify.RECORD)
+            # Routine progress: an event on the ticket's status, not a fresh
+            # comment (loom#3855). The client expands the status back into
+            # events, so the marker lookup above still reads it.
+            status.add(self.gh, repo, number,
+                       "<!-- loom:after-release %d -->\nNot held by After: any more: "
+                       "%s was closed as not planned, so this ticket no longer waits "
+                       "for it." % (dep.number, dep.short), self.now, self.s.authors)
             _say("%s#%d is no longer held by %s, closed as not planned"
                  % (repo, number, dep.short))
 
