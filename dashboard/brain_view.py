@@ -261,6 +261,7 @@ def _age(value, now):
         seconds = max(0, int((now - stamp).total_seconds()))
     except (ValueError, TypeError):
         return "time unavailable"
+    # singular unit for a count of one (e.g. "1 minute ago", not "1 minutes ago")
     if seconds < 3600:
         count = seconds // 60
         return "%d minute%s ago" % (count, "" if count == 1 else "s")
