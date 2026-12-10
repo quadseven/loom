@@ -2899,14 +2899,22 @@ failing_summary() {  # log offset
     [ "$total" -le 3 ] || printf ', and %s more' "$(( total - 3 ))"
   } | LC_ALL=C cut -c1-400
 }
-# Error lines from a check's output for incident details: up to 8 lines
-# matching error|Error|FAILED|make: \*\*\*, each cut to 200 chars, or the
-# last 3 non-empty lines when none match (loom#2946).
+# Error lines from a check's output for incident details: the failure
+# headers a test runner named (unittest FAIL:/ERROR:, pytest FAILED/ERROR
+# with a node id, go --- FAIL:), else up to 8 lines matching
+# error|Error|FAILED|make: \*\*\*, each cut to 200 chars, or the last 3
+# non-empty lines when none match (loom#2946). Headers first: a red
+# unittest run also prints passing tests whose names say "error", and the
+# error-word grep kept only those, so the incident named no failing test
+# (loom#3923).
 check_error_tail() {  # log offset
   local out lines
   out="$(tail -c +"$(( $1 + 1 ))" "$LOG" 2>/dev/null)"
   # LC_ALL=C: a check's output may be any bytes.
-  lines="$(printf '%s\n' "$out" | LC_ALL=C grep -E 'error|Error|FAILED|make: \*\*\*' | tail -n 8 | LC_ALL=C cut -c1-200)"
+  lines="$(printf '%s\n' "$out" | LC_ALL=C grep -E '^(FAIL|ERROR): |^(FAILED|ERROR) [^ ]+::|^--- FAIL: ' | tail -n 8 | LC_ALL=C cut -c1-200)"
+  if [ -z "$lines" ]; then
+    lines="$(printf '%s\n' "$out" | LC_ALL=C grep -E 'error|Error|FAILED|make: \*\*\*' | tail -n 8 | LC_ALL=C cut -c1-200)"
+  fi
   if [ -z "$lines" ]; then
     lines="$(printf '%s\n' "$out" | LC_ALL=C grep -av '^[[:space:]]*$' | tail -n 3)"
   fi
