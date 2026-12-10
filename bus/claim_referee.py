@@ -137,8 +137,14 @@ def parse_until(text: str) -> Optional[float]:
     """The time in a wait line: an ISO date and time, with Z, UTC or an
     offset (none is UTC), or a bare date (its last second, UTC)."""
     value = text.strip().rstrip(".").strip()
-    value = re.sub(r"\s*(?:UTC|GMT|Z)$", "+00:00", value, flags=re.I)
-    if _DAY_RE.match(value):
+    zone_match = re.search(r"\s*(?:UTC|GMT|Z)$", value, flags=re.I)
+    if zone_match:
+        value = value[:zone_match.start()]
+        if _DAY_RE.match(value):
+            value += "T23:59:59+00:00"
+        else:
+            value += "+00:00"
+    elif _DAY_RE.match(value):
         value += "T23:59:59+00:00"
     try:
         found = datetime.fromisoformat(value)
