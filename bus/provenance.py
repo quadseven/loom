@@ -7,13 +7,17 @@ model <m>, lane <l>, run <r>`, and a machine-readable
 `<!-- loom:provenance {...} -->` comment with the same five fields.
 
 The block goes on in one place, GitHub.rest (bus/github.py), so a post path
-cannot forget it. A field nobody knows is written as `unknown`, never
-guessed. A value is one short token of letters, digits and `._:@[]+-`; any
-other value (a path, a URL, a host, a sentence, a secret that wandered in)
-is written as `unknown`, because loom posts into public repos.
+cannot forget it. A field nobody knows is written as `unknown` in the
+comment, never guessed, and is left out of the visible line (loom#3988). A
+value is one short token of letters, digits and `._:@[]+-`; any other value
+(a path, a URL, a host, a sentence, a secret that wandered in) is treated
+as unknown, because loom posts into public repos.
 
-A post no model produced says so with engine and model `none`, set by the
-caller that knows (a deterministic check), not guessed here.
+A post no model produced says so, set by the caller that knows, not guessed
+here: engine `deterministic` (the station) reads `deterministic` in the
+visible line, engine `none` reads `no engine`, and model `none` reads
+`no model`. The station's posts read
+`Posted by: <app>, deterministic, no model, lane station, run pass-<UTC>`.
 """
 from __future__ import annotations
 
@@ -24,6 +28,7 @@ from typing import Any, Dict, Mapping, Optional
 
 UNKNOWN = "unknown"
 NONE = "none"
+DETERMINISTIC = "deterministic"
 FIELDS = ("identity", "engine", "model", "lane", "run")
 # What the environment supplies when the client was not told.
 ENV = {"engine": "LOOM_ENGINE", "model": "LOOM_MODEL", "lane": "LOOM_LANE",
@@ -71,8 +76,31 @@ def block(known: Optional[Mapping[str, Any]] = None,
           env: Optional[Mapping[str, str]] = None) -> str:
     """The block text: the visible line, then the machine-readable comment."""
     f = fields(known, env)
-    line = "Posted by: %s, engine %s, model %s, lane %s, run %s" % tuple(f[n] for n in FIELDS)
-    return "%s\n<!-- %s %s -->" % (line, MARKER, json.dumps(f, separators=(",", ":"), sort_keys=True))
+    return "%s\n<!-- %s %s -->" % (_visible(f), MARKER, json.dumps(f, separators=(",", ":"), sort_keys=True))
+
+
+def _visible(f: Mapping[str, str]) -> str:
+    """`Posted by: <identity>, engine <e>, model <m>, lane <l>, run <r>`, with
+    each unknown field left out and a post no model produced said in words."""
+    parts = []
+    if f["identity"] != UNKNOWN:
+        parts.append(f["identity"])
+    engine, model = f["engine"], f["model"]
+    if engine == DETERMINISTIC:
+        parts.append(DETERMINISTIC)
+    elif engine == NONE:
+        parts.append("no engine")
+    elif engine != UNKNOWN:
+        parts.append("engine " + engine)
+    if model == NONE:
+        parts.append("no model")
+    elif model != UNKNOWN:
+        parts.append("model " + model)
+    for name in ("lane", "run"):
+        if f[name] != UNKNOWN:
+            parts.append("%s %s" % (name, f[name]))
+    # Only loom stamps this line: with nothing known it still names its writer.
+    return "Posted by: " + (", ".join(parts) or "loom")
 
 
 def parse(text: str) -> Optional[Dict[str, str]]:
@@ -134,8 +162,7 @@ def stamp(body: str, known: Optional[Mapping[str, Any]] = None,
 def line(known: Optional[Mapping[str, Any]] = None,
          env: Optional[Mapping[str, str]] = None) -> str:
     """The visible line alone, for a channel with no HTML comments (Discord)."""
-    f = fields(known, env)
-    return "Posted by: %s, engine %s, model %s, lane %s, run %s" % tuple(f[n] for n in FIELDS)
+    return _visible(fields(known, env))
 
 
 def chat(content: str, known: Optional[Mapping[str, Any]] = None,
