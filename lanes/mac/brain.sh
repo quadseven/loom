@@ -42,6 +42,8 @@
 # this wrapper, with LOOM_FABRIC_KEY_SSM); unset or empty, no question is
 # asked. LOOM_BUZZ_BIN, when set, is the absolute path of the buzz CLI the
 # Step 0 direct-thread read runs; unset, it is the buzz on PATH.
+# LOOM_NET_TIMEOUT is the seconds the checkout refresh's fetch or clone may
+# take (default 120) and the direct-thread read may take (default 30).
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -371,9 +373,18 @@ fi
 # ignored files removed, nested repositories too (clean needs -f twice for
 # those). A checkout that still is not clean is deleted and cloned again, so
 # nothing a run left there runs or steers the next tick.
+# The fetch and the clone reach the network and have no time limit of their
+# own. A stalled connection would hold this tick under its lock, and launchd
+# starts no other tick while one runs, so the brain would stop ticking. Each
+# is cut off after LOOM_NET_TIMEOUT seconds (default 120), as the lane
+# runner's git calls are; the cut-off fetch reads as a checkout that did not
+# come clean, and the cut-off clone fails the tick.
+REFRESH_BOUND=()
+if command -v timeout > /dev/null 2>&1; then REFRESH_BOUND=(timeout "${LOOM_NET_TIMEOUT:-120}"); fi
 wgit() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$WORK/loom" "$@"; }
 if [ -d "$WORK/loom/.git" ]; then
-  if ! { wgit fetch -q && wgit reset -q --hard '@{u}' && wgit clean -qffdx; } >> "$LOG" 2>&1 ||
+  if ! { ${REFRESH_BOUND[@]+"${REFRESH_BOUND[@]}"} git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+           -C "$WORK/loom" fetch -q && wgit reset -q --hard '@{u}' && wgit clean -qffdx; } >> "$LOG" 2>&1 ||
      ! left="$(wgit status --porcelain --ignored 2>> "$LOG")" || [ -n "$left" ]; then
     say "$WORK/loom did not come clean; cloning it again"
     rm -rf "$WORK/loom"
@@ -381,7 +392,8 @@ if [ -d "$WORK/loom/.git" ]; then
 fi
 if [ ! -d "$WORK/loom/.git" ]; then
   rm -rf "$WORK/loom"
-  git clone -q "$ORIGIN" "$WORK/loom" >> "$LOG" 2>&1 || { say "could not clone $ORIGIN"; beat failed 1; exit 1; }
+  ${REFRESH_BOUND[@]+"${REFRESH_BOUND[@]}"} git clone -q "$ORIGIN" "$WORK/loom" >> "$LOG" 2>&1 ||
+    { say "could not clone $ORIGIN"; beat failed 1; exit 1; }
 fi
 if [ -f "$WORK/report-budget.json" ]; then
   cp "$WORK/report-budget.json" "$WORK/loom/report-budget.json" ||
