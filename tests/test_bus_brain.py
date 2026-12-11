@@ -1531,6 +1531,37 @@ class SensitiveResumeTests(unittest.TestCase):
         self.assertEqual(brain._ticket_association(REPO, self._ticketless_pr(body="Refs #9")),
                          (REPO, 9))
 
+    def test_status_prints_the_section_when_refs_name_two_repositories(self):
+        # An open pull request on a loom/ branch whose Refs lines name two
+        # repositories must not end the whole status run (#3754). Its
+        # repo's section is still printed, the pull request is reported
+        # blocked, and the other repos in the run are still read and printed.
+        # The fix is already on main: _pull_request_line turns the
+        # InvalidTicketAssociation into a blocker, which this test guards
+        # (it errors with that catch removed). _loom_head_ok reading the
+        # ticket through _safe_ticket_association is guarded in test_brain.py.
+        other = "other-owner/other-repo"
+        routes = {("GET", "/repos/%s/issues" % REPO): reply(200, []),
+                  ("GET", "/repos/%s/pulls" % REPO): reply(200, [
+                      self._ticketless_pr(number=12,
+                                          body=("Refs %s#5\nRefs %s#9\n" % (other, REPO)),
+                                          head={"ref": "loom/9-fix", "sha": "head12"})]),
+                  ("GET", "/repos/%s/issues" % other): reply(200, []),
+                  ("GET", "/repos/%s/pulls" % other): reply(200, [
+                      self._ticketless_pr(number=5,
+                                          head={"ref": "fix/build", "sha": "head5"})]),
+                  ("POST", "/graphql"): reply(200, {"data": {
+                      "repository": {"p12": ready_node(), "p5": ready_node()}}})}
+        routes.update(lanes_routes(()))
+        report = brain.status(GitHub("t", transport=Routed(routes)), [REPO, other], REPO,
+                              env={"LOOM_BRIEF_AUTHORS": "example-brain"})
+        self.assertIn("## %s" % REPO, report)
+        self.assertIn("## %s" % other, report)
+        section = report.split("## %s" % REPO, 1)[1].split("## %s" % other, 1)[0]
+        self.assertIn("#12", section)
+        self.assertIn("- #12 Build fix - blocked: ticket references span multiple repositories",
+                      section)
+
     def test_a_full_refs_line_wins_over_a_bare_one(self):
         # A bare "Refs #M" a lane copied from an older rewrite names the
         # source issue, not the ticket: it never conflicts with the real link.
