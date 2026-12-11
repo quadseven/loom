@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 LIVE_CHECK_DAYS = 7
 SHOWN = 5
-DUE_RE = re.compile(r"^[ \t]*(?:[-*][ \t]*)?Live check due:[ \t]*(\d{4}-\d{2}-\d{2})[ \t]*$",
+DUE_RE = re.compile(r"^[ \t]*(?:[-*][ \t]*)?Live check due:[ \t]*(\d{4}-\d{2}-\d{2})[ \t\r]*$",
                     re.M | re.I)
 
 
