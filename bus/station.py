@@ -33,7 +33,7 @@ import urllib.request
 from functools import partial
 from pathlib import Path
 from urllib.parse import quote
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 from . import answer
 from . import provenance
@@ -935,7 +935,7 @@ STATELESS_TEXT = ("Queued: this ticket carried no state label, so nothing would 
 # tickets back to lanes that had nothing left to build, 2026-11-07).
 _HOLD_LABELS = {"loom:" + state for state in brain.STATES} | {
     "loom:triage", "loom:held", "loom:ready", "loom:awaiting-evidence",
-    "loom:closed-unmerged", "needs-brain", "blocked", brain.LIVE_CHECK_LABEL, *HUMAN_LABELS}
+    "loom:closed-unmerged", "needs-brain", *labels.BUILD_WAIT_LABELS, *HUMAN_LABELS}
 
 
 def _holds_ticket(name: str) -> bool:
@@ -3640,6 +3640,7 @@ class Station:
         names = _label_names(issue)
         return (issue.get("state") == "open" and "pull_request" not in issue
                 and BRIEFED in names and "lane:" + lane in names
+                and not labels.BUILD_WAIT_LABELS.intersection(names)
                 and _lane_of(issue) == lane)
 
     def finish_claims(self) -> None:
@@ -4350,7 +4351,8 @@ class Station:
         limit = brain.unverified_limit()
         lanes: set = set()
         for issue in issues:
-            if "loom:queued" not in _label_names(issue):
+            names = _label_names(issue)
+            if "loom:queued" not in names or labels.BUILD_WAIT_LABELS.intersection(names):
                 continue
             if self._unproven_gate(repo, issue, limit, counts) is not None:
                 continue
@@ -6229,7 +6231,8 @@ class Station:
 
     def _try_ticket(self, repo: str, lane: str, issue: Dict[str, Any],
                     free: List[str]) -> bool:
-        if _no_lane_runs(_label_names(issue)):
+        names = _label_names(issue)
+        if _no_lane_runs(names) or labels.BUILD_WAIT_LABELS.intersection(names):
             return False  # no lane may run it (bus/labels.py NO_LANE_RUNS)
         if self._owned_elsewhere(repo, issue, for_dispatch=True):
             return False
@@ -6714,30 +6717,22 @@ class Station:
                 name, "unread" if count is None else count, cap))
         return lines
 
-    def _stated_brief_wait(self, issue: Dict[str, Any],
-                           health: Optional[brief_check.Verdict]) -> bool:
-        """Explicit waits need no remote reads, writes or repeated hold logs."""
-        return health is None and brief_check.settled_brief_wait(issue, self.s.authors)
-
     def _brief_holds(self, repo: str, issue: Dict[str, Any], comments: List[Any]) -> bool:
         """Whether the ticket goes to no build lane (bus/brief_check.py): a
         health ticket whose cause is missing or names only the measurement
         goes back to the queue with needs-brain; a stale or already-shipped
-        one goes back to the queue with needs-brain, unless its
-        body and labels state a non-person wait. A labelled ticket stays held
-        before remote reads. A stale event wait without the label gets blocked
-        once, making its hold visible without another person ask.
+        one goes back to the queue with needs-brain. Blocked tickets and
+        tickets awaiting live checks stay held before remote reads. A stale
+        event wait without the label gets blocked once.
         A read the check needs that fails holds the ticket for the next pass.
         Otherwise a regression or revert ticket is checked for its cause only: its merged
         pull request is why it exists."""
-        if self._has_open_rewrite(repo, issue):
+        names = _label_names(issue)
+        if labels.BUILD_WAIT_LABELS.intersection(names) or self._has_open_rewrite(repo, issue):
             return True
         number = int(issue["number"])
-        names = _label_names(issue)
         body = str(issue.get("body") or "")
         found = brief_check.health_verdict(body)
-        if self._stated_brief_wait(issue, found):
-            return True
         exempt = bool(set(names) & {REGRESSION, factory.REVERT_LABEL})
         if found is None and not exempt:
             try:
@@ -6757,7 +6752,7 @@ class Station:
                 return True
         if found is None:
             return False
-        if self._label_stale_brief_wait(repo, issue, found):
+        if self._label_stale_brief_wait(repo, issue, found, comments):
             return True
         if self._move_ticked_merged(repo, issue, found):
             return True
@@ -6794,10 +6789,11 @@ class Station:
         return True
 
     def _label_stale_brief_wait(self, repo: str, issue: Dict[str, Any],
-                               found: brief_check.Verdict) -> bool:
+                               found: brief_check.Verdict,
+                               comments: Sequence[Mapping[str, Any]]) -> bool:
         """Give a stale non-person wait one visible label, then use the read-free path."""
-        if found.kind != brief_check.STALE or not brief_check.settled_brief_wait(
-                issue, self.s.authors, stale=True):
+        if found.kind != brief_check.STALE or not brief_check.non_person_event_wait(
+                self.gh, repo, issue, comments, self.s.authors):
             return False
         number = int(issue["number"])
         try:
@@ -9758,9 +9754,17 @@ class Station:
                     f"it deletes or mostly replaces {paths}, which its ticket names for removal"
                 ])
                 ask += f"\n\n{accept_block}"
-                brain.human(self.gh, repo, number, ask)
-                _say("%s#%d: only removed-guarded-path on named paths; moved to needs:human for accept-removal"
-                     % (repo, number))
+                try:
+                    posted = brain.human(self.gh, repo, number, ask, trusted=self.s.authors)
+                except RateLimited:
+                    raise
+                except (ValueError, GitHubError, OSError) as err:
+                    _say("could not ask about the removed guarded path on %s#%d: %s"
+                         % (repo, number, type(err).__name__))
+                    return
+                if posted:
+                    _say("%s#%d: only removed-guarded-path on named paths; moved to needs:human for accept-removal"
+                         % (repo, number))
                 return
         # An infra timeout (bus/flake.py) is no lane's to fix: it is re-run
         # once before any round, whatever else fails, and never reads as a
@@ -10530,7 +10534,7 @@ class Station:
         if WAIT + "incident" in names and stale_claims.own_claims(fresh, self.s.authors):
             return
         kept = self._drop_claim(n for n in names if n != RUNNING and not n.startswith("lane:"))
-        if not ticket_move.STATE_LABELS.intersection(kept):
+        if not (ticket_move.STATE_LABELS | labels.BUILD_WAIT_LABELS).intersection(kept):
             kept.append("loom:queued")
         self.gh.rest("PUT", "/repos/%s/issues/%d/labels" % (repo, number), {"labels": kept})
         _say("cleared stale running labels on %s#%d" % (repo, number))
@@ -10664,14 +10668,28 @@ class Station:
         return True
 
     def _report_operator_park(self, repo: str, number: int, lane: str) -> None:
-        names = _label_names(self._issue(repo, number))
+        issue = self._issue(repo, number)
+        names = _label_names(issue)
         if RUNNING not in names or "lane:" + lane not in names:
             return
-        if not needs_human(names):
-            names.append(NEEDS_HUMAN)
+        reason = "decision needs an operator"
+        if labels.BUILD_WAIT_LABELS.intersection(names):
+            reason = "ticket is blocked or awaiting a live check"
+        elif not needs_human(names):
+            try:
+                settled = brief_check.person_hold_settled(self.gh, repo, issue, self.s.authors)
+            except (GitHubError, OSError):
+                _say("could not read the settled person hold for %s#%d; keeping the person ask"
+                     % (repo, number))
+                settled = False
+            if settled:
+                if "needs-brain" not in names:
+                    names.append("needs-brain")
+                reason = "the person hold is settled for this body"
+            else:
+                names.append(NEEDS_HUMAN)
         self._end_run(repo, number, names, "loom:queued")
-        # The runner already scanned and posted the question and answers.
-        self._stopped(repo, number, lane, "operator", "decision needs an operator")
+        self._stopped(repo, number, lane, "operator", reason)
 
     def _retry_factory_check(self, repo: str, number: int, lane: str, reason: str) -> None:
         note = self._retry(repo, number, lane, "transient", reason)
@@ -11173,16 +11191,17 @@ class Station:
             self._no_change_running(issue) and not undoes) else []
         decide = criteria_gate.open_decisions(str(issue.get("body") or ""))
         if merged and decide:
-            # The merged work does not settle a decision only an operator
-            # makes: the ticket waits on a person, not on ship and verify.
+            # Keep the decision box open for review after the run ends.
             self._relabel(repo, number, "loom:answered")
-            self._routine(repo, number, "%s\n\nPull request #%d already carries this "
-                          "ticket's work, but the ticket has a decision box only an "
-                          "operator ticks, so it waits on a person, not loom:merged."
-                          % (said, int(merged[0]["number"])))
-            if HUMAN not in _label_names(self._issue(repo, number)):
-                brain.human(self.gh, repo, number, DECISION_ASK % "; ".join(
-                    " ".join(t.split())[:criteria_gate.ASK_WIDTH] for t in decide))
+            waiting = needs_human(names) or brain.human(
+                self.gh, repo, number,
+                DECISION_ASK % "; ".join(" ".join(t.split())[:criteria_gate.ASK_WIDTH] for t in decide),
+                trusted=self.s.authors)
+            decision_wait = ("the ticket has a decision box only an operator ticks, "
+                             "so it waits on a person, not loom:merged." if waiting else
+                             "a decision box is still open, so the brain reviews it.")
+            self._routine(repo, number, "%s\n\nPull request #%d already carries this ticket's work, "
+                          "but %s" % (said, int(merged[0]["number"]), decision_wait))
             return
         if merged:
             pr = merged[0]
@@ -11796,11 +11815,13 @@ class Station:
         round to the lane that built the pull request (Factory._open_round)
         and to count the rung a failed run was on (factory.current_rung)."""
         lane = "" if new == "loom:queued" else None
-        labels = ticket_move.next_labels(names, new, lane=lane, wait=wait,
-                                         own_logins=self.s.authors,
-                                         clear_needs_brain=False)
+        next_names = ticket_move.next_labels(names, new, lane=lane, wait=wait,
+                                             own_logins=self.s.authors,
+                                             clear_needs_brain=False)
+        if new in ("loom:queued", BRIEFED) and labels.BUILD_WAIT_LABELS.intersection(names):
+            next_names = [n for n in next_names if n != new and not n.startswith("lane:")]
         self.gh.rest("PUT", "/repos/%s/issues/%d/labels" % (repo, number),
-                     {"labels": labels})
+                     {"labels": next_names})
 
     def _set_wait(self, repo: str, issue: Dict[str, Any], reason: str) -> None:
         """Make wait:<reason> the ticket's only wait label, from the labels
@@ -14199,8 +14220,8 @@ class Station:
         if not repos:
             return
         try:
-            brain.human(self.gh, repos[0], self._proof_due_issue(repos[0]),
-                        evidence_close.stop_ask(why))
+            posted = brain.human(self.gh, repos[0], self._proof_due_issue(repos[0]),
+                                 evidence_close.stop_ask(why), trusted=self.s.authors)
         except RateLimited:
             raise
         except GitHubError as err:
@@ -14208,6 +14229,9 @@ class Station:
             return
         except ValueError as err:
             _say("evidence close stop: no new ask: %s" % err)
+        else:
+            if not posted:
+                _say("evidence close stop: existing person hold is settled")
         state["stop_asked"] = True
 
     def _say_paused(self, state: Dict[str, Any], why: str) -> None:
@@ -14775,7 +14799,9 @@ class Station:
         if self._asked_already(repo, number, body) or not self._live_ask_room():
             return
         try:
-            brain.human(self.gh, repo, number, criteria_gate.ask(criteria))
+            if not brain.human(self.gh, repo, number, criteria_gate.ask(criteria),
+                               trusted=self.s.authors):
+                return
         except RateLimited:
             raise
         except (ValueError, GitHubError) as err:
@@ -19672,9 +19698,12 @@ class Station:
         else:
             # Create new ask
             try:
-                brain_human(self.gh, repo, number, ask_body)
+                posted = brain_human(self.gh, repo, number, ask_body, trusted=self.s.authors)
                 _write_json(ask_state_path, {"number": number, "repo": repo, "at": self.now})
-                _say("disk guard: opened needs:human ask on %s#%d" % (repo, number))
+                if posted:
+                    _say("disk guard: opened needs:human ask on %s#%d" % (repo, number))
+                else:
+                    _say("disk guard: existing person hold is settled on %s#%d" % (repo, number))
             except ValueError as err:
                 if "already needs:human" in str(err):
                     # Ask already exists, record it and edit

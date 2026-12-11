@@ -43,7 +43,8 @@ class StaleBrief(unittest.TestCase):
                      "created_at": "2030-01-01T09:00:00Z"},
                     {"id": 2, "body": answer.comment_body("operator-one", "Close", "already done in #3"),
                      "user": {"login": BOT, "type": "Bot"}, "created_at": "2030-01-01T10:00:00Z"}]
-        found = brief_check.check(None, REPO, {"number": 5, "body": "## Why\nx\n"}, comments,
+        gh = GitHub("token", transport=Route({"/repos/%s/issues/5/events" % REPO: []}))
+        found = brief_check.check(gh, REPO, {"number": 5, "body": "## Why\nx\n"}, comments,
                                   ["operator-one", BOT], "main")
         self.assertIsNotNone(found)
         self.assertEqual(found.kind, brief_check.STALE)

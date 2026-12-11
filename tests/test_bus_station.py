@@ -4170,6 +4170,8 @@ class ReviewFake:
     def paginate(self, path):
         if path == "/repos/%s/issues/12/comments" % REPO:
             return self.comments
+        if path == "/repos/%s/issues/12/events" % REPO:
+            return []
         raise AssertionError(path)
 
 
@@ -4281,6 +4283,19 @@ class HandBackTest(unittest.TestCase):
         # Check the note contains the exact accept-removal ask with path and SHA
         note_comment = next(c for c in self.gh.comments if "Kind: decision" in c["body"])
         self.assertIn(f"/grug accept-removal README.md {sha}", note_comment["body"])
+
+    def test_blocked_removed_path_ask_does_not_abort_hand_back(self):
+        self.gh.issue["body"] = "## Why\nx\n\n## Acceptance criteria\n- [ ] Remove README.md\n"
+        sha = "a" * 40
+        review_output = ("Elder markings - 1 blocking, 1 total\n\n"
+                         "- `removed-guarded-path`: This PR deletes `README.md`, which removes a CI workflow. "
+                         f"/grug accept-removal README.md {sha}")
+        with mock.patch.object(station.brain, "human", side_effect=ValueError("blocked")):
+            self.run_hand_back(checks=[(factory.DEFAULT_REVIEW_CHECK, review_output)])
+        names = [x["name"] for x in self.gh.issue["labels"]]
+        self.assertIn("loom:pr", names)
+        self.assertNotIn("needs:human", names)
+        self.assertIn("- [ ] Remove README.md", self.gh.issue["body"])
 
     def test_removed_guarded_path_on_unnamed_path_still_gets_fix_round(self):
         # Ticket does NOT name the path
@@ -10722,6 +10737,32 @@ class VerifyBeforeBuildTest(Base):
         self.assertNotIn("loom:queued", self.fake.names(31))
         self.assertEqual(self.fake.comments.get(31, []), [])
 
+    def test_wait_labels_keep_tickets_out_of_build_routing(self):
+        self.settings.factory_on = True
+        self.heartbeat("claude")
+        for number, label in ((31, "blocked"), (32, "awaiting-live-check")):
+            for offset, state in ((0, None), (10, "queued"), (20, "briefed")):
+                n = number + offset
+                self.fake.add(n, state=state or "queued",
+                              body=BODY_WITH_CRITERIA.replace("Model: model-x\n", ""))
+                self.fake.issues[n]["labels"] = [
+                    {"name": name} for name in ["loom:ticket", label]
+                    + (["loom:" + state] if state else [])
+                    + (["lane:codex"] if state == "briefed" else [])]
+        st = station.Station(GitHub("token", transport=self.fake), self.settings)
+        st.queue_stateless_tickets()
+        st.assign_queued()
+        for n in (31, 32):
+            with self.subTest(ticket=n):
+                self.assertNotIn("loom:queued", self.fake.names(n))
+                self.assertNotIn("loom:briefed", self.fake.names(n + 10))
+        with mock.patch.object(station.brief_check, "check",
+                               wraps=station.brief_check.check) as check:
+            st.claim_new()
+        check.assert_not_called()
+        for n in (31, 32):
+            self.assertFalse(self.built(n + 20))
+
     def test_a_merged_pull_request_fabric_cites_sends_the_ticket_to_verify(self):
         # loom#1437: the work merged without a link to the ticket, and a lane
         # would build it again.
@@ -11004,6 +11045,45 @@ class OutcomeTest(Base):
         events = [line for comment in self.fake.comments[12] if status.is_status(comment["body"])
                   for _, line in status.parse(comment["body"])]
         self.assertEqual(events, ["Lane codex stopped: [operator] decision needs an operator"])
+
+    def test_an_operator_park_does_not_restore_a_removed_person_hold(self):
+        name = self.finished("failed")
+        self.fake.events[12].append({"event": "labeled", "label": {"name": "needs:human"},
+                                     "actor": {"login": AUTHORS[0], "type": "User"},
+                                     "created_at": "2030-01-01T00:00:00Z"})
+        self.fake.events[12].append({"event": "unlabeled", "label": {"name": "needs:human"},
+                                     "actor": {"login": AUTHORS[1], "type": "User"},
+                                     "created_at": "2030-01-02T00:00:00Z"})
+        self.write(os.path.join(self.home, "logs", "codex", name + ".log"),
+                   "[t] %s failed: [operator] Ask: How should ties be ordered?\n" % name)
+        with mock.patch.dict(os.environ, {"LOOM_GITHUB_LOGIN": "loom-station[bot]"}):
+            self.run_pass()
+        self.assertEqual(set(self.fake.names(12)), {"loom:ticket", "loom:queued", "needs-brain"})
+
+    def test_an_unreadable_settled_hold_keeps_the_person_ask(self):
+        name = self.finished("failed")
+        self.write(os.path.join(self.home, "logs", "codex", name + ".log"),
+                   "[t] %s failed: [operator] Ask: How should ties be ordered?\n" % name)
+        with mock.patch.object(station.brief_check, "person_hold_settled",
+                               side_effect=OSError("unavailable")):
+            self.run_pass()
+        self.assertEqual(set(self.fake.names(12)), {"loom:ticket", "loom:queued", "needs:human"})
+
+    def test_evidence_close_stop_tolerates_a_blocked_ask(self):
+        worker = station.Station(GitHub("token", transport=self.fake), self.settings)
+        state = {"closes": [{"repo": REPO, "number": 12}]}
+        with mock.patch.object(station.Station, "_proof_due_issue", return_value=900), \
+             mock.patch.object(station.brain, "human", side_effect=ValueError("blocked")):
+            worker._ask_about_stop(state, "reopen rate")
+        self.assertTrue(state["stop_asked"])
+
+    def test_an_operator_park_does_not_requeue_a_ticket_waiting_for_a_live_check(self):
+        name = self.finished("failed")
+        self.fake.issues[12]["labels"].append({"name": "awaiting-live-check"})
+        self.write(os.path.join(self.home, "logs", "codex", name + ".log"),
+                   "[t] %s failed: [operator] Ask: How should ties be ordered?\n" % name)
+        self.run_pass()
+        self.assertEqual(set(self.fake.names(12)), {"loom:ticket", "awaiting-live-check"})
 
     def limited(self, lane="spark", fix_body=None):
         self.fake.add(12, state="running", lane=lane,

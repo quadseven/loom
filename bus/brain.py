@@ -24,8 +24,8 @@ from .merge_verdict import by_bot, head_commit as _head_commit
 from .status import (add as add_status_event, is_status as is_status_comment,
                      parse as parse_status_events, resort as resort_events,
                      strip_body as strip_status_body)
-from .labels import (HANDOFF, HUMAN_LABELS, LANES, NEEDS_HUMAN, REMOTE_LANES,
-                     base_lane, needs_human)
+from .labels import (BUILD_WAIT_LABELS, HANDOFF, HUMAN_LABELS, LANES,
+                     LIVE_CHECK_LABEL, NEEDS_HUMAN, REMOTE_LANES, base_lane, needs_human)
 from .tickets import (FIX_MARKER, HEADER_RE, MODEL_RE, parse as parse_ticket,
                       verify_handoff_source)
 from . import lane_markers, lane_state, tick_clock
@@ -4929,12 +4929,6 @@ def _is_epic(issue: Dict[str, Any]) -> bool:
             or int(summary.get("total") or 0) > 0)
 
 
-# Finished or decided work: an issue Loom Merged and is waiting to see live
-# (bus/claimed.py owns the label), 55 open on 2026-10-21 and 35 of them in a
-# Loom state again, briefed and run a second time.
-LIVE_CHECK_LABEL = "awaiting-live-check"
-
-
 def not_work_reason(issue: Dict[str, Any]) -> Optional[str]:
     """Why an issue is not work for a lane, whatever Loom labels it carries, or
     None. Triage and the rewriter both ask this, so a loom:triage issue
@@ -5183,16 +5177,18 @@ def _set_ask_label(gh: GitHub, repo: str, number: int, names: Sequence[str],
         gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number), {"labels": [add]})
 
 
-def human(gh: GitHub, repo: str, number: int, ask: str) -> None:
+def human(gh: GitHub, repo: str, number: int, ask: str, *,
+          trusted: Optional[Sequence[str]] = None) -> bool:
     """Mark an open issue needs:human: only a person can do it. The ask starts
     with "Kind: K" (HUMAN_KINDS) and one comment names the exact thing needed;
-    loom:triage, if any, comes off."""
+    loom:triage, if any, comes off. Return whether an ask was posted."""
     kind, ask = human_kind(ask)
     answer.decision_default("Kind: %s\n%s" % (kind, ask))
     if not ask:
         raise ValueError("the ask must name the exact thing a person has to do")
     _check_written_text(ask)
-    names = _labels(_open_issue(gh, repo, number))
+    issue = _open_issue(gh, repo, number)
+    names = _labels(issue)
     if any(label.startswith("blocked:") for label in names):
         raise ValueError("#%d is blocked; do not ask a person while the block stands" % number)
     if refused_as_hold(kind, names):
@@ -5202,7 +5198,20 @@ def human(gh: GitHub, repo: str, number: int, ask: str) -> None:
               "and routed to a lane (an existing human hold stands)" % (repo, number), file=sys.stderr)
         if not needs_human(names):
             _set_ask_label(gh, repo, number, names, "loom:triage")
-        return
+        return False
+    try:
+        settled = brief_check.person_hold_settled(
+            gh, repo, issue, trusted_authors() if trusted is None else trusted)
+    except RateLimited:
+        # A rate limit is not "unsettled": stop instead of posting a fresh ask
+        # about a hold that may already be settled.
+        raise
+    except (GitHubError, OSError):
+        print("brain: could not read whether the person hold for %s#%d is settled; keeping the ask"
+              % (repo, number), file=sys.stderr)
+        settled = False
+    if settled:
+        return False
     if needs_human(names):
         comments = gh.paginate("/repos/%s/issues/%d/comments" % (repo, number))
         if any(str((comment or {}).get("body") or "").startswith(HUMAN_MARKER)
@@ -5211,6 +5220,7 @@ def human(gh: GitHub, repo: str, number: int, ask: str) -> None:
     notify.post(gh, repo, number, "%s\n%s\nKind: %s" % (HUMAN_MARKER, ask, kind),
                 notify.ASK)
     _set_ask_label(gh, repo, number, names, NEEDS_HUMAN)
+    return True
 
 
 # The backlog goal home's title (docs/NAMING.md); the loom:backlog label, not
@@ -5828,6 +5838,8 @@ def move(gh: GitHub, repo: str, number: int, state: str,
     issue = gh.rest("GET", "/repos/%s/issues/%d" % (repo, number)).data
     if issue.get("state") != "open":
         raise ValueError("cannot move a closed issue")
+    if state in ("queued", "briefed") and BUILD_WAIT_LABELS.intersection(_labels(issue)):
+        raise ValueError("#%d is blocked or awaiting a live check" % number)
     owner = owned_elsewhere(issue)
     if owner is not None and state in ("queued", "briefed", "running", "pr", "failed"):
         raise ValueError("#%d is assigned to %s, another operator's; leave it to their Loom"
@@ -7968,6 +7980,7 @@ def _check_fix(repo: str, pr: Dict[str, Any], ticket: Tuple[str, int],
         (_ticket_association(repo, pr) == ticket, "pull request is not linked to the ticket"),
         (issue.get("state") == "open" and "loom:ticket" in names, "ticket is not an open loom:ticket"),
         (owned_elsewhere(issue) is None, "ticket is held by someone outside this Loom"),
+        (not BUILD_WAIT_LABELS.intersection(names), "ticket is blocked or awaiting a live check"),
         # A failed ticket is one a runaway hold left after its run ended.
         (bool({"loom:briefed", "loom:running", "loom:pr", "loom:failed"} & set(names)),
          "ticket is not loom:briefed, loom:running, loom:pr or loom:failed"),
@@ -10150,7 +10163,7 @@ def _cmd_triage(gh: GitHub, args: argparse.Namespace) -> None:
 
 def _cmd_human(gh: GitHub, args: argparse.Namespace) -> None:
     repo, number = _ref(args.issue, "issue")
-    human(gh, repo, number, _read(args.file))
+    human(gh, repo, number, _read(args.file), trusted=trusted_authors())
 
 
 def _cmd_move(gh: GitHub, args: argparse.Namespace) -> None:
