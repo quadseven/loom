@@ -133,8 +133,38 @@ class Requeue(unittest.TestCase):
             self.assertIn(listed, found)
 
     def test_a_finished_task_is_not_requeued(self):
-        self.assertEqual(["still waiting"],
-                         capability.requeue("- [ ] still waiting\n- [x] done\n"))
+        body = "## Blocked tasks\n\n- [ ] still waiting\n- [x] done\n"
+        self.assertEqual(["still waiting"], capability.requeue(body))
+
+    def test_checkboxes_outside_the_blocked_section_are_not_tasks(self):
+        body = ("## Acceptance criteria\n\n"
+                "- [ ] the deployment App cannot read the operator token\n\n"
+                "## Blocked tasks\n\n"
+                "- [ ] mint the release credential\n\n"
+                "## Out of scope\n\n"
+                "- [ ] grant any other access\n")
+        self.assertEqual(["mint the release credential"], capability.tasks(body))
+        self.assertEqual(["mint the release credential"], capability.requeue(body))
+
+    def test_a_body_with_no_blocked_section_lists_no_tasks(self):
+        body = "## Acceptance criteria\n\n- [ ] still waiting\n"
+        self.assertEqual([], capability.tasks(body))
+        self.assertEqual([], capability.requeue(body))
+
+    def test_an_acceptance_line_does_not_suppress_a_real_task(self):
+        listed = "the deployment App cannot read the operator token"
+        body = ("## Acceptance criteria\n\n- [ ] %s\n\n"
+                "## Blocked tasks\n\n- [ ] mint the release credential\n" % listed)
+        body, added = capability.attach(body, listed)
+        self.assertTrue(added)
+        self.assertEqual(["mint the release credential", listed],
+                         capability.tasks(body))
+
+    def test_a_prose_mention_of_the_heading_is_not_a_section(self):
+        body, added = capability.attach(
+            "see ## Blocked tasks in the standing issue\n", "mint the credential")
+        self.assertTrue(added)
+        self.assertEqual(["mint the credential"], capability.tasks(body))
 
 
 class Rollup(unittest.TestCase):
