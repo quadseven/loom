@@ -2365,9 +2365,9 @@ file_ask() {
     return 0
   fi
   rm -rf "$text_dir"
-  number="$(gh issue create --repo "$FACTORY_REPO" --title "$title" \
+  number="$(timeout "${NET_TIMEOUT:-30}" gh issue create --repo "$FACTORY_REPO" --title "$title" \
              --label needs:human --body "$(signed "$body")" 2>>"$LOG" ||
-           gh issue create --repo "$FACTORY_REPO" --title "$title" --body "$(signed "$body")" 2>>"$LOG")"
+           timeout "${NET_TIMEOUT:-30}" gh issue create --repo "$FACTORY_REPO" --title "$title" --body "$(signed "$body")" 2>>"$LOG")"
   number="${number##*/}"
   case "$number" in
     ''|*[!0-9]*) echo "needs:human ask filing failed" >> "$LOG" ;;
@@ -2386,7 +2386,7 @@ file_ask() {
 # Only needs:human issues count, for the reason open_issue gives.
 settle_ask() {
   local title="$1" number="$2" headline="$3" first
-  first="$(TITLE="$title" gh issue list --repo "$FACTORY_REPO" --state open --limit 500 \
+  first="$(TITLE="$title" timeout "${NET_TIMEOUT:-30}" gh issue list --repo "$FACTORY_REPO" --state open --limit 500 \
              --label needs:human \
              --json number,title --jq '.[] | select(.title == env.TITLE) | .number' \
              2>>"$LOG" | tr -cd '0-9\n' | sort -n | head -1)" || return 0
@@ -2395,7 +2395,7 @@ settle_ask() {
   # incident: the duplicate then stays open, as before this check.
   if PYTHONPATH="$LOOM_ROOT" python3 -B -m bus.shadow gh-guard --lane "$PWD" \
        issue close --repo "$FACTORY_REPO" "$number" >>"$LOG" 2>&1; then
-    gh issue close --repo "$FACTORY_REPO" "$number" --reason "not planned" --comment "Filed in the same moment as #$first, which holds this ask.$(sign_tail)" >/dev/null 2>>"$LOG" ||
+    timeout "${NET_TIMEOUT:-30}" gh issue close --repo "$FACTORY_REPO" "$number" --reason "not planned" --comment "Filed in the same moment as #$first, which holds this ask.$(sign_tail)" >/dev/null 2>>"$LOG" ||
       echo "could not close the duplicate ask $FACTORY_REPO#$number" >> "$LOG"
   fi
   printf '' | upsert_sticky_comment "$FACTORY_REPO" "$first" "$KEY_REPEAT_MARKER" repeat \
@@ -3141,7 +3141,7 @@ INCIDENT_REPEAT_MARKER="<!-- loom:incident-repeat v1 -->"
 # open an issue with the exact title, but only a collaborator can label it:
 # an outsider's issue must never swallow the lane's ask or incident.
 open_issue() {
-  TITLE="$1" gh search issues --repo "$FACTORY_REPO" --state open --label "$2" \
+  TITLE="$1" timeout "${NET_TIMEOUT:-30}" gh search issues --repo "$FACTORY_REPO" --state open --label "$2" \
     --json number,title --jq '.[] | select(.title == env.TITLE) | .number' \
     -- "$1" 2>>"$LOG" | head -1
 }
@@ -3166,7 +3166,7 @@ shared_incident_number() {  # kind
     echo "could not name this repo's $1 incident; another host's incident stays open until a pass that can" >> "${LOG:-/dev/null}"
     return 1
   fi
-  if ! listed="$(TITLE="Factory incident: $subject validation $1" MARKER="$INCIDENT_MARKER"     gh issue list --repo "$FACTORY_REPO" --state open --limit 200     --json number,title,body     --jq '.[] | select(.title == env.TITLE and (.body | contains(env.MARKER))) | .number'     2>>"$LOG")"; then
+  if ! listed="$(TITLE="Factory incident: $subject validation $1" MARKER="$INCIDENT_MARKER"     timeout "${NET_TIMEOUT:-30}" gh issue list --repo "$FACTORY_REPO" --state open --limit 200     --json number,title,body     --jq '.[] | select(.title == env.TITLE and (.body | contains(env.MARKER))) | .number'     2>>"$LOG")"; then
     echo "could not read the open $1 incidents on $FACTORY_REPO; a stale one stays open until the next pass" >> "$LOG"
     return 1
   fi
@@ -3246,7 +3246,7 @@ resolve_factory_incidents() {
       # Shadow mode (bus/shadow.py): the guard reads the issue and lets a
       # factory incident's close through; anything else it records and holds.
       PYTHONPATH="$LOOM_ROOT" python3 -B -m bus.shadow gh-guard --lane "$PWD"         issue close --repo "$FACTORY_REPO" "$number" >>"$LOG" 2>&1 || continue
-      gh issue close --repo "$FACTORY_REPO" "$number" --comment "Cleared: $text$(sign_tail)" >>"$LOG" 2>&1 || continue
+      timeout "${NET_TIMEOUT:-30}" gh issue close --repo "$FACTORY_REPO" "$number" --comment "Cleared: $text$(sign_tail)" >>"$LOG" 2>&1 || continue
     fi
     rm -f "$file"
   done
@@ -3255,7 +3255,7 @@ resolve_factory_incidents() {
       number="$(probed_incident_number)" || return 0
       PYTHONPATH="$LOOM_ROOT" python3 -B -m bus.shadow gh-guard --lane "$PWD" \
         issue close --repo "$FACTORY_REPO" "$number" >>"$LOG" 2>&1 || return 0
-      gh issue close --repo "$FACTORY_REPO" "$number" --comment "Cleared: $text$(sign_tail)" >>"$LOG" 2>&1 || true
+      timeout "${NET_TIMEOUT:-30}" gh issue close --repo "$FACTORY_REPO" "$number" --comment "Cleared: $text$(sign_tail)" >>"$LOG" 2>&1 || true
       ;;
   esac
 }
@@ -3342,7 +3342,7 @@ incident_filing_failed() {  # step, error file
 # failed listing proves nothing, so the new incident then stays.
 settle_incident() {  # title, number, detail, ticket
   local title="$1" number="$2" first
-  first="$(TITLE="$title" MARKER="$INCIDENT_MARKER" gh issue list --repo "$FACTORY_REPO" \
+  first="$(TITLE="$title" MARKER="$INCIDENT_MARKER" timeout "${NET_TIMEOUT:-30}" gh issue list --repo "$FACTORY_REPO" \
              --state open --limit 200 --json number,title,body \
              --jq '.[] | select(.title == env.TITLE and (.body | contains(env.MARKER))) | .number' \
              2>>"$LOG" | tr -cd '0-9\n' | sort -n | head -1)" || first=""
@@ -3352,7 +3352,7 @@ settle_incident() {  # title, number, detail, ticket
   fi
   if PYTHONPATH="$LOOM_ROOT" python3 -B -m bus.shadow gh-guard --lane "$PWD" \
        issue close --repo "$FACTORY_REPO" "$number" >>"$LOG" 2>&1; then
-    gh issue close --repo "$FACTORY_REPO" "$number" --reason "not planned" --comment "Filed in the same moment as #$first, which holds this incident.$(sign_tail)" >/dev/null 2>>"$LOG" ||
+    timeout "${NET_TIMEOUT:-30}" gh issue close --repo "$FACTORY_REPO" "$number" --reason "not planned" --comment "Filed in the same moment as #$first, which holds this incident.$(sign_tail)" >/dev/null 2>>"$LOG" ||
       echo "could not close the duplicate incident $FACTORY_REPO#$number" >> "$LOG"
   fi
   printf '%s' "$3" | upsert_sticky_comment "$FACTORY_REPO" "$first" "$INCIDENT_REPEAT_MARKER" repeat \
@@ -3387,10 +3387,10 @@ file_factory_incident() {  # kind, detail
     printf '%s' "$detail" | upsert_sticky_comment "$FACTORY_REPO" "$number" "$INCIDENT_REPEAT_MARKER" repeat \
       --headline "Still failing" --items-label "Tickets seen" --item "$ticket" || true
   else
-    if ! number="$(gh issue create --repo "$FACTORY_REPO" --title "$title" \
+    if ! number="$(timeout "${NET_TIMEOUT:-30}" gh issue create --repo "$FACTORY_REPO" --title "$title" \
       --body "$(signed "$body")" --label loom:factory 2>"$err")"; then
       cat "$err" >> "$LOG" 2>/dev/null
-      number="$(gh issue create --repo "$FACTORY_REPO" --title "$title" \
+      number="$(timeout "${NET_TIMEOUT:-30}" gh issue create --repo "$FACTORY_REPO" --title "$title" \
         --body "$(signed "$body")" 2>"$err")" || cat "$err" >> "$LOG" 2>/dev/null
     fi
     number="${number##*/}"

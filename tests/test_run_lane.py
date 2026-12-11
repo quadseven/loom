@@ -8972,7 +8972,7 @@ exit %d
                   'incident_file() { printf "%s/%s-%s" "$INCIDENT_DIR" '
                   '"$(printf "%s" "$REPO" | tr "/" "_")" "$1"; }\n'
                   'incident_ticket() { printf "a ticket"; }\n'
-                  'python3() { return 0; }\n'
+                  'python3() { return 0; }\ntimeout() { shift; "$@"; }\n'
                   'gh() { printf "gh %s\\n" "$*" >> "$CALLS"; }\n'
                   'mkdir -p "$INCIDENT_DIR"\nprintf "99\\n" > '
                   '"$INCIDENT_DIR/example_repo-contract"\nresolve_factory_incidents\n')
@@ -9003,7 +9003,7 @@ exit %d
                   'incident_ticket() { printf "a ticket"; }\n'
                   'repo_is_public() { [ "$PUBLIC" = 1 ]; }\n'
                   'incident_subject() { repo_is_public && printf "%s" "$REPO"; }\n'
-                  'python3() { return 0; }\n'
+                  'python3() { return 0; }\ntimeout() { shift; "$@"; }\n'
                   'gh() { printf "gh %s TITLE=%s MARKER=%s\n" "$*" "$TITLE" "$MARKER" >> "$CALLS"; '
                   '[ "$1 $2" = "issue list" ] && { [ "$GH_FAILS" = 1 ] && return 1; printf "%s\n" "$LISTED"; }; return 0; }\n'
                   'mkdir -p "$INCIDENT_DIR"\nresolve_factory_incidents ' + kinds + '\n')
@@ -9150,7 +9150,7 @@ exit %d
         calls.touch()
         script = (funcs +
                   'sign_tail() { :; }\nupsert_sticky_comment() { printf "sticky %s\\n" "$2" >> "$CALLS"; }\n'
-                  'python3() { return 0; }\n'
+                  'python3() { return 0; }\ntimeout() { shift; "$@"; }\n'
                   'gh() { printf "gh %s\\n" "$*" >> "$CALLS"; case "$1 $2" in\n'
                   '  "issue list"|"search issues")\n'
                   '    case " $* " in *" --label needs:human "*) [ "$OUTSIDER" = 1 ] || printf "5\\n" ;;\n'
