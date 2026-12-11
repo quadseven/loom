@@ -262,10 +262,12 @@ def _age(value, now):
     except (ValueError, TypeError):
         return "time unavailable"
     if seconds < 3600:
-        return "%d minutes ago" % (seconds // 60)
-    if seconds < 86400:
-        return "%d hours ago" % (seconds // 3600)
-    return "%d days ago" % (seconds // 86400)
+        count, unit = seconds // 60, "minute"
+    elif seconds < 86400:
+        count, unit = seconds // 3600, "hour"
+    else:
+        count, unit = seconds // 86400, "day"
+    return "%d %s%s ago" % (count, unit, "" if count == 1 else "s")
 
 
 def build_brains(record, journals, lanes, tickets, pull_requests, comments=(), now=None):
