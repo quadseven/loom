@@ -9,7 +9,9 @@ than LOOM_APP_TOKEN_MAX_AGE, and a mint that fails is the reason given.
 """
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -62,16 +64,29 @@ upsert_sticky_comment() { :; }
 sign_tail() { :; }
 signed() { printf '%s' "$1"; }
 python3() { return 0; }
-gh() {
-  printf '%s %s %s\n' "$1" "$2" "${GH_TOKEN:-none}" >> "$USED"
-  if [ "${GH_TOKEN:-}" != "$VALID_TOKEN" ]; then
-    echo "HTTP 401: Bad credentials (https://api.github.com/graphql)" >&2
-    return 1
-  fi
-  [ "$1 $2" != "issue create" ] || printf 'https://github.com/%s/issues/77\n' "$FACTORY_REPO"
-  return 0
-}
 '''
+# gh is an executable, not a shell function: the runner calls it under
+# timeout (loom#3996), which runs programs only.
+GH_STUB = r'''#!/usr/bin/env bash
+printf '%s %s %s\n' "$1" "$2" "${GH_TOKEN:-none}" >> "$USED"
+if [ "${GH_TOKEN:-}" != "$VALID_TOKEN" ]; then
+  echo "HTTP 401: Bad credentials (https://api.github.com/graphql)" >&2
+  exit 1
+fi
+[ "$1 $2" != "issue create" ] || printf 'https://github.com/%s/issues/77\n' "$FACTORY_REPO"
+exit 0
+'''
+
+
+def stub_path(tmp: Path) -> str:
+    """A PATH with the gh stand-in first, and the folder holding timeout."""
+    bin_dir = tmp / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    (bin_dir / "gh").write_text(GH_STUB)
+    (bin_dir / "gh").chmod(0o755)
+    found = shutil.which("timeout")
+    extra = [os.path.dirname(found)] if found else []
+    return ":".join([str(bin_dir)] + extra + ["/usr/bin", "/bin"])
 
 
 class LateWriteToken(unittest.TestCase):
@@ -95,7 +110,7 @@ class LateWriteToken(unittest.TestCase):
                   + 'export GH_TOKEN=ghs_old\n'
                   + 'APP_TOKEN_AT=$(( $(date +%%s) - %d ))\n' % age
                   + call + '\nprintf "%s\\n" "$GH_TOKEN"\n')
-        env = {"PATH": "/usr/bin:/bin", "LOG": str(self.log), "TMPDIR": str(self.tmp),
+        env = {"PATH": stub_path(self.tmp), "LOG": str(self.log), "TMPDIR": str(self.tmp),
                "INCIDENT_DIR": str(self.tmp / "incidents"), "REPO": "example/repo",
                "FACTORY_REPO": FACTORY, "TICKET": "T042",
                "INCIDENT_MARKER": "<!-- loom:factory-incident v1 -->",

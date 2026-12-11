@@ -9,7 +9,9 @@ after the hold).
 """
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -47,11 +49,24 @@ incident_ticket() { printf 'T042'; }
 leak_scan() { return 0; }
 open_issue() { :; }
 upsert_sticky_comment() { :; }
-gh() {
-  if [ "$1 $2" = "issue create" ]; then printf '%b' "$GH_ERROR" >&2; return 1; fi
-  return 0
-}
 '''
+# gh is an executable, not a shell function: the runner calls it under
+# timeout (loom#3996), which runs programs only.
+GH_STUB = r'''#!/usr/bin/env bash
+if [ "$1 $2" = "issue create" ]; then printf '%b' "$GH_ERROR" >&2; exit 1; fi
+exit 0
+'''
+
+
+def stub_path(tmp: Path) -> str:
+    """A PATH with the gh stand-in first, and the folder holding timeout."""
+    bin_dir = tmp / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    (bin_dir / "gh").write_text(GH_STUB)
+    (bin_dir / "gh").chmod(0o755)
+    found = shutil.which("timeout")
+    extra = [os.path.dirname(found)] if found else []
+    return ":".join([str(bin_dir)] + extra + ["/usr/bin", "/bin"])
 
 
 class IncidentFilingReason(unittest.TestCase):
@@ -70,7 +85,7 @@ class IncidentFilingReason(unittest.TestCase):
                             "incident_filing_failed",
                             "file_factory_incident")
                   + STUBS + 'file_factory_incident environment "python: 3.12"\n')
-        env = {"PATH": "/usr/bin:/bin", "LOG": str(self.log), "TMPDIR": str(self.tmp),
+        env = {"PATH": stub_path(self.tmp), "LOG": str(self.log), "TMPDIR": str(self.tmp),
                "INCIDENT_DIR": str(incident_dir), "REPO": "example/repo",
                "FACTORY_REPO": "quadseven/loom", "GH_ERROR": gh_error,
                "INCIDENT_MARKER": "<!-- loom:factory-incident v1 -->",
