@@ -94,14 +94,14 @@ def _visible_lines(body: str) -> List[str]:
     HTML comment, a fenced block or an indented block."""
     if decision_claim.LOOM_MARKER in body:
         return []
-    fence, kept = "", []
+    fence, kept = None, []
     for line in _HTML_COMMENT.sub("", body).splitlines():
         opens = _FENCE.match(line)
-        if fence:
-            if opens and opens.group(1).startswith(fence):
-                fence = ""
+        if fence is not None:
+            if opens and opens.group(1).startswith(fence) and len(opens.group(1)) >= len(fence) and not line[opens.end():].strip():
+                fence = None
         elif opens:
-            fence = opens.group(1)[:3]
+            fence = opens.group(1)
         elif not line.startswith(("    ", "\t")):
             kept.append(line.strip())
     return kept
