@@ -102,6 +102,9 @@ LOOM_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # github_auth_mint, github_auth_cleanup.
 # shellcheck source=lanes/github_auth.sh
 . "$LOOM_ROOT/lanes/github_auth.sh" || exit 1
+# The write-time text check for direct gh writes (loom#3845): public_text_ok.
+# shellcheck source=lanes/public_text.sh
+. "$LOOM_ROOT/lanes/public_text.sh" || exit 1
 # The leak scanner a public-repo push reads lives in infra-public, kept at
 # $LOOM_HOME/infra-public and fast-forwarded at most hourly
 # (keep_scanner_current). The default reads it from there.
@@ -996,6 +999,25 @@ pushed_commits() {
     done
 }
 
+# The write-time text check (lanes/public_text.sh, loom#3845) before a direct
+# gh write to repo $1; the remaining arguments are public_text_ok's
+# (--title-file, --body-file, --comment-file). The ticket's own repo, when it
+# is known to be private, is not checked, as the bus guard skips a private
+# target; every other target is, the factory repo included. It reads the same
+# deny-list parameter as leak_scan. A hit or a check that cannot run returns
+# non-zero, its one line (the rule and the field, never the text) goes to the
+# lane log, and the caller posts nothing.
+public_write_ok() {
+  local repo="$1"
+  shift
+  if [ "$repo" = "${REPO:-}" ] && [ "${REPO_PRIVATE:-}" = true ]; then
+    return 0
+  fi
+  LOOM_LEAK_DENY_SSM="$LEAK_DENY_SSM" LOOM_ROOT="$LOOM_ROOT" public_text_ok "$@" 2>> "$LOG" && return 0
+  echo "a write to $repo was refused by the write-time text check; nothing was posted" >> "$LOG"
+  return 1
+}
+
 # One comment per subject, edited in place. A lane that repeats a fact (a fix
 # round on a pull request, a failure that is still failing) used to post a
 # comment each time, and every one emailed the ticket's author and
@@ -1030,6 +1052,11 @@ upsert_sticky_comment() {
     rm -f "$old_file" "$input_file" "$new_file"; return 1
   fi
   signed "$(cat "$new_file")" > "$new_file.signed" && mv "$new_file.signed" "$new_file"
+  # The whole body as it would be posted, the kept old entries included, so
+  # an entry that holds what a public comment may not is never written back.
+  if ! public_write_ok "$repo" --comment-file "$new_file"; then
+    rm -f "$old_file" "$input_file" "$new_file"; return 1
+  fi
   if [ -n "$id" ]; then
     timeout "$NET_TIMEOUT" gh api -X PATCH "repos/$repo/issues/comments/$id" \
       -F "body=@$new_file" > /dev/null 2>> "$LOG" || ok=1
@@ -2317,8 +2344,10 @@ ask_sign_in() {
 
 # File a needs:human ask titled $1 with body $2, or, with one already open,
 # keep one comment on it with a running count headed $3, never one per failure.
+# The title and the signed body pass the write-time text check first; a
+# refusal files nothing.
 file_ask() {
-  local title="$1" body="$2" headline="$3" number existing
+  local title="$1" body="$2" headline="$3" number existing text_dir
   existing="$(open_issue "$title" needs:human)"
   if [ -n "$existing" ]; then
     printf '' | upsert_sticky_comment "$FACTORY_REPO" "$existing" "$KEY_REPEAT_MARKER" repeat \
@@ -2326,6 +2355,16 @@ file_ask() {
       echo "could not update the open ask $FACTORY_REPO#$existing" >> "$LOG"
     return 0
   fi
+  text_dir="$(mktemp -d "${TMPDIR:-/tmp}/loom-ask.XXXXXX")" || {
+    echo "needs:human ask not filed: no folder for the write-time text check" >> "$LOG"; return 0; }
+  printf '%s' "$title" > "$text_dir/title"
+  signed "$body" > "$text_dir/body"
+  if ! public_write_ok "$FACTORY_REPO" --title-file "$text_dir/title" --body-file "$text_dir/body"; then
+    rm -rf "$text_dir"
+    echo "needs:human ask not filed: its text failed the write-time text check" >> "$LOG"
+    return 0
+  fi
+  rm -rf "$text_dir"
   number="$(gh issue create --repo "$FACTORY_REPO" --title "$title" \
              --label needs:human --body "$(signed "$body")" 2>>"$LOG" ||
            gh issue create --repo "$FACTORY_REPO" --title "$title" --body "$(signed "$body")" 2>>"$LOG")"
