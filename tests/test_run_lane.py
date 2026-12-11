@@ -568,6 +568,16 @@ if [ "${1:-}" = run ]; then
 fi
 args="$*"; args=''', 1)
 
+# The fake aws's variable for the default deny-list parameter, and the one
+# invented term it holds in every lane run here.
+DENY_SECRET = "FAKE_SECRET__infra_leak_scan_deny_list"
+DENY_TERM = "Zorvanthide"
+# What a script that sources a runner function which posts needs for the
+# write-time text check: the shared check and the deny-list parameter the
+# runner sets at its top.
+WRITE_CHECK = ('. "%s/lanes/public_text.sh"\nLEAK_DENY_SSM=/infra/leak-scan/deny-list\n'
+               % RUNNER.parent.parent)
+
 # Fake aws: `ssm get-parameter --name N` prints $FAKE_SECRET_<N with / as _>
 # or fails like a missing parameter.
 FAKE_AWS = """#!/usr/bin/env bash
@@ -878,6 +888,10 @@ print('leak guard: clean (shape patterns only)')
             "LOOM_GITHUB_APP_ID": "124", "LOOM_APP_TOKEN_CMD": str(self.default_mint),
             # The claim guard's one-minute read cache, this test's own.
             "CLAIM_GUARD_CACHE": str(Path(self._tmp.name) / "claim-guard"),
+            # The shared deny-list the write-time text check reads through the
+            # fake aws before a sticky comment or an ask (loom#3845): one
+            # invented term, so ordinary lane text passes.
+            DENY_SECRET: DENY_TERM,
             **env,
         }
 
@@ -7332,7 +7346,7 @@ echo fixed > fix.txt
         script = ('FACTORY_REPO=quadseven/loom KEY_ASK_MARKER="<!-- loom:key-ask v1 -->"\n'
                   'KEY_REPEAT_MARKER="<!-- loom:key-repeat v1 -->"\n'
                   'SLOT=opencode-go-2 LOG=/dev/null NET_TIMEOUT=30 LOOM_ROOT="%s"\n' % RUNNER.parent.parent
-                  + self.source_functions("open_issue", "upsert_sticky_comment", "file_ask",
+                  + WRITE_CHECK + self.source_functions("public_write_ok", "open_issue", "upsert_sticky_comment", "file_ask",
                                          "ask_renew_key") +
                   'ask_renew_key "API key expired: renew /k/go"\n'
                   'SLOT=opencode-go-3\n'
@@ -7354,7 +7368,7 @@ echo fixed > fix.txt
         script = ('FACTORY_REPO=quadseven/loom KEY_ASK_MARKER="<!-- loom:key-ask v1 -->"\n'
                   'KEY_REPEAT_MARKER="<!-- loom:key-repeat v1 -->"\n'
                   'SLOT=opencode-go-2 LOG=/dev/null NET_TIMEOUT=30 LOOM_ROOT="%s"\n' % RUNNER.parent.parent
-                  + self.source_functions("open_issue", "upsert_sticky_comment", "signed", "sign_tail",
+                  + WRITE_CHECK + self.source_functions("public_write_ok", "open_issue", "upsert_sticky_comment", "signed", "sign_tail",
                                          "settle_ask", "file_ask", "ask_renew_key") +
                   'ask_renew_key "API key expired: renew /k/go"\n')
         result = subprocess.run(["bash", "-c", script, "bash"],
@@ -8082,7 +8096,7 @@ exit %d
                   'KEY_REPEAT_MARKER="<!-- loom:key-repeat v1 -->"\n'
                   'LANE=agy SLOT=agy LOG=/dev/null NET_TIMEOUT=30 LOOM_ROOT="%s"\n'
                   'AGY_USER=loom AGY_HOME=/opt/lane AGY_BIN=/opt/lane/.local/bin/agy\n' % RUNNER.parent.parent
-                  + self.source_functions("signed", "open_issue", "upsert_sticky_comment",
+                  + WRITE_CHECK + self.source_functions("public_write_ok", "signed", "open_issue", "upsert_sticky_comment",
                                          "file_ask", "ask_sign_in") +
                   'ask_sign_in "sign-in lapsed: sign in the agy lane CLI again"\n')
         result = subprocess.run(["bash", "-c", script, "bash"], env=self.lane_env(),
@@ -8093,6 +8107,93 @@ exit %d
         self.assertIn("macOS user loom", body)
         self.assertIn("sudo -u loom -H ~loom/.local/bin/agy", body)
         self.assertNotIn("/opt/lane", body)
+
+    def write_check_run(self, body, **env):
+        """Run the runner's own ask and sticky comment writers in a script
+        that ends with body, against the fake gh and the fake aws. The lane
+        log is returned with the result."""
+        log = self.home / "write-check.log"
+        log.write_text("")
+        script = ('FACTORY_REPO=quadseven/loom KEY_ASK_MARKER="<!-- loom:key-ask v1 -->"\n'
+                  'KEY_REPEAT_MARKER="<!-- loom:key-repeat v1 -->"\n'
+                  'SLOT=codex LOG="%s" NET_TIMEOUT=30 LOOM_ROOT="%s"\n' % (log, RUNNER.parent.parent)
+                  + WRITE_CHECK
+                  + self.source_functions("public_write_ok", "signed", "sign_tail", "open_issue",
+                                          "upsert_sticky_comment", "settle_ask", "file_ask")
+                  + body)
+        result = subprocess.run(["bash", "-c", script, "bash"], env=self.lane_env(**env),
+                                capture_output=True, text=True)
+        return result, log.read_text()
+
+    def posted_comment_calls(self):
+        return [c for c in self.calls()
+                if c.startswith("gh api -X") or c.startswith("gh issue comment")]
+
+    def test_a_sticky_comment_holding_a_deny_listed_term_is_never_posted(self):
+        # loom#3845: the runner's sticky comments (fix rounds, incident and
+        # ask counts, plan notes, the parked outcome) went to GitHub with no
+        # write-time check. The check refuses before any write and its line
+        # in the lane log names the rule, never the term.
+        result, log = self.write_check_run(
+            'printf "Seen beside %s again.\\n" "$TERM_SEEN" |\n'
+            '  upsert_sticky_comment quadseven/loom 7 "<!-- m -->" repeat '
+            '--headline "Still failing" --items-label "Lanes seen" --item codex\n'
+            'echo "rc=$?"\n',
+            TERM_SEEN=DENY_TERM)
+        self.assertIn("rc=1", result.stdout, result.stderr)
+        self.assertEqual(self.sticky_bodies(), [])
+        self.assertEqual(self.posted_comment_calls(), [])
+        self.assertIn("deny-listed identifier", log)
+        self.assertIn("nothing was posted", log)
+        self.assertNotIn(DENY_TERM, log)
+
+    def test_a_clean_sticky_comment_is_posted_after_the_check(self):
+        result, _ = self.write_check_run(
+            'printf "Seen again.\\n" | upsert_sticky_comment quadseven/loom 7 "<!-- m -->" repeat '
+            '--headline "Still failing" --items-label "Lanes seen" --item codex\n'
+            'echo "rc=$?"\n')
+        self.assertIn("rc=0", result.stdout, result.stderr)
+        [note] = self.sticky_bodies()
+        self.assertIn("Still failing: 1 time", note)
+
+    def test_an_unreadable_deny_list_posts_no_sticky_comment_to_a_public_target(self):
+        # A check that cannot run refuses, as leak_scan does.
+        result, log = self.write_check_run(
+            'printf "Seen again.\\n" | upsert_sticky_comment quadseven/loom 7 "<!-- m -->" repeat '
+            '--headline "Still failing" --items-label "Lanes seen" --item codex\n'
+            'echo "rc=$?"\n',
+            **{DENY_SECRET: ""})
+        self.assertIn("rc=1", result.stdout, result.stderr)
+        self.assertEqual(self.sticky_bodies(), [])
+        self.assertIn("could not check the text", log)
+
+    def test_a_private_ticket_repo_is_not_held_by_the_check(self):
+        # The bus guard skips a private target; so does the runner, for the
+        # ticket's own repo once it is known to be private.
+        result, _ = self.write_check_run(
+            'REPO=example/private-repo REPO_PRIVATE=true\n'
+            'printf "Seen again.\\n" | upsert_sticky_comment example/private-repo 7 "<!-- m -->" '
+            'repeat --headline "Still failing" --items-label "Lanes seen" --item codex\n'
+            'echo "rc=$?"\n',
+            **{DENY_SECRET: ""})
+        self.assertIn("rc=0", result.stdout, result.stderr)
+        self.assertEqual(len(self.sticky_bodies()), 1)
+
+    def test_an_ask_whose_title_holds_a_deny_listed_term_is_never_filed(self):
+        result, log = self.write_check_run(
+            'file_ask "Lane $TERM_SEEN sign-in lapsed" "$KEY_ASK_MARKER body" "Sign-in failed again"\n',
+            TERM_SEEN=DENY_TERM)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse([c for c in self.calls() if c.startswith("gh issue create")], self.calls())
+        self.assertIn("refused: the title holds a deny-listed identifier", log)
+        self.assertIn("needs:human ask not filed", log)
+        self.assertNotIn(DENY_TERM, log)
+
+    def test_a_clean_ask_is_filed_after_the_check(self):
+        result, _ = self.write_check_run(
+            'file_ask "Lane codex sign-in lapsed" "$KEY_ASK_MARKER body" "Sign-in failed again"\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len([c for c in self.calls() if c.startswith("gh issue create")]), 1)
 
     def test_a_daily_allowance_with_no_reset_time_holds_the_lane_until_midnight_utc(self):
         # Retried every hour, a spent daily allowance failed a run each time.
