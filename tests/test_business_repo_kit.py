@@ -25,7 +25,7 @@ SECTIONS = {
              "Not verified", "Sources", "Owner decision"],
     "outreach": ["Why this recipient", "Message", "What we ask for",
                  "Facts used in the message", "Notes for the sender",
-                 "Follow-up plan", "Not verified"],
+                 "Follow-up plan", "Sources", "Not verified"],
     "plan": ["Goal and metric", "Audience", "Channels and tactics", "Budget",
              "Timeline", "Risks", "Assumptions to test", "What we will not do",
              "Sources", "Not verified"],
