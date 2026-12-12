@@ -53,14 +53,25 @@ class TrackerReferenceGuardTest(unittest.TestCase):
         posted = [bare(c[2])["body"] for c in calls if c[0] == "POST"]
         self.assertEqual(posted, ["Evidence sits in issue 42 of a private repo."])
 
+    def test_bare_tracker_reference_is_refused(self):
+        # The tracker name is also a deny-listed term, so a bare name#N
+        # reference is still refused. Deny-listed terms are unchanged.
+        gh, calls = self.client()
+        body = "See " + ref(TRACKER, 42) + " for the details."
+        with mock.patch("bus.github.read_ssm", return_value=TRACKER):
+            with self.assertRaises(PrivateTrackerReference):
+                gh.rest("POST", "/repos/%s/issues/12/comments" % TARGET, {"body": body})
+        self.assertFalse(any(c[0] == "POST" for c in calls))
+
     def test_bare_tracker_reference_is_written_unchanged(self):
+        # The tracker name is only in the installation list, not the deny
+        # list. Bare name#N references are not scrubbed by the body scrubber
+        # (only owner/name#N and owner/name/issues/N are), so the write
+        # goes through unchanged.
         gh, calls = self.client()
         body = "See " + ref(TRACKER, 42) + " for the details."
         with mock.patch("bus.github.read_ssm", return_value="unrelated-scanner-term"):
             gh.rest("POST", "/repos/%s/issues/12/comments" % TARGET, {"body": body})
-        # Bare name#number references are not scrubbed by the body scrubber
-        # (only owner/name#N and owner/name/issues/N are), so the write
-        # goes through unchanged. Deny-listed terms still refuse.
         posted = [bare(c[2])["body"] for c in calls if c[0] == "POST"]
         self.assertEqual(posted, [body])
 
@@ -72,7 +83,21 @@ class TrackerReferenceGuardTest(unittest.TestCase):
                 gh.rest("POST", "/repos/%s/issues/12/comments" % TARGET, {"body": body})
         self.assertFalse(any(c[0] == "POST" for c in calls))
 
-    def test_tracker_issue_url_is_written_unchanged(self):
+    def test_tracker_issue_url_is_refused(self):
+        # The tracker name is also a deny-listed term, so the URL is still
+        # refused. Deny-listed terms are unchanged.
+        gh, calls = self.client()
+        url = "https://github.com/%s/%s/issues/%d" % (OWNER, TRACKER, 42)
+        with mock.patch("bus.github.read_ssm", return_value=TRACKER):
+            with self.assertRaises(PrivateTrackerReference):
+                gh.rest("POST", "/repos/%s/issues/12/comments" % TARGET,
+                        {"body": "Linked at " + url})
+        self.assertFalse(any(c[0] == "POST" for c in calls))
+
+    def test_tracker_issue_url_is_scrubbed(self):
+        # The tracker name is only in the installation list, not the deny
+        # list. The URL matches _PUBLIC_ISSUE_REF (owner/name/issues/N) and
+        # is scrubbed to "issue N of a private repo".
         gh, calls = self.client()
         url = "https://github.com/%s/%s/issues/%d" % (OWNER, TRACKER, 42)
         with mock.patch("bus.github.read_ssm", return_value="unrelated-scanner-term"):
@@ -81,7 +106,21 @@ class TrackerReferenceGuardTest(unittest.TestCase):
         posted = [bare(c[2])["body"] for c in calls if c[0] == "POST"]
         self.assertEqual(posted, ["Linked at https://github.com/issue 42 of a private repo"])
 
+    def test_tracker_pull_url_is_refused(self):
+        # The tracker name is also a deny-listed term, so the URL is still
+        # refused. Deny-listed terms are unchanged.
+        gh, calls = self.client()
+        url = "https://github.com/%s/%s/pull/%d" % (OWNER, TRACKER, 42)
+        with mock.patch("bus.github.read_ssm", return_value=TRACKER):
+            with self.assertRaises(PrivateTrackerReference):
+                gh.rest("POST", "/repos/%s/issues/12/comments" % TARGET,
+                        {"body": "Linked at " + url})
+        self.assertFalse(any(c[0] == "POST" for c in calls))
+
     def test_tracker_pull_url_is_written_unchanged(self):
+        # The tracker name is only in the installation list. A /pull/ URL
+        # does not match _PUBLIC_ISSUE_REF (only /issues/), so it is not
+        # scrubbed and passes through unchanged.
         gh, calls = self.client()
         url = "https://github.com/%s/%s/pull/%d" % (OWNER, TRACKER, 42)
         with mock.patch("bus.github.read_ssm", return_value="unrelated-scanner-term"):
