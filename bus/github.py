@@ -38,7 +38,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
-from . import fixrounds, notify, proof, provenance, shadow, status, text as _text
+from . import fixrounds, notify, proof, provenance, shadow, status
+from . import text as _text
 from .github_lite import GitHubError, rest_login  # noqa: F401 - re-exported: callers import them from here
 
 DEFAULT_API = "https://api.github.com"
