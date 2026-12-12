@@ -38,8 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
-from . import fixrounds, notify, proof, provenance, shadow, status
-from . import text as _text
+from . import fixrounds, notify, proof, provenance, shadow, status, text
 from .github_lite import GitHubError, rest_login  # noqa: F401 - re-exported: callers import them from here
 
 DEFAULT_API = "https://api.github.com"
@@ -106,7 +105,7 @@ class ShadowHeld(GitHubError, ValueError):
 def public_deny_terms() -> List[str]:
     """The shared leak-scan deny-list every public write is checked against:
     the bus write guard (loom#3843) and the gh-path text check
-    (bus/check_text.py, loom#3845) both read it here, so the two cannot
+    (bus/checktext.py, loom#3845) both read it here, so the two cannot
     drift. LOOM_LEAK_DENY_SSM names the parameter. An unreadable or empty
     list raises GitHubError, so a caller refuses the write rather than
     checking against nothing; the error never carries the list."""
@@ -114,7 +113,7 @@ def public_deny_terms() -> List[str]:
     region = os.environ.get("LOOM_AWS_REGION", "us-east-1").strip() or "us-east-1"
     try:
         raw = read_ssm(parameter, region)
-        terms = _text.parse_deny_terms(raw)
+        terms = text.parse_deny_terms(raw)
     except AwsCliUnavailable as err:
         raise GitHubError("refusing public write: %s" % err) from err
     except Exception as err:
@@ -957,7 +956,7 @@ class GitHub:
             cleaned = {}
             for key, item in value.items():
                 if key == "body" and isinstance(item, str):
-                    cleaned[key] = _text.scrub_public_body(
+                    cleaned[key] = text.scrub_public_body(
                         item, target_repo, private_repos, deny_terms)
                 else:
                     cleaned[key] = self._scrub_public_payload(
@@ -983,12 +982,12 @@ class GitHub:
             raise GitHubError("refusing push: could not determine target repository visibility")
         terms = self._deny_terms_for_public_post()
         for sha, message in commits:
-            hidden = {ref.group("repo") for ref in _text._PUBLIC_ISSUE_REF.finditer(message)
+            hidden = {ref.group("repo") for ref in text._PUBLIC_ISSUE_REF.finditer(message)
                       if ref.group("repo").lower() != repo.lower()
                       and self._repo_is_private_for_post(ref.group("repo")) is not False}
-            if _text.scrub_public_body(message, repo, hidden, []) != message:
+            if text.scrub_public_body(message, repo, hidden, []) != message:
                 rule = "private repo reference or private host"
-            elif _text.scrub_public_body(message, repo, [], terms) != message:
+            elif text.scrub_public_body(message, repo, [], terms) != message:
                 rule = "deny-listed identifier"
             else:
                 continue
@@ -1023,7 +1022,7 @@ class GitHub:
             self._body_texts(body, ("body", "title")), deny_terms)
         private_repos = set(tracker_terms)
         for value in self._body_texts(body):
-            for ref in _text._PUBLIC_ISSUE_REF.finditer(value):
+            for ref in text._PUBLIC_ISSUE_REF.finditer(value):
                 repo = ref.group("repo")
                 if repo.lower() == target_repo.lower():
                     continue
@@ -1040,7 +1039,7 @@ class GitHub:
         history, so the only safe outcome is no write at all. The error
         names the rule only, never the matched text."""
         for value in texts:
-            if _text.has_tracker_reference(value, deny_terms):
+            if text.has_tracker_reference(value, deny_terms):
                 raise PrivateTrackerReference(
                     "refusing public write: private tracker reference in the text")
 
@@ -1079,7 +1078,7 @@ class GitHub:
             raise GitHubError("refusing review reply: could not determine target repository visibility")
 
         private_repos = set()
-        for ref in _text._PUBLIC_ISSUE_REF.finditer(body):
+        for ref in text._PUBLIC_ISSUE_REF.finditer(body):
             referenced = ref.group("repo")
             if referenced.lower() == repo.lower():
                 continue
@@ -1087,7 +1086,7 @@ class GitHub:
                 private_repos.add(referenced)
         deny_terms = self._deny_terms_for_public_post()
         self._refuse_tracker_references([body], deny_terms)
-        cleaned = _text.scrub_public_body(body, repo, private_repos, deny_terms)
+        cleaned = text.scrub_public_body(body, repo, private_repos, deny_terms)
         return dict(variables, body=cleaned)
 
     @staticmethod
@@ -1103,7 +1102,7 @@ class GitHub:
         found = body
         for holder in (body, body.get("variables")):
             if isinstance(holder, dict) and isinstance(holder.get("body"), str):
-                clean = _text.scrub_mentions(holder["body"])
+                clean = text.scrub_mentions(holder["body"])
                 if clean != holder["body"]:
                     if found is body:
                         found = copy.copy(body)
