@@ -1667,6 +1667,12 @@ pull request's review thread is not a new issue comment and is not scanned.
 | `status` | The first status comment of a ticket (later events edit it). |
 | `record` | A marker comment Loom reads back (a claim, a heartbeat, a handoff packet). |
 
+### Terminal kinds and the daily journal
+
+Only the kinds in `TERMINAL_KINDS` (`bus/notify.py`) may reach the operator by email: `merged`, `shipped` and `verified` (a pull request merged and moving through its states), `closed`, `ask` (needs-human), and the blocked outcomes `held`, `failure`, `runaway` and `proof-refused`. A pull request opened is not one of them; it is a status event, and it reaches a person only when it needs one. Every other kind is non-terminal: routine events edit the ticket's status comment, and a free-standing non-terminal event is appended to the holder's daily journal by edit (`journal.record_event`), never posted as a new comment. Lane behaviours that assume the journal is read instead of mail: brain ticks, goal reports and the daily digest read the journal; ticket subscribers still get the terminal comments above.
+
+Recommended per-repo watch settings for the operator: Participating and @mentions on each fleet repository, so mail is terminal comments on threads the operator joined plus mentions, while pushes, inline review replies and status edits stay in the journal and digests. GitHub-side watching is the operator's own setting; Loom cannot change it.
+
 ## Polling budget
 
 The GitHub API limit (5,000 requests an hour) is shared by every client of
