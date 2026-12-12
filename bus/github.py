@@ -1019,8 +1019,8 @@ class GitHub:
         deny_terms = self._deny_terms_for_public_post()
         tracker_terms = self._private_tracker_terms_for_public_post()
         self._refuse_tracker_references(
-            self._body_texts(body, ("body", "title")), deny_terms + tracker_terms)
-        private_repos = set()
+            self._body_texts(body, ("body", "title")), deny_terms)
+        private_repos = set(tracker_terms)
         for value in self._body_texts(body):
             for ref in _text._PUBLIC_ISSUE_REF.finditer(value):
                 repo = ref.group("repo")
