@@ -35,12 +35,34 @@ class RepoOfTest(unittest.TestCase):
     def test_empty_owner_returns_none(self):
         self.assertIsNone(repo_of("https://github.com//repo"))
 
-    def test_trailing_newline_returns_none(self):
+    def test_trailing_newline_or_whitespace_returns_none(self):
         for url in (
             "https://github.com/owner/repo\n",
             "https://github.com/owner/repo.git\n",
             "git@github.com:owner/repo\n",
             "ssh://git@github.com/owner/repo/\n",
+            "https://github.com/owner/repo ",
+            "https://github.com/owner/repo\t",
+            "https://github.com/owner /repo",
+        ):
+            with self.subTest(url=url):
+                self.assertIsNone(repo_of(url))
+
+    def test_git_suffix_forms_return_owner_and_repo(self):
+        for url in (
+            "https://github.com/owner/x.git",
+            "https://github.com/owner/x.git/",
+            "git@github.com:owner/x.git",
+            "ssh://git@github.com/owner/x.git",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(repo_of(url), "owner/x")
+
+    def test_empty_repo_name_returns_none(self):
+        for url in (
+            "https://github.com/owner/",
+            "https://github.com/owner//",
+            "https://github.com/owner",
         ):
             with self.subTest(url=url):
                 self.assertIsNone(repo_of(url))
@@ -55,9 +77,10 @@ class RepoOfTest(unittest.TestCase):
             with self.subTest(url=url):
                 self.assertIsNone(repo_of(url))
 
-    def test_dot_prefixed_repo_name_like_dot_github_is_allowed(self):
+    def test_dot_prefixed_repo_names_are_allowed(self):
         self.assertEqual(repo_of("https://github.com/owner/.github"), "owner/.github")
         self.assertEqual(repo_of("https://github.com/owner/.github.git"), "owner/.github")
+        self.assertEqual(repo_of("https://github.com/owner/.gitignore"), "owner/.gitignore")
 
 
 class AllowedTest(unittest.TestCase):

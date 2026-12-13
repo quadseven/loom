@@ -22,7 +22,7 @@ import re
 
 _REMOTE_RE = re.compile(
     r"^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
-    r"([^/\s]+?)/(?!\.git(?:/|\Z))([^/\s]+?)(?:\.git)?/?\Z"
+    r"([^/\s]+)/([^/\s]+)/?\Z"
 )
 
 
@@ -31,7 +31,11 @@ def repo_of(url: str) -> str | None:
     match = _REMOTE_RE.match(url)
     if match is None:
         return None
-    return f"{match.group(1)}/{match.group(2)}".lower()
+    owner, repo = match.group(1), match.group(2)
+    repo = repo.removesuffix(".git")
+    if not repo:
+        return None
+    return f"{owner}/{repo}".lower()
 
 
 def allowed(url: str, repos: list[str]) -> bool:
