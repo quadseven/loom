@@ -6,7 +6,6 @@ import json
 import os
 import sys
 import threading
-import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -157,9 +156,9 @@ EVENTS = [{"event": "labeled", "label": {"name": "loom:queued"}, "created_at": "
 
 
 class FakeGitHub:
-    def __init__(self, delay=0.0, fail_on=None, comments=None, head_sha="abc123"):
+    def __init__(self, barriers=None, fail_on=None, comments=None, head_sha="abc123"):
         self.calls = []
-        self.delay = delay
+        self.barriers = dict(barriers or {})
         self.fail_on = dict(fail_on or {})
         self.comments = COMMENTS if comments is None else comments
         self.head_sha = head_sha
@@ -167,15 +166,16 @@ class FakeGitHub:
         self._in_flight = 0
         self.max_in_flight = 0
 
-    def _enter(self, label):
+    def _enter(self, label, key):
         with self._lock:
             self.calls.append(label)
             self._in_flight += 1
             if self._in_flight > self.max_in_flight:
                 self.max_in_flight = self._in_flight
         try:
-            if self.delay:
-                time.sleep(self.delay)
+            barrier = self.barriers.get(key)
+            if barrier is not None:
+                barrier.wait()
         finally:
             with self._lock:
                 self._in_flight -= 1
@@ -186,36 +186,39 @@ class FakeGitHub:
             raise exc
 
     def paginate(self, path):
-        self._enter(path)
         if path.endswith("/issues/12/comments"):
+            self._enter(path, "comments")
             self._maybe_fail("comments")
             return self.comments
         if path.endswith("/issues/12/events"):
+            self._enter(path, "events")
             self._maybe_fail("events")
             return EVENTS
         if path.endswith("/pulls/13/files"):
+            self._enter(path, "files")
             self._maybe_fail("files")
             return [{"filename": "bus/a.py", "additions": 24, "deletions": 5}]
         raise AssertionError(path)
 
     def rest(self, method, path):
-        self._enter(path)
         class Reply:
             data = None
         reply = Reply()
         if path.endswith("/pulls/13"):
+            self._enter(path, "pr")
             self._maybe_fail("pr")
             reply.data = {"number": 13, "title": "Example change", "state": "closed",
                           "merged_at": "2026-10-14T11:00:00Z", "html_url": "https://github.com/example-owner/sample/pull/13",
                           "head": {"sha": self.head_sha, "ref": "loom/12-example"}}
         elif "/check-runs" in path:
+            self._enter(path, "checks")
             self._maybe_fail("checks")
             reply.data = {"check_runs": [{"name": "unittest", "conclusion": "success"},
                                          {"name": "review", "conclusion": "failure"}]}
         return reply
 
     def graphql(self, query, variables):
-        self._enter("graphql")
+        self._enter("graphql", "threads")
         self._maybe_fail("threads")
         return {"repository": {"pullRequest": {"reviewThreads": {"nodes": [
             {"isResolved": False, "comments": {"nodes": [
@@ -274,14 +277,22 @@ class TicketDataTests(unittest.TestCase):
 
     def test_independent_github_fetches_run_in_parallel_and_beat_sequential_latency(self):
         from dashboard import ticket_data
-        delay = 0.05
-        gh = FakeGitHub(delay=delay)
-        start = time.monotonic()
+        # Stage 1 (comments + label events) and stage 2 (PR + files + review threads)
+        # each synchronize on a barrier so sequential execution would time out with
+        # BrokenBarrierError, without depending on a tight wall-clock threshold.
+        stage1 = threading.Barrier(2, timeout=5.0)
+        stage2 = threading.Barrier(3, timeout=5.0)
+        gh = FakeGitHub(barriers={
+            "comments": stage1,
+            "events": stage1,
+            "pr": stage2,
+            "files": stage2,
+            "threads": stage2,
+        })
         detail = ticket_data.TicketDetails(gh).get("example-owner/sample", 12)
-        elapsed = time.monotonic() - start
-        # Six sequential 50ms calls would take >= 300ms; three parallel stages finish near 150ms.
-        self.assertLess(elapsed, delay * 5.2)
-        self.assertGreaterEqual(gh.max_in_flight, 2)
+        self.assertFalse(stage1.broken)
+        self.assertFalse(stage2.broken)
+        self.assertGreaterEqual(gh.max_in_flight, 3)
         self.assertEqual(len(gh.calls), 6)
         self.assertEqual(detail["pr_number"], 13)
         self.assertEqual(detail["errors"], {})
