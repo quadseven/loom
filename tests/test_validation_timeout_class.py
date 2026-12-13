@@ -302,6 +302,80 @@ class ValidationTimeoutRunnerOutcome(unittest.TestCase):
         self.assertEqual([record["exit"] for record in finals], [1, 1], helper.lane_log())
         return helper.lane_log()
 
+    def _run_final_validation_seam(self, *, mixed_failure=False, changed_test=False,
+                                   error_tail=""):
+        """Run final_validation directly via its extracted runner seam against bus.validation_timeout."""
+        import os
+        from pathlib import Path
+        import re
+        import subprocess
+        import tempfile
+        import test_run_lane as fixtures
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tree = root / "tree"
+            tree.mkdir()
+            fixtures.git("init", "-q", "-b", "main", str(tree))
+            (tree / "fix.txt").write_text("todo\n")
+            test_file = tree / "tests" / "test_example.py"
+            test_file.parent.mkdir()
+            test_file.write_text("VALUE = 'original'\n")
+            fixtures.git("add", "fix.txt", "tests/test_example.py", cwd=tree)
+            fixtures.git("-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                         "commit", "-qm", "seed", cwd=tree)
+            base_sha = subprocess.run(["git", "-C", str(tree), "rev-parse", "HEAD"],
+                                      capture_output=True, text=True, check=True).stdout.strip()
+            fixtures.git("checkout", "-q", "-b", "loom/T042", cwd=tree)
+            if changed_test:
+                test_file.write_text("VALUE = 'changed'\n")
+                fixtures.git("add", "tests/test_example.py", cwd=tree)
+            else:
+                (tree / "fix.txt").write_text("fixed\n")
+                fixtures.git("add", "fix.txt", cwd=tree)
+            fixtures.git("-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                         "commit", "-qm", "agent", cwd=tree)
+
+            output = ("ERROR: test_case (test_example.Example.test_case)\n"
+                      "Traceback (most recent call last):\n"
+                      "subprocess.TimeoutExpired: Command '['bash']' timed out after 60 seconds")
+            output += error_tail
+            if mixed_failure:
+                output += "\nFAIL: test_other (test_example.Example.test_other)\nAssertionError: mismatch"
+            out_file = root / "check-out.txt"
+            out_file.write_text(output + "\n")
+            log = root / "run.log"
+            log.touch()
+            attempts = root / "attempts"
+            func = re.search(r"^final_validation\(\) \{\n.*?^\}\n",
+                             fixtures.RUNNER.read_text(), re.S | re.M).group(0)
+            script = (
+                'safe_git() { git -C "$TREE" "$@"; }\n'
+                'remove_untracked_venvs() { return 0; }\n'
+                'validation_interpreter_denied() { return 1; }\n'
+                'format_changed_files() { return 0; }\n'
+                'tracked_changes() { safe_git diff --name-only; }\n'
+                'failing_summary() { return 0; }\n'
+                'drop_check_home() { return 0; }\n'
+                f'record() {{ printf "%s:%s\\n" "$1" "$3" >> "{attempts}"; }}\n'
+                f'contract_run() {{ cat "{out_file}" >> "$LOG"; return 1; }}\n'
+                + func +
+                'PARK_CLASS=work\n'
+                'final_validation; rc=$?\n'
+                'printf "RC=%s\\nCLASS=%s\\nREASON=%s\\n" "$rc" "$PARK_CLASS" "$VALIDATION_REASON"\n'
+            )
+            env = {"PATH": os.environ["PATH"], "TREE": str(tree), "BASE": base_sha,
+                   "BRANCH": "loom/T042", "LOG": str(log), "LOG_START": "0",
+                   "C_CHECK": "python3 check.py", "BASELINE_EXIT": "0",
+                   "LOOM_ROOT": str(fixtures.RUNNER.parent.parent)}
+            res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            finals = [line for line in attempts.read_text().splitlines() if line.startswith("final:")]
+            self.assertEqual(finals, ["final:1", "final:1"])
+            parsed = dict(line.split("=", 1) for line in res.stdout.splitlines() if "=" in line)
+            self.assertEqual(parsed["RC"], "1")
+            return parsed["CLASS"], parsed["REASON"]
+
     def test_final_validation_reports_unchanged_test_timeouts_as_transient(self):
         log = self._run_validation_failure()
         self.assertIn("failed: [transient] validation failed: only unchanged test files "
@@ -309,14 +383,14 @@ class ValidationTimeoutRunnerOutcome(unittest.TestCase):
         self.assertNotIn("failed: [work]", log)
 
     def test_final_validation_keeps_mixed_assertion_failures_as_work(self):
-        log = self._run_validation_failure(mixed_failure=True)
-        self.assertIn("failed: [work] validation failed: the check exited 1", log)
-        self.assertNotIn("failed: [transient]", log)
+        park_class, reason = self._run_final_validation_seam(mixed_failure=True)
+        self.assertEqual(park_class, "work")
+        self.assertIn("validation failed: the check exited 1", reason)
 
     def test_final_validation_keeps_changed_test_timeouts_as_work(self):
-        log = self._run_validation_failure(changed_test=True)
-        self.assertIn("failed: [work] validation failed: the check exited 1", log)
-        self.assertNotIn("failed: [transient]", log)
+        park_class, reason = self._run_final_validation_seam(changed_test=True)
+        self.assertEqual(park_class, "work")
+        self.assertIn("validation failed: the check exited 1", reason)
 
     def test_final_validation_keeps_terminal_runtime_error_as_work(self):
         tail = ("\n\nThe above exception was the direct cause of the following exception:\n\n"
@@ -324,9 +398,9 @@ class ValidationTimeoutRunnerOutcome(unittest.TestCase):
                 "  File \"tests/test_example.py\", line 12, in test_case\n"
                 "    raise RuntimeError(\"validation harness failed\") from error\n"
                 "RuntimeError: validation harness failed")
-        log = self._run_validation_failure(error_tail=tail)
-        self.assertIn("failed: [work] validation failed: the check exited 1", log)
-        self.assertNotIn("failed: [transient]", log)
+        park_class, reason = self._run_final_validation_seam(error_tail=tail)
+        self.assertEqual(park_class, "work")
+        self.assertIn("validation failed: the check exited 1", reason)
 
 
 if __name__ == "__main__":
