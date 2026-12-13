@@ -146,6 +146,15 @@ class ExplainerPage(unittest.TestCase):
                      "reviewed pull request per ticket"):
             self.assertIn(fact, text)
 
+    def test_examples_container_declares_explicit_group_role(self):
+        matches = [
+            attrs for tag, attrs in self.parser.tags
+            if tag == "div" and "examples" in attrs.get("class", "").split()
+        ]
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0].get("aria-label"), "How Loom works, in numbers")
+        self.assertEqual(matches[0].get("role"), "group")
+
 
 if __name__ == "__main__":
     unittest.main()

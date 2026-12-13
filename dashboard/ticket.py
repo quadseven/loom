@@ -407,7 +407,7 @@ def _header(record, runs):
         strip.append('<div class="strip-step %s"><span></span><b>%s</b></div>' % (cls, _esc(name)))
     return ('<div class="ticket-header"><div class="ticket-topline"><a href="/tickets">&larr; tickets</a>'
             '<span class="tone-%s">%s</span></div><div class="ticket-ids">%s%s%s</div><h2>%s</h2>'
-            '<p class="machine-fact">%s</p><div class="state-strip" aria-label="Ticket states">%s</div></div>') % (
+            '<p class="machine-fact">%s</p><div class="state-strip" role="group" aria-label="Ticket states">%s</div></div>') % (
                 STATE_TONE.get(state, "dim"), _esc(flag), _esc(_short(repo, number)),
                 _parentage(record.get("epic"), goal), operators.chip_html(record),
                 _esc(record.get("title")), _esc(" / ".join(meta)), "".join(strip))

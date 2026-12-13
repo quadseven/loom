@@ -411,16 +411,16 @@ def _render_row(row: Dict[str, Any], data: Dict[str, Any], zone) -> str:
     for miss in row["missed"]:
         a, b = max(miss["from"], start), min(miss["to"], now)
         text = "no %s for %d minutes, cadence %d" % (row["word"], miss["minutes"], row["cadence"])
-        marks.append('<span class="fleet-miss" style="left:%dpx;width:%dpx" tabindex="0" aria-label="%s">'
+        marks.append('<span class="fleet-miss" style="left:%dpx;width:%dpx" role="img" tabindex="0" aria-label="%s">'
                      '<span class="fleet-gist">%s</span></span>' % (
                          _x(a, start), max(2, _x(b, start) - _x(a, start)), esc(text, quote=True), esc(text)))
     for event in row["events"]:
         gist = "%s %s" % (_hhmm(event["at"], zone), event["gist"])
         tag = "a" if event["href"] else "span"
-        href = ' href="%s"' % esc(str(event["href"]), quote=True) if event["href"] else ""
+        extra = ' href="%s"' % esc(str(event["href"]), quote=True) if event["href"] else ' role="img"'
         marks.append('<%s class="fleet-ev ev-%s" style="left:%dpx"%s tabindex="0" aria-label="%s">'
                      '<span class="fleet-gist">%s</span></%s>' % (
-                         tag, esc(event["kind"]), _x(event["at"], start), href, esc(gist, quote=True), esc(gist), tag))
+                         tag, esc(event["kind"]), _x(event["at"], start), extra, esc(gist, quote=True), esc(gist), tag))
     return ('<section class="fleet-row fleet-%s"><div class="fleet-head"><strong>%s</strong>'
             '<span class="machine-fact">%s</span></div><div class="fleet-track">%s</div></section>' % (
                 esc(row["kind"]), esc(row["label"]), esc(_meta(row, zone)), "".join(marks)))

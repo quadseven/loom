@@ -406,6 +406,13 @@ class TicketPageTests(unittest.TestCase):
         self.assertIn("PR #13", handler.result[1])
         self.assertIn("Lane codex claimed it.", handler.result[1])
 
+    def test_state_strip_exposes_group_role_and_preserves_state_names(self):
+        body = render(RECORD, [], None, [])
+        self.assertIn('<div class="state-strip" role="group" aria-label="Ticket states">', body)
+        strip = body.split('<div class="state-strip" role="group" aria-label="Ticket states">', 1)[1]
+        for state_name in ("queued", "briefed", "running", "pr", "merged", "shipped", "verified"):
+            self.assertIn("<b>%s</b>" % state_name, strip)
+
 
 if __name__ == "__main__":
     unittest.main()
