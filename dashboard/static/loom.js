@@ -3,21 +3,79 @@
   const backdrop = document.querySelector('.sheet-backdrop');
   const opener = document.querySelector('[data-more-open]');
   const closeButtons = document.querySelectorAll('[data-more-close]');
+  const FOCUSABLE_SELECTOR = [
+    'a[href]',
+    'button:not([disabled])',
+    'input:not([disabled]):not([type="hidden"])',
+    'select:not([disabled])',
+    'textarea:not([disabled])',
+    '[tabindex]:not([tabindex="-1"])',
+  ].join(', ');
+
+  function isVisible(element) {
+    if (element.hidden || element.closest?.('[hidden], [inert]')) return false;
+    if (typeof window.getComputedStyle === 'function') {
+      const style = window.getComputedStyle(element);
+      if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+    }
+    if (typeof element.getClientRects === 'function' && element.getClientRects().length === 0) {
+      return false;
+    }
+    return true;
+  }
+
+  function getFocusableElements(container) {
+    return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(isVisible);
+  }
+
+  function setBackgroundInert(open) {
+    Array.from(document.body.children).forEach((child) => {
+      if (child === sheet || child === backdrop || child.contains?.(sheet)) return;
+      child.inert = open;
+    });
+  }
+
+  function trapFocus(container, event) {
+    if (event.key !== 'Tab' || event.altKey || event.ctrlKey || event.metaKey) return;
+    const focusable = getFocusableElements(container);
+    if (focusable.length === 0) {
+      event.preventDefault();
+      return;
+    }
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    const active = document.activeElement;
+    if (event.shiftKey) {
+      if (active === first || !container.contains(active)) {
+        event.preventDefault();
+        last.focus();
+      }
+    } else if (active === last || !container.contains(active)) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
 
   function setSheet(open) {
     if (!sheet || !backdrop) return;
     sheet.hidden = !open;
     backdrop.hidden = !open;
+    setBackgroundInert(open);
     if (opener) opener.setAttribute('aria-expanded', String(open));
     document.body.style.overflow = open ? 'hidden' : '';
-    if (open) sheet.querySelector('button, a')?.focus();
+    if (open) (getFocusableElements(sheet)[0] || sheet.querySelector('button, a'))?.focus();
     else opener?.focus();
   }
 
   opener?.addEventListener('click', () => setSheet(true));
   closeButtons.forEach((button) => button.addEventListener('click', () => setSheet(false)));
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && sheet && !sheet.hidden) setSheet(false);
+    if (!sheet || sheet.hidden) return;
+    if (event.key === 'Escape') {
+      setSheet(false);
+      return;
+    }
+    if (event.key === 'Tab') trapFocus(sheet, event);
   });
 
   const themeButtons = document.querySelectorAll('[data-theme-toggle]');
