@@ -11,6 +11,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import unittest
@@ -86,12 +87,29 @@ class FakeGitHub:
 
 
 class RunnersTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        with tempfile.TemporaryDirectory() as tmp:
+            r = runners.Runners(FakeGitHub(), tmp, REPO, [], {},
+                                lambda repo: False, lambda msg: None)
+            r.public_key()
+            key_dir = Path(tmp) / "state" / "runners"
+            cls._report_key = (key_dir / "report-key.pem").read_bytes()
+            cls._report_pub = (key_dir / "report-key.pem.pub").read_bytes()
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
         self.home = self.root / "loom"
         self.inbox = self.home / "briefs" / "opencode-go-2"
         self.inbox.mkdir(parents=True)
+        key_dir = self.home / "state" / "runners"
+        key_dir.mkdir(parents=True, exist_ok=True)
+        key_path = key_dir / "report-key.pem"
+        key_path.write_bytes(self._report_key)
+        os.chmod(key_path, 0o600)
+        (key_dir / "report-key.pem.pub").write_bytes(self._report_pub)
         self.gh = FakeGitHub()
         self.said = []
         self.public = {"owner/app": True}
@@ -335,7 +353,7 @@ class RunnersTest(unittest.TestCase):
     def test_an_unreadable_ledger_stops_every_dispatch(self):
         self.drop_brief()
         ledger = self.home / "state" / "runners" / "runs.json"
-        ledger.parent.mkdir(parents=True)
+        ledger.parent.mkdir(parents=True, exist_ok=True)
         ledger.write_text("{not json")
         with self.assertRaises(runners.ReportError):
             self.runner().tend()
@@ -854,6 +872,29 @@ class RunnersTest(unittest.TestCase):
                          "brief should be moved from inbox")
         self.assertTrue((self.inbox / "done" / (TICKET + ".md")).exists(),
                         "brief should be in done/")
+
+    def test_public_key_generates_a_fresh_keypair_when_absent(self):
+        key_dir = self.home / "state" / "runners"
+        key_path = key_dir / "report-key.pem"
+        pub_path = key_dir / "report-key.pem.pub"
+        key_path.unlink()
+        pub_path.unlink()
+
+        runner = self.runner()
+        pub = runner.public_key()
+
+        self.assertTrue(pub.startswith("-----BEGIN PUBLIC KEY-----"))
+        self.assertTrue(pub_path.exists())
+        self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
+        self.assertNotEqual(key_path.read_bytes(), self._report_key)
+
+        run_id = "0" * 32
+        mac_key = "a" * 64
+        payload = "fresh keypair report\n"
+        rel = "logs/opencode-go-2/%s.log" % TICKET
+        artifact = self.seal(run_id, {rel: payload}, mac_key=mac_key)
+        opened = runner.open_report(artifact, run_id, mac_key)
+        self.assertEqual(opened[rel], payload.encode("utf-8"))
 
 
 class StationHookTest(unittest.TestCase):
