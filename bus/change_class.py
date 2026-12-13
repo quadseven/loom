@@ -57,8 +57,6 @@ def is_docs(path: str) -> bool:
     base = lowered.rsplit("/", 1)[-1]
     if base == "license":
         return True
-    if lowered == "license":
-        return True
     if lowered.endswith(DOC_EXTS):
         return True
     if lowered == "docs" or lowered.startswith("docs/"):

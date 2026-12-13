@@ -1022,6 +1022,50 @@ class BrainTickTest(unittest.TestCase):
         # The calls log spans both ticks: the second one ran its agent too.
         self.assertEqual(2, len(self.agent_calls(calls, "claude")))
 
+    def stall_git(self, verb):
+        """Put a git on PATH whose VERB (fetch or clone) stalls as a dead
+        connection does, and whose other commands run the real git."""
+        real = shutil.which("git")
+        fake = self.tmp / "bin" / "git"
+        fake.write_text(
+            "#!/usr/bin/env bash\n"
+            "for a in \"$@\"; do [ \"$a\" = %s ] && exec sleep 60; done\n"
+            "exec %s \"$@\"\n" % (verb, shlex.quote(real)))
+        fake.chmod(0o755)
+
+    def bounded_tick(self, **env):
+        # The tick must end well inside this bound; a stalled git call that
+        # nothing cuts off runs into it and fails the test.
+        run = subprocess.run(
+            ["bash", str(self.root / "lanes" / "mac" / "brain.sh")],
+            env={**self.env, "LOOM_NET_TIMEOUT": "2", **env},
+            capture_output=True, text=True, timeout=30, start_new_session=True,
+        )
+        calls = self.log.read_text().splitlines() if self.log.exists() else []
+        return run, calls
+
+    def test_a_stalled_refresh_fetch_is_cut_off_and_the_checkout_cloned_again(self):
+        self.tick()
+        self.stall_git("fetch")
+        run, calls = self.bounded_tick()
+        self.assertEqual(0, run.returncode)
+        self.assertIn("did not come clean; cloning it again",
+                      (self.home / "logs" / "brain.log").read_text())
+        self.assertTrue((self.home / "brain" / "loom" / "docs" / "MUSE.md").exists())
+        # The calls log spans both ticks: the second one ran its agent too.
+        self.assertEqual(2, len(self.agent_calls(calls, "claude")))
+        self.assertEqual("python3 -m bus unlock example/loom --holder lane-machine", calls[-1])
+
+    def test_a_stalled_clone_ends_the_tick_as_failed_and_unlocks(self):
+        self.stall_git("clone")
+        run, calls = self.bounded_tick()
+        self.assertEqual(1, run.returncode)
+        self.assertIn("could not clone", (self.home / "logs" / "brain.log").read_text())
+        self.assertEqual([], self.agent_calls(calls, "claude"))
+        self.assertEqual("python3 -m bus unlock example/loom --holder lane-machine", calls[-1])
+        last, _ = self.beat()
+        self.assertEqual("failed", last["outcome"])
+
     def test_settings_override_model_holder_and_minutes(self):
         _, calls = self.tick(LOOM_BRAIN_MODEL="claude-sonnet-5-5",
                              LOOM_BRAIN_HOLDER="night", LOOM_BRAIN_MINUTES="20")

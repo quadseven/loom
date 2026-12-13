@@ -2571,6 +2571,19 @@ class OrphanTicketEpic(Base):
         self.assertEqual(len([c for c in self.gh.comments[5]
                               if factory.EPIC_REPAIR_MARKER % "sha50" in c["body"]]), 1)
 
+    def test_the_epic_repair_note_edits_the_tickets_status_not_a_new_comment(self):
+        self.held([EPIC_FAIL])
+        self.go()
+        self.assertEqual(len(self.gh.comments[5]), 1)
+        self.assertTrue(status.is_status(self.gh.comments[5][0]["body"]))
+        events = [c["body"] for c in status.expand(self.gh.comments[5], [ME["login"]])]
+        self.assertTrue(any(factory.EPIC_REPAIR_MARKER % "sha50" in e for e in events))
+        # The marker stays readable in the status, so a second pass repairs
+        # nothing and posts nothing.
+        self.go()
+        self.assertEqual(self.placed, [5])
+        self.assertEqual(len(self.gh.comments[5]), 1)
+
     def test_a_ticket_with_no_epic_to_go_under_is_held_without_a_lane_round(self):
         self.held([EPIC_FAIL])
         with mock.patch.object(factory, "_say"):

@@ -85,6 +85,27 @@ KINDS = {
     ANSWER: "an operator's answer to an ask, posted from the dashboard's Needs you page",
 }
 
+# The notification diet (loom#3856): only these kinds announce an outcome a
+# person must read now, so only they may reach the operator by email. The
+# ticket's terminal events map onto them as: a pull request merged
+# (MERGED, then SHIPPED and VERIFIED as it moves), an issue closed
+# (CLOSED), blocked (HELD, FAILURE, RUNAWAY, PROOF_REFUSED) and
+# needs-human (ASK). A pull request opened has no kind by design: it is a
+# status event, and it reaches a person only when it needs one
+# (REVIEW_REQUEST is not terminal; an ask is). Every other kind is
+# non-terminal: a routine one edits the ticket's status comment
+# (`status.add`), and a free-standing non-terminal event goes to the
+# daily journal by edit (`journal.record_event`), never as a new comment
+# that emails the operator. `docs/BRAIN.md` ("Where a new comment is
+# posted") carries the same set for lane authors.
+TERMINAL_KINDS = frozenset((FAILURE, ASK, RUNAWAY, PROOF_REFUSED, MERGED,
+                            SHIPPED, VERIFIED, HELD, CLOSED))
+
+
+def is_terminal(kind: str) -> bool:
+    """Whether a comment of this kind may notify the operator by email."""
+    return kind in TERMINAL_KINDS
+
 
 class UnknownKind(ValueError):
     """A comment was offered under a kind outside KINDS."""

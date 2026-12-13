@@ -235,6 +235,15 @@ class PublicWriteGuardTest(unittest.TestCase):
                            {"id": "thread-id", "body": "A reply."})
         self.assertEqual(len(calls), 0)
 
+    def test_scrub_public_payload_leaves_ordinary_text_unchanged(self):
+        gh, calls = self.client()
+        body = {"body": "A plain progress note with no references.",
+                "title": "A plain title"}
+        cleaned = gh._scrub_public_payload(
+            body, "quadseven/loom", set(), [])
+        self.assertEqual(cleaned["body"], "A plain progress note with no references.")
+        self.assertEqual(cleaned["title"], "A plain title")
+
 
 if __name__ == "__main__":
     unittest.main()

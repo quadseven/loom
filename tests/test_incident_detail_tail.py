@@ -159,6 +159,55 @@ make: *** [target] Error 2""")
         finally:
             Path(log_path).unlink(missing_ok=True)
 
+    def test_failure_headers_beat_passing_tests_named_error(self):
+        """A red unittest run names its failing tests, not passing ones.
+
+        The factory incident in loom#3923 listed only passing tests whose
+        names contain "error": the error-word grep kept the last 8 matches
+        and never matched a FAIL: or ERROR: header.
+        """
+        lines = [
+            "FAIL: test_broken (test_example.ExampleTest.test_broken)",
+            "ERROR: test_crashed (test_example.ExampleTest.test_crashed)",
+            "FAILED (failures=1, errors=1)",
+        ] + [
+            "test_error_line_%d_is_kept (test_watch.SignatureTest."
+            "test_error_line_%d_is_kept) ... ok" % (i, i)
+            for i in range(10)
+        ]
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".log", delete=False) as f:
+            log_path = f.name
+            f.write("\n".join(lines))
+        try:
+            stdout, stderr, rc = run_bash_function(
+                self.check_error_tail_func, "check_error_tail", "0",
+                env={"LOG": log_path},
+            )
+            self.assertEqual(rc, 0, f"Function failed: {stderr}")
+            self.assertEqual(stdout.split("\n"), lines[:2])
+        finally:
+            Path(log_path).unlink(missing_ok=True)
+
+    def test_pytest_and_go_failure_headers_are_named(self):
+        """Pytest node ids and go FAIL lines beat the error-word grep."""
+        lines = [
+            "FAILED tests/test_example.py::test_broken - AssertionError",
+            "--- FAIL: TestBroken (0.00s)",
+            "test_error_word_passed ... ok",
+        ]
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".log", delete=False) as f:
+            log_path = f.name
+            f.write("\n".join(lines))
+        try:
+            stdout, stderr, rc = run_bash_function(
+                self.check_error_tail_func, "check_error_tail", "0",
+                env={"LOG": log_path},
+            )
+            self.assertEqual(rc, 0, f"Function failed: {stderr}")
+            self.assertEqual(stdout.split("\n"), lines[:2])
+        finally:
+            Path(log_path).unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

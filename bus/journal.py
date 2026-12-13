@@ -478,6 +478,29 @@ def post(gh: GitHub, repo: str, issue_number: int, text: str,
     return _notify.post(gh, repo, issue_number, text, _notify.JOURNAL)
 
 
+def record_event(gh: GitHub, repo: str, issue_number: int, text: str,
+                 holder: Optional[str] = None,
+                 now: Optional[datetime] = None):
+    """Append one non-terminal event to this holder's daily journal on the
+    goal home (issue_number), by edit (loom#3856).
+
+    This is the non-terminal channel of the notification diet: terminal
+    kinds (notify.TERMINAL_KINDS) may email the operator, everything else
+    lands here instead of as a new comment. Delegates to post(), so the
+    event edits today's journal in place like any tick and is posted new
+    only for the day's first entry. The event text is one journal line;
+    blank or whitespace-only text records nothing."""
+    event = " ".join(str(text or "").split())
+    if not event:
+        raise ValueError("a journal event needs text")
+    when = now or datetime.now(timezone.utc)
+    who = holder or _self_login(gh)
+    if not who:
+        raise ValueError("a journal event needs a holder for its Tick line")
+    body = "%s\nTick %s, %s\n- %s" % (JOURNAL_MARKER, _when(when), who, event)
+    return post(gh, repo, issue_number, body, holder=who, now=when)
+
+
 # [ \t] and not \s: a "Needs you:" with nothing after it must not read the
 # next line (the "Waiting on you:" line) as its ask.
 _NEEDS_YOU = re.compile(r"needs you:[ \t]*(.*)$", re.I | re.M)

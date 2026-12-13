@@ -2050,9 +2050,30 @@ def _with_chat_provenance(body: Any) -> Any:
     The webhook post and the bot call are the only two ways the station sends
     Discord text, so this is the one place that makes forgetting it impossible."""
     if isinstance(body, dict) and isinstance(body.get("content"), str) and body["content"].strip():
-        return dict(body, content=provenance.chat(body["content"], {"lane": "station"},
+        return dict(body, content=provenance.chat(body["content"], STATION_PROVENANCE,
                                                   limit=DISCORD_MAX))
     return body
+
+
+# The station runs no model: its posts say so, never `unknown` (loom#3988).
+STATION_PROVENANCE = {"engine": provenance.DETERMINISTIC, "model": provenance.NONE,
+                      "lane": "station"}
+
+
+def pass_run_id(started: float) -> str:
+    """The run a station pass's posts name: the pass's UTC start, to the
+    second, in the form the station log's timestamps can be matched against."""
+    return time.strftime("pass-%Y%m%dT%H%M%SZ", time.gmtime(started))
+
+
+def station_provenance(known: Dict[str, str], started: float) -> Dict[str, str]:
+    """`known`, a GitHub client's provenance, filled in for one station pass:
+    deterministic, no model, lane station, and this pass's run. A field the
+    caller already set is kept."""
+    for name, value in STATION_PROVENANCE.items():
+        known.setdefault(name, value)
+    known.setdefault("run", pass_run_id(started))
+    return known
 
 
 def post_webhook(url: str, payload: Dict[str, Any]) -> None:
@@ -5215,6 +5236,8 @@ class Station:
             if not isinstance(pr, dict) or not self._verify_link_fields(pr):
                 raise ValueError("unreadable linked pull request")
             if _covers_pr(issue, repo, pr):
+                if pr.get("state") == "closed" and pr.get("merged_at") is None:
+                    continue
                 merged, complete = self._closed_page([pr])
                 if not merged or not complete:
                     raise ValueError("linked pull request has no confirmed merge")
@@ -6153,10 +6176,13 @@ class Station:
         for dep in released:
             if str(dep.number) in said:
                 continue
-            notify.post(self.gh, repo, number,
-                        "<!-- loom:after-release %d -->\nNot held by After: any more: "
-                        "%s was closed as not planned, so this ticket no longer waits "
-                        "for it." % (dep.number, dep.short), notify.RECORD)
+            # Routine progress: an event on the ticket's status, not a fresh
+            # comment (loom#3855). The client expands the status back into
+            # events, so the marker lookup above still reads it.
+            status.add(self.gh, repo, number,
+                       "<!-- loom:after-release %d -->\nNot held by After: any more: "
+                       "%s was closed as not planned, so this ticket no longer waits "
+                       "for it." % (dep.number, dep.short), self.now, self.s.authors)
             _say("%s#%d is no longer held by %s, closed as not planned"
                  % (repo, number, dep.short))
 
@@ -20870,7 +20896,7 @@ def _locked_pass(settings: Settings, state: str, gh: Optional[GitHub],
         from .github import app_auth_from_env
         gh = GitHub(app_auth_from_env())
         gh.status_in_body = True
-        getattr(gh, "provenance", {}).setdefault("lane", "station")
+        station_provenance(getattr(gh, "provenance", {}), time.time())
         # The operator budget is read only with an operator credential the
         # environment names. An App-only station has none, and each read
         # failed and logged a line every retry (loom#3304).

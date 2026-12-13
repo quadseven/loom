@@ -34,6 +34,9 @@ MARKER_RE = re.compile(r"<!-- loom:capability key=([0-9a-f]{%d}) -->" % KEY_LEN)
 # A hand-off body's line, bulleted or not: "Capability: grant the App a token".
 _LINE = re.compile(r"^[ \t]*(?:[-*][ \t]+)?Capability:[ \t]*(\S.*?)[ \t]*$", re.I | re.M)
 TASK_HEADING = "## Blocked tasks"
+_TASK_SECTION = re.compile(r"^%s[ \t]*$" % re.escape(TASK_HEADING), re.M)
+# The next level-two heading ends the section; a deeper heading stays inside it.
+_NEXT_HEADING = re.compile(r"^##(?!#)", re.M)
 _TASK = re.compile(r"^[ \t]*- \[( |x|X)\] (\S.*?)[ \t]*$", re.M)
 REFERENCE = "Blocked item reference: %s"
 _REFERENCE = re.compile(r"^[ \t]*Blocked item reference:[ \t]*(\S.*?)[ \t]*$", re.M)
@@ -73,10 +76,25 @@ def task(text: str) -> str:
     return "- [ ] " + " ".join(str(text or "").split())
 
 
+def _blocked_section(body: str) -> str:
+    """The blocked-tasks section of a body, through the next level-two
+    heading; "" when the body has no such section."""
+    found = _TASK_SECTION.search(body)
+    if not found:
+        return ""
+    rest = body[found.end():]
+    following = _NEXT_HEADING.search(rest)
+    return rest[:following.start()] if following else rest
+
+
 def tasks(body: str, open_only: bool = True) -> List[str]:
-    """The blocked tasks a body lists, in order: only unchecked ones by
-    default (what still waits), every box with open_only False."""
-    return [found.group(2) for found in _TASK.finditer(str(body or ""))
+    """The blocked tasks a body lists under its blocked-tasks section, in
+    order: only unchecked ones by default (what still waits), every box
+    with open_only False. Checkboxes elsewhere, such as acceptance
+    criteria, are not blocked tasks, and a body with no section lists
+    none."""
+    section = _blocked_section(str(body or ""))
+    return [found.group(2) for found in _TASK.finditer(section)
             if not open_only or found.group(1) == " "]
 
 
@@ -89,9 +107,10 @@ def _listed(body: str, line: str) -> str:
     """`body` with `line` added under its blocked-tasks section: after the
     section's last task, or right under the heading when it lists none yet.
     A body with no section gets one."""
-    if TASK_HEADING not in body:
+    found = _TASK_SECTION.search(body)
+    if not found:
         return body.rstrip("\n") + "\n\n" + TASK_HEADING + "\n\n" + line + "\n"
-    head, _, tail = body.partition(TASK_HEADING)
+    head, tail = body[:found.end()], body[found.end():]
     lines = tail.split("\n")
     last = None
     for index, old in enumerate(lines):
@@ -101,7 +120,7 @@ def _listed(body: str, line: str) -> str:
             last = index
     at = last + 1 if last is not None else (2 if lines[:2] == ["", ""] else 1)
     lines.insert(at, line)
-    return head + TASK_HEADING + "\n".join(lines)
+    return head + "\n".join(lines)
 
 
 def attach(body: str, text: str, ref: str = "") -> Tuple[str, bool]:
