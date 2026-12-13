@@ -194,6 +194,41 @@ class FleetRenderTest(unittest.TestCase):
         self.assertIn('<div class="fleet-scroll">', self.page)
         self.assertIn('tabindex="0"', self.page)
 
+    def test_timeline_marks_expose_img_role_only_on_non_link_elements(self):
+        from html.parser import HTMLParser
+
+        class TagCollector(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.tags = []
+
+            def handle_starttag(self, tag, attrs):
+                self.tags.append((tag, dict(attrs)))
+
+        parser = TagCollector()
+        parser.feed(self.page)
+        misses = [a for t, a in parser.tags if t == "span" and "fleet-miss" in a.get("class", "").split()]
+        span_evs = [a for t, a in parser.tags if t == "span" and "fleet-ev" in a.get("class", "").split()]
+        link_evs = [a for t, a in parser.tags if t == "a" and "fleet-ev" in a.get("class", "").split()]
+
+        self.assertTrue(misses)
+        self.assertTrue(span_evs)
+        self.assertTrue(link_evs)
+        for attrs in misses + span_evs:
+            self.assertEqual(attrs.get("role"), "img")
+            self.assertEqual(attrs.get("tabindex"), "0")
+            self.assertTrue(attrs.get("aria-label"))
+        for attrs in link_evs:
+            self.assertTrue(attrs.get("href"))
+            self.assertNotIn("role", attrs)
+            self.assertEqual(attrs.get("tabindex"), "0")
+            self.assertTrue(attrs.get("aria-label"))
+        roleless_labeled = [
+            (t, a) for t, a in parser.tags
+            if t in {"span", "div"} and "aria-label" in a and "role" not in a
+        ]
+        self.assertEqual(roleless_labeled, [])
+
 
 class FleetRouteTest(unittest.TestCase):
     def test_the_page_is_routed_and_in_the_nav_after_brain(self):
