@@ -138,6 +138,11 @@ def _stale_notice(payload, now=None):
             % (age, reason, html.escape(when)))
 
 
+def _inject_stale_notice(document, notice):
+    """Insert the stale-state banner right after the opening <main ...> tag."""
+    return re.sub(r"<main\b[^>]*>", lambda match: match.group(0) + notice, document, count=1)
+
+
 def _attempt_flag(attempt):
     """Format the attempt prefix for a ticket flag."""
     if isinstance(attempt, int) and attempt > 1:
@@ -1333,7 +1338,7 @@ def _handler_for(state):
             if state.stale:
                 payload = state.response()
                 notice = _stale_notice(payload)
-                document = document.replace('<main class="page-content">', '<main class="page-content">' + notice)
+                document = _inject_stale_notice(document, notice)
             self.send_bytes(code, document.encode("utf-8"), "text/html; charset=utf-8")
 
         def send_text(self, code, value):
