@@ -23,7 +23,8 @@ Each pull request gets one tier, the highest of its files and its ticket:
 - security: CI workflows and actions (they run with secrets), CODEOWNERS,
   Loom's own .loom/ config, a sensitive-class pull request, and code whose
   path names auth, secrets, tokens, credentials, permissions, policy,
-  sandboxing, TLS or the leak scan.
+  sandboxing, TLS, the leak scan, or guard, gate, merge-tier, change-class,
+  and operator-hold modules.
 - cross-repo: it moves another repo's pin (a submodule gitlink, .gitmodules,
   a pin.env or *PINS* file) or its ticket names another repo of the owner.
 
@@ -102,7 +103,7 @@ _SECURITY_NAMES = ("codeowners",)
 _SECURITY_WORD = re.compile(
     r"(?:^|[/_.-])(?:auth|authn|authz|authenticat\w*|authori[sz]\w*|secrets?|tokens?|credentials?|creds|crypto|permissions?|rbac|acls?"
     r"|policy|policies|sandbox\w*|leak\w*|oauth|jwt|passwords?|keychain|tls|certs?|ssh"
-    r"|firewall|iam|sudoers)(?:$|[/_.-])", re.I)
+    r"|firewall|iam|sudoers|guards?|gates?|merge[_-]tier|change[_-]class|operator[_-]hold)(?:$|[/_.-])", re.I)
 # Dependency manifests change what runs without a line of code.
 _DEPENDENCY_NAMES = ("requirements.txt", "requirements-dev.txt", "pyproject.toml", "setup.py",
                      "setup.cfg", "package.json", "package-lock.json", "yarn.lock",

@@ -23,7 +23,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from bus import brain, factory, merge_tier, status  # noqa: E402
+from bus import brain, change_class, factory, merge_tier, status  # noqa: E402
 from bus.github import GitHub  # noqa: E402
 from test_bus_factory import Base, REPO as REPO_F  # noqa: E402
 from shadow_env import setUpModule, tearDownModule  # noqa: E402,F401
@@ -171,6 +171,57 @@ class Tiers(unittest.TestCase):
         self.assertEqual(merge_tier.auto_tiers({"LOOM_AUTO_MERGE_TIERS": "docs-tests, bogus"}),
                          (merge_tier.DOCS_TESTS,))
         self.assertEqual(merge_tier.auto_tiers({"LOOM_AUTO_MERGE_TIERS": ""}), ())
+
+    def test_loom_security_critical_paths_are_sensitive_and_non_auto(self):
+        sensitive_file = Path(__file__).resolve().parents[1] / change_class.SENSITIVE_FILE
+        patterns = change_class.parse_patterns(sensitive_file.read_text(encoding="utf-8"))
+        auto = merge_tier.auto_tiers({})
+        paths = (
+            "bus/merge_tier.py",
+            "bus/change_class.py",
+            "bus/operator_hold.py",
+            "bus/shadow.py",
+            "bus/criteria_gate.py",
+            "bus/live_adapter.py",
+            "bus/station.py",
+            "bus/github.py",
+            "bus/runners.py",
+            "lanes/run_lane.sh",
+            "lanes/mac/station.sh",
+            "lanes/mac/brain.sh",
+            "lanes/github-bin/gh",
+            "lanes/github-bin/claim_guard.py",
+            "lanes/evidence/serve.py",
+            "outside/remote_guard.py",
+        )
+        for rel_path in paths:
+            with self.subTest(path=rel_path):
+                cls = change_class.classify([rel_path], patterns)
+                self.assertEqual(cls, "sensitive")
+                tier, _ = merge_tier.classify("quadseven/loom", [{"filename": rel_path}],
+                                              ticket_body="", sensitive=(cls == "sensitive"))
+                self.assertEqual(tier, merge_tier.SECURITY)
+                self.assertNotIn(tier, auto)
+
+    def test_defense_in_depth_security_words_and_routine_app_code(self):
+        for path in ("bus/merge_tier.py", "bus/change_class.py", "bus/operator_hold.py",
+                     "bus/criteria_gate.py", "lanes/github-bin/claim_guard.py",
+                     "outside/remote_guard.py", "src/merge-tier.py", "src/change-class.py",
+                     "src/operator-hold.py", "pkg/release_gate.py", "pkg/access_guards.py"):
+            with self.subTest(security=path):
+                self.assertEqual(merge_tier.file_tier(path), merge_tier.SECURITY)
+                tier, _ = merge_tier.classify(REPO, [{"filename": path}], sensitive=False)
+                self.assertEqual(tier, merge_tier.SECURITY)
+                self.assertNotIn(tier, merge_tier.auto_tiers({}))
+        for path in ("src/gateway.py", "src/aggregate.py", "src/guardian.py",
+                     "src/delegate.py", "bus/authors.py", "dashboard.py"):
+            with self.subTest(app_code=path):
+                self.assertEqual(merge_tier.file_tier(path), merge_tier.APP_CODE)
+                self.assertIn(merge_tier.file_tier(path), merge_tier.auto_tiers({}))
+        for path in ("README.md", "docs/LANES.md", "tests/test_bus_text.py"):
+            with self.subTest(docs_tests=path):
+                self.assertEqual(merge_tier.file_tier(path), merge_tier.DOCS_TESTS)
+                self.assertIn(merge_tier.file_tier(path), merge_tier.auto_tiers({}))
 
 
 class Findings(unittest.TestCase):
@@ -354,9 +405,10 @@ class Route:
 def routes(files, conclusion="success", threads=(), merged_last_hour=0, ticket_labels=(),
            title="Keep the build cache warm", body="## Summary\nx\n", pages=None,
            labeler="loom-station[bot]", commit_files=None, carried="ahead", patches=None,
-           commits=None):
+           commits=None, pr_labels=()):
     pr = {"number": 8, "state": "open", "draft": False, "title": title,
           "body": body + "\nRefs %s#9" % REPO,
+          "labels": [{"name": n} for n in pr_labels],
           "head": {"ref": "loom/9-work", "sha": "checked", "repo": {"full_name": REPO}},
           "base": {"ref": "main", "repo": {"full_name": REPO}}, "mergeable": True}
     graph = {"isDraft": False, "mergeable": "MERGEABLE", "headRefName": "loom/9-work",
@@ -507,6 +559,22 @@ class BrainMerge(unittest.TestCase):
         fake, refused = self.merge(files=APP_CHANGE, pages=None, threads=None)
         self.assertIn("could not read the review threads", refused)
         self.assertFalse(self.merged(fake))
+
+    def test_loom_enforcement_and_sensitive_paths_are_held_for_operator(self):
+        # Defense in depth: guard/gate/merge-tier modules refuse even without class:sensitive.
+        for path in ("bus/merge_tier.py", "bus/change_class.py", "bus/operator_hold.py",
+                     "bus/criteria_gate.py", "lanes/github-bin/claim_guard.py",
+                     "outside/remote_guard.py"):
+            with self.subTest(defense_in_depth=path):
+                fake, refused = self.merge(files=(path,))
+                self.assertIn("held for the operator: it is a security change", refused)
+                self.assertFalse(self.merged(fake))
+        # Sensitive-labeled deployment/runtime scripts also refuse.
+        for path in ("lanes/mac/station.sh", "bus/station.py", "lanes/run_lane.sh"):
+            with self.subTest(sensitive_path=path):
+                fake, refused = self.merge(files=(path,), pr_labels=("class:sensitive",))
+                self.assertIn("held for the operator: it is a security change", refused)
+                self.assertFalse(self.merged(fake))
 
 
 @head_approved
@@ -995,6 +1063,31 @@ class FactoryHold(Base):
         self.gh.pull(50, 5, files=APP_CHANGE)
         self.go()
         self.assertEqual(self.merged, [(50, (REPO_F, 5))])
+
+    def test_loom_security_critical_paths_are_held_by_landing_hold_and_risk_holds(self):
+        sensitive_text = (Path(__file__).resolve().parents[1]
+                          / change_class.SENSITIVE_FILE).read_text(encoding="utf-8")
+        # Defense in depth: bus/merge_tier.py is held even without .loom/sensitive-paths.
+        self.gh.ticket(5, "pr")
+        self.gh.pull(50, 5, files=("bus/merge_tier.py", "tests/test_a.py"))
+        self.go()
+        self.assertEqual(self.merged, [])
+        self.assertEqual(len(self.humans), 1)
+        self.assertIn("security change", str(self.humans[0]))
+        # With .loom/sensitive-paths on the default branch, deployment scripts are reclassified
+        # to class:sensitive and held by both _landing_hold and _risk_holds.
+        self.setUp()
+        self.gh.contents[change_class.SENSITIVE_FILE] = sensitive_text
+        self.gh.ticket(5, "pr")
+        self.gh.pull(50, 5, files=("lanes/mac/station.sh", "tests/test_a.py"),
+                     labels=("class:logic",))
+        f = self.go()
+        self.assertEqual(self.merged, [])
+        pr = self.gh.pulls[50]
+        issue = self.gh.issues[5]
+        why = f._landing_hold(REPO_F, 50, pr, issue, [])
+        self.assertTrue(any("security change" in w for w in why), why)
+        self.assertTrue(f._risk_holds(REPO_F, 50, pr, issue, []))
 
 
 
