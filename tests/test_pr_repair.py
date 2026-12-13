@@ -443,6 +443,100 @@ class CliTest(unittest.TestCase):
         self.assertEqual(rc, 3)
         self.assertIn("cannot read pr-json:", out.getvalue())
 
+    def test_cli_outputs_changed_json_result(self):
+        with open(self.brief, "w", encoding="utf-8") as fh:
+            fh.write(BRIEF_CORRECTED)
+        with open(self.pr_json, "w", encoding="utf-8") as fh:
+            json.dump({"title": "Fix the thing", "body": RUNNER_BODY}, fh)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = pr_repair.main([self.brief, "--pr-json", self.pr_json, "codex", "gpt-test", "T42"])
+        self.assertEqual(rc, 0)
+        result = json.loads(out.getvalue())
+        self.assertTrue(result["changed"])
+        self.assertIn("- [ ] The edge case is handled", result["body"])
+
+    def test_cli_apply_requires_repo(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as done:
+            pr_repair.main([self.brief, "--apply", "7", "codex", "gpt-test", "T42"])
+        self.assertEqual(done.exception.code, 2)
+        self.assertIn("--apply requires --repo", err.getvalue())
+
+    def test_cli_rejects_pr_json_and_apply_together(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as done:
+            pr_repair.main([self.brief, "--pr-json", self.pr_json, "--apply", "7",
+                            "--repo", "example-owner/example-repo", "codex", "gpt-test", "T42"])
+        self.assertEqual(done.exception.code, 2)
+        self.assertIn("--pr-json and --apply are mutually exclusive", err.getvalue())
+
+    def test_cli_apply_exits_3_when_pr_view_fails(self):
+        out = io.StringIO()
+        with mock.patch.object(pr_repair, "_gh_pr_view", side_effect=RuntimeError("boom")), \
+                contextlib.redirect_stdout(out):
+            rc = pr_repair.main([self.brief, "--apply", "7", "--repo", "example-owner/example-repo",
+                                 "codex", "gpt-test", "T42"])
+        self.assertEqual(rc, 3)
+        self.assertEqual(out.getvalue(), "cannot read pull request #7: boom\n")
+
+    def test_cli_apply_exits_2_when_reconcile_refuses(self):
+        result = {"title": "T", "body": "B", "reason": "generated headings missing",
+                  "changed": False, "old_hash": "old123", "new_hash": "new456"}
+        out = io.StringIO()
+        with mock.patch.object(pr_repair, "_gh_pr_view", return_value={"title": "T", "body": "B"}), \
+                mock.patch.object(pr_repair, "reconcile", return_value=result), \
+                mock.patch.object(pr_repair, "_gh_pr_edit") as edit, \
+                contextlib.redirect_stdout(out):
+            rc = pr_repair.main([self.brief, "--apply", "7", "--repo", "example-owner/example-repo",
+                                 "codex", "gpt-test", "T42"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(
+            out.getvalue(),
+            "PR text repair refused on #7: generated headings missing (scope old123 -> new456)\n")
+        edit.assert_not_called()
+
+    def test_cli_apply_exits_1_when_pr_text_is_current(self):
+        result = {"title": "T", "body": "B", "reason": "", "changed": False,
+                  "old_hash": "same12", "new_hash": "same12"}
+        out = io.StringIO()
+        with mock.patch.object(pr_repair, "_gh_pr_view", return_value={"title": "T", "body": "B"}), \
+                mock.patch.object(pr_repair, "reconcile", return_value=result), \
+                mock.patch.object(pr_repair, "_gh_pr_edit") as edit, \
+                contextlib.redirect_stdout(out):
+            rc = pr_repair.main([self.brief, "--apply", "7", "--repo", "example-owner/example-repo",
+                                 "codex", "gpt-test", "T42"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.getvalue(), "PR text is current on #7\n")
+        edit.assert_not_called()
+
+    def test_cli_apply_edits_pr_and_exits_0(self):
+        result = {"title": "New Title", "body": "New Body", "reason": "", "changed": True,
+                  "old_hash": "aaa111", "new_hash": "bbb222"}
+        out = io.StringIO()
+        with mock.patch.object(pr_repair, "_gh_pr_view", return_value={"title": "Old", "body": "Old"}), \
+                mock.patch.object(pr_repair, "reconcile", return_value=result), \
+                mock.patch.object(pr_repair, "_gh_pr_edit") as edit, \
+                contextlib.redirect_stdout(out):
+            rc = pr_repair.main([self.brief, "--apply", "7", "--repo", "example-owner/example-repo",
+                                 "codex", "gpt-test", "T42"])
+        self.assertEqual(rc, 0)
+        edit.assert_called_once_with("example-owner/example-repo", 7, "New Title", "New Body")
+        self.assertEqual(out.getvalue(), "repaired PR text on #7 (scope aaa111 -> bbb222)\n")
+
+    def test_cli_apply_exits_3_when_pr_edit_fails(self):
+        result = {"title": "New Title", "body": "New Body", "reason": "", "changed": True,
+                  "old_hash": "aaa111", "new_hash": "bbb222"}
+        out = io.StringIO()
+        with mock.patch.object(pr_repair, "_gh_pr_view", return_value={"title": "Old", "body": "Old"}), \
+                mock.patch.object(pr_repair, "reconcile", return_value=result), \
+                mock.patch.object(pr_repair, "_gh_pr_edit", side_effect=RuntimeError("edit failed")), \
+                contextlib.redirect_stdout(out):
+            rc = pr_repair.main([self.brief, "--apply", "7", "--repo", "example-owner/example-repo",
+                                 "codex", "gpt-test", "T42"])
+        self.assertEqual(rc, 3)
+        self.assertEqual(out.getvalue(), "cannot update pull request #7: edit failed\n")
+
 
 class PreviewTest(unittest.TestCase):
     def test_preview_writes_the_text_and_edits_nothing(self):
