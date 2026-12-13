@@ -12,8 +12,8 @@ from typing import Any, Dict
 
 from bus import shadow
 from bus.factory import DEFAULT_REVIEW_BOT
-from . import brain_view, operators
-from .views import lane_state
+from . import brain_view, operators, views
+from .views import LANE_HELD, lane_state
 
 # The operator sessions that steer and audit Loom, with the settings that
 # supply their claim logins.
@@ -94,12 +94,12 @@ def _brain(payload):
             "lock": data["holder"] if data["progress"] is not None else None}
 
 
-def _lanes(payload):
+def _lanes(payload, lane_rows=None):
     rows = [row for found in (payload.get("tickets") or {}).values() if found for row in found]
     counts = {name: (sum(1 for row in rows if row.get("state") == name and row.get("open", True))
                      if rows else None) for name in LANE_COUNTS}
-    lanes = payload.get("lanes") or []
-    counts["held"] = sum(1 for lane in lanes if lane_state(lane) == "held") if lanes else None
+    lanes = views.merge_lane_rows(payload.get("lanes") or []) if lane_rows is None else lane_rows
+    counts["held"] = sum(1 for lane in lanes if lane_state(lane) in LANE_HELD) if lanes else None
     return counts
 
 
@@ -107,7 +107,7 @@ def _newest(rows):
     return sorted(rows or [], key=lambda row: str(row.get("at") or ""), reverse=True)
 
 
-def build_chain(payload, chain, now, env=None):
+def build_chain(payload, chain, now, env=None, lane_rows=None):
     """Everything /chain shows. `chain` is the station's stored snapshot
     (chain_snapshot), or None when none has arrived."""
     env = os.environ if env is None else env
@@ -118,7 +118,7 @@ def build_chain(payload, chain, now, env=None):
                    "age": max(0.0, now - chain["received_at"]),
                    "acted": _newest(chain["acted"]), "held": _newest(chain["held"])}
     return {"mastermind": _mastermind(payload.get("operator_claims"), env), "brain": _brain(payload),
-            "station": station, "lanes": _lanes(payload), "bot": bot + "[bot]"}
+            "station": station, "lanes": _lanes(payload, lane_rows=lane_rows), "bot": bot + "[bot]"}
 
 
 def _layer(heading, inner, *links):
