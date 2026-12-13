@@ -890,3 +890,141 @@ class KeptBranchTest(unittest.TestCase):
         self.assertEqual(plain, kept)
         self.assertIn("ended (a timeout or a limit) after editing, and the runner kept its edits on "
                       "branch loom/9-t-timedout-1.", plain)
+
+
+class RenderBriefRegressionTest(unittest.TestCase):
+    """Exact rendered output across normal, CI-checks, buildable/proof-checks,
+    automated decision defaults, resume, and fix paths."""
+
+    def test_normal_build_brief_headers_filtering_and_stored_rows_note(self):
+        issue = {
+            "number": 42,
+            "title": "Fix   table   totals",
+            "body": (
+                "Priority: P1\n"
+                "Difficulty: medium\n"
+                "Foundational: yes\n"
+                "After: #10\n"
+                "Not before: 2030-01-01T00:00:00Z\n"
+                "Base: release\n\n"
+                "## What\n\nQuery the ledger table for active rows.\n"
+            ),
+            "labels": [{"name": "loom:running"}],
+        }
+        text = render_brief(
+            REPO, issue, "codex", attempt=2,
+            demoted_models="example/slow-model",
+            claim="claim:operator",
+        )
+        expected = (
+            "# Brief: example-owner.example-repo-42-r2\n"
+            "\n"
+            "Repo: %s\n"
+            "Branch: loom/42-fix-table-totals-r2\n"
+            "Lane: codex\n"
+            "Issue: %s#%d\n"
+            "Demoted-Models: example/slow-model\n"
+            "Claim: claim:operator\n"
+            "Difficulty: medium\n"
+            "Base: release\n"
+            "\n"
+            "# T42: Fix table totals\n"
+            "\n"
+            "%s"
+            "## What\n\nQuery the ledger table for active rows.\n"
+            "\n"
+            "%s\n"
+        ) % (REPO, REPO, 42, tickets.this_run(issue, "codex", "claim:operator"),
+             tickets.FIXTURE_NOTE)
+        self.assertEqual(text, expected)
+
+    def test_ci_checks_section_only_renders_without_contract(self):
+        issue = {"number": 11, "title": "Lint", "body": "## What\n\nFix lint.\n"}
+        checks = [(".github/workflows/ci.yml", "pytest -q"), (".github/workflows/lint.yml", "ruff check .")]
+        without_contract = render_brief(REPO, issue, "codex", ci_checks=checks, has_contract=False)
+        with_contract = render_brief(REPO, issue, "codex", ci_checks=checks, has_contract=True)
+        expected_ci = (
+            "## Checks CI runs\n\n"
+            "Run these checks before opening the pull request:\n\n"
+            "- `pytest -q` (from .github/workflows/ci.yml)\n"
+            "- `ruff check .` (from .github/workflows/lint.yml)\n\n"
+        )
+        self.assertIn(expected_ci, without_contract)
+        self.assertLess(without_contract.index(expected_ci), without_contract.index("## What"))
+        self.assertNotIn("## Checks CI runs", with_contract)
+
+    def test_buildable_and_proof_checks_sections_for_live_and_answer_tickets(self):
+        live_body = (
+            "## What\n\nFix status display.\n\n"
+            "## Acceptance criteria\n"
+            "- [ ] Live: the status page shows the new badge.\n"
+        )
+        live_issue = {"number": 15, "title": "Badge", "body": live_body}
+        live_brief = render_brief(REPO, live_issue, "codex")
+        expected_proof = (
+            "\n" + tickets.BUILDABLE_DELIVERABLE +
+            "\n## Proof checks\n\n" + tickets.PROOF_CHECKS_NOTE +
+            ' Leave live criteria unticked and write "not built: checked after merge" for each.\n\n'
+            "- Live: the status page shows the new badge. - proved by %s.\n"
+            % tickets.PROOF_CHECK_BY_KIND["live"]
+        )
+        self.assertIn(expected_proof, live_brief)
+
+        answer_issue = {"number": 16, "title": "Question", "body": "Deliverable: answer\n\n" + live_body}
+        answer_brief = render_brief(REPO, answer_issue, "codex")
+        self.assertNotIn("## Buildable deliverable", answer_brief)
+        self.assertIn("\n## Proof checks\n\n" + tickets.PROOF_CHECKS_NOTE + "\n\n", answer_brief)
+
+    def test_automated_decision_defaults_sanitizes_and_clips(self):
+        issue = {"number": 19, "title": "Default choice", "body": "## What\n\nApply default.\n"}
+        long_note = "a" * (tickets.NOTE_CHARS + 25)
+        text = render_brief(
+            REPO, issue, "codex",
+            defaults=["Use option B\nwith\x07care", long_note],
+        )
+        expected_section = (
+            "\n## Automated decision default\n\n"
+            "This reversible choice followed the declared timeout policy, not human approval. "
+            "It cannot authorize merges, access or other operator-only actions. "
+            "A later operator answer supersedes it.\n"
+            "> Use option B with care\n"
+            "> %s\n" % ("a" * tickets.NOTE_CHARS)
+        )
+        self.assertTrue(text.endswith(expected_section))
+
+    def test_resume_and_fix_paths_preserve_section_order_and_headers(self):
+        issue = {
+            "number": 23,
+            "title": "Fix review",
+            "body": (
+                "## What\n\nTighten check.\n\n"
+                "## Acceptance criteria\n"
+                "- [ ] Live: monitor reports clean state.\n"
+            ),
+        }
+        fix = Fix(77, "loom/23-fix-review",
+                  "### Thread F1 (comment 9) at app.py:12\nCheck edge case\n")
+        kept = tickets.KeptBranch("loom/23-fix-review-unvalidated-1", failing=("tests.test_app.T.test_edge",))
+        text = render_brief(
+            REPO, issue, "codex", attempt=3, fix=fix,
+            resume=kept, defaults=["Keep existing API"], operator_review=True,
+        )
+        head = text.split("# T23: Fix review", 1)[0]
+        self.assertIn("Branch: loom/23-fix-review\n", head)
+        self.assertIn("Fix-PR: 77\n", head)
+        self.assertIn("Operator-Review: yes\n", head)
+        self.assertIn("Finding-F1: Check edge case\n", head)
+        self.assertNotIn("## Buildable deliverable", text)
+        self.assertNotIn("## Proof checks", text)
+        self.assertLess(text.index("## Automated decision default"), text.index("## Earlier attempt"))
+        self.assertLess(text.index("## Earlier attempt"), text.index("## Fix"))
+        expected_fix = (
+            "\n## Fix\n\n"
+            "This ticket already has pull request #77 on branch loom/23-fix-review. "
+            "Fix what is listed below on that branch: change only what the findings "
+            "need and keep the rest of the work.\n\n"
+            "%s\n\n%s\n\n%s\n"
+            % (tickets.ANSWER_NOTE, tickets.REPLIES_NOTE, fix.findings)
+        )
+        self.assertTrue(text.endswith(expected_fix))
+
