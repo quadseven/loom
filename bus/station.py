@@ -5236,6 +5236,8 @@ class Station:
             if not isinstance(pr, dict) or not self._verify_link_fields(pr):
                 raise ValueError("unreadable linked pull request")
             if _covers_pr(issue, repo, pr):
+                if pr.get("state") == "closed" and pr.get("merged_at") is None:
+                    continue
                 merged, complete = self._closed_page([pr])
                 if not merged or not complete:
                     raise ValueError("linked pull request has no confirmed merge")
