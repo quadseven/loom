@@ -11,6 +11,7 @@ are the identity loom:<operator login>, which owns claim:<operator login>.
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -240,6 +241,120 @@ class LaneClaimGuardTest(unittest.TestCase):
         run = self.sourced(check, LOOM_BRIEF_AUTHORS="operator",
                            CLAIM_GUARD_CACHE=str(self.tmp / "cache2"))
         self.assertIn("rc=0", run.stdout, run.stderr)
+
+    # claim_guard.py git URL rewrites
+
+    def guard_git(self, *args, cwd=None, **env):
+        return subprocess.run(
+            [sys.executable, "-I", "-B", str(GUARD), "git", *args],
+            env=self.env(CLAIM_GUARD_GH=str(self.bin / "gh"), GIT_CONFIG_NOSYSTEM="1", **env),
+            cwd=cwd or str(self.tmp), capture_output=True, text=True, timeout=60)
+
+    def _claimed_branch_pulls(self, claim="claim:codex"):
+        (self.tmp / "pulls.json").write_text(json.dumps([{
+            "number": 7, "state": "open", "updated_at": stamp(60),
+            "labels": [{"name": claim}]}]))
+
+    def test_git_push_instead_of_rewrites_refuse_a_foreign_claimed_branch(self):
+        self._claimed_branch_pulls("claim:codex")
+        cases = (
+            ("direct", ("push", "https://github.com/example/repo", "claimed-branch"), {}),
+            ("insteadOf", ("-c", "url.https://github.com/.insteadOf=https://alias.invalid/",
+                           "push", "https://alias.invalid/example/repo", "claimed-branch"), {}),
+            ("pushInsteadOf", ("-c", "url.https://github.com/.pushInsteadOf=https://alias.invalid/",
+                               "push", "https://alias.invalid/example/repo", "claimed-branch"), {}),
+            ("git-config-env", ("push", "https://alias.invalid/example/repo", "claimed-branch"),
+             {"GIT_CONFIG_COUNT": "1",
+              "GIT_CONFIG_KEY_0": "url.https://github.com/.insteadOf",
+              "GIT_CONFIG_VALUE_0": "https://alias.invalid/"}),
+            ("config-env-flag", ("--config-env=url.https://github.com/.insteadOf=TEST_ALIAS",
+                                 "push", "https://alias.invalid/example/repo", "claimed-branch"),
+             {"TEST_ALIAS": "https://alias.invalid/"}),
+            ("case-insensitive", ("-c", "url.https://github.com/.INSTEADOF=https://alias.invalid/",
+                                  "push", "https://alias.invalid/example/repo", "claimed-branch"), {}),
+        )
+        for idx, (label, args, extra_env) in enumerate(cases):
+            with self.subTest(case=label):
+                self.log.unlink(missing_ok=True)
+                run = self.guard_git(*args, CLAIM_GUARD_CACHE=str(self.tmp / ("gitc%d" % idx)),
+                                     **extra_env)
+                self.assertEqual(run.returncode, 1, run.stderr)
+                self.assertIn("push to claimed-branch refused", run.stderr)
+                self.assertIn("is claimed by claim:codex", run.stderr)
+
+    def test_git_push_rewrite_precedence_and_longest_prefix(self):
+        self._claimed_branch_pulls("claim:codex")
+        # pushInsteadOf takes precedence over a longer insteadOf match on push.
+        run = self.guard_git(
+            "-c", "url.https://other.invalid/.insteadOf=https://alias.invalid/example/",
+            "-c", "url.https://github.com/.pushInsteadOf=https://alias.invalid/",
+            "push", "https://alias.invalid/example/repo", "claimed-branch",
+            CLAIM_GUARD_CACHE=str(self.tmp / "prec1"))
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("push to claimed-branch refused", run.stderr)
+
+        # Conversely, a matching non-GitHub pushInsteadOf overrides a longer GitHub insteadOf.
+        self.log.unlink(missing_ok=True)
+        run = self.guard_git(
+            "-c", "url.https://github.com/.insteadOf=https://alias.invalid/example/",
+            "-c", "url.https://other.invalid/.pushInsteadOf=https://alias.invalid/",
+            "push", "https://alias.invalid/example/repo", "claimed-branch",
+            CLAIM_GUARD_CACHE=str(self.tmp / "prec2"))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(self.calls(), [])
+
+        # Longest prefix wins among multiple insteadOf rules and multiple pushInsteadOf rules.
+        for idx, key in enumerate(("insteadOf", "pushInsteadOf")):
+            with self.subTest(key=key):
+                run = self.guard_git(
+                    "-c", "url.https://other.invalid/.%s=https://alias.invalid/" % key,
+                    "-c", "url.https://github.com/example/.%s=https://alias.invalid/example/" % key,
+                    "push", "https://alias.invalid/example/repo", "claimed-branch",
+                    CLAIM_GUARD_CACHE=str(self.tmp / ("lp%d" % idx)))
+                self.assertEqual(run.returncode, 1, run.stderr)
+                self.assertIn("push to claimed-branch refused", run.stderr)
+
+    def test_git_push_to_non_github_remote_without_github_rewrite_passes(self):
+        self._claimed_branch_pulls("claim:codex")
+        for args in (("push", "https://code.example.com/example/repo", "claimed-branch"),
+                     ("-c", "url.https://code.example.com/.insteadOf=https://alias.invalid/",
+                      "push", "https://alias.invalid/example/repo", "claimed-branch")):
+            with self.subTest(args=args):
+                self.log.unlink(missing_ok=True)
+                run = self.guard_git(*args)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(self.calls(), [])
+
+    def test_git_push_named_remote_and_fail_closed_resolution_errors(self):
+        self._claimed_branch_pulls("claim:codex")
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "remote", "add", "origin", "https://alias.invalid/example/repo.git"],
+                       cwd=repo, check=True)
+
+        # Named remote rewritten to GitHub via insteadOf is refused.
+        run = self.guard_git(
+            "-C", str(repo),
+            "-c", "url.https://github.com/.insteadOf=https://alias.invalid/",
+            "push", "origin", "claimed-branch",
+            CLAIM_GUARD_CACHE=str(self.tmp / "named1"))
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("push to claimed-branch refused", run.stderr)
+
+        # Unresolvable named remote, missing --config-env, and invalid -c fail closed.
+        for label, args in (
+            ("missing-remote", ("-C", str(repo), "push", "no-such-remote", "claimed-branch")),
+            ("missing-config-env", ("--config-env=url.https://github.com/.insteadOf=UNSET_ALIAS_VAR",
+                                    "push", "https://alias.invalid/example/repo", "claimed-branch")),
+            ("bad-config-key", ("-c", "badkey",
+                                "push", "https://alias.invalid/example/repo", "claimed-branch")),
+        ):
+            with self.subTest(case=label):
+                run = self.guard_git(*args)
+                self.assertEqual(run.returncode, 1, run.stderr)
+                self.assertIn("could not be resolved", run.stderr)
+                self.assertIn("fails closed", run.stderr)
 
     # the brief
 
