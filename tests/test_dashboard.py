@@ -897,6 +897,37 @@ class LaneCardsTest(unittest.TestCase):
         self.assertIn('<span class="quota" aria-hidden="true"><span style="width:42%"></span></span>', body)
         self.assertIn("quota not reported", body)
 
+    def test_closed_tickets_with_running_or_pr_labels_do_not_attach_to_lane_cards(self):
+        from dashboard.views import render_lanes
+        from dashboard.server import _lane_view_data
+        comment = (
+            "<!-- loom:lanes v1 -->\n"
+            "| lane | available | heartbeat (UTC) |\n"
+            "|---|---|---|\n"
+            "| codex | yes | 20:17Z |\n"
+            "| claude | yes | 20:17Z |\n"
+            "| spark | yes | 20:17Z |\n"
+        )
+        tickets = [
+            {"repo": "example-owner/sample", "number": 412, "title": "Closed running ticket",
+             "lane": "codex", "state": "running", "open": False},
+            {"repo": "example-owner/sample", "number": 413, "title": "Closed pr ticket",
+             "lane": "claude", "state": "pr", "open": False},
+            {"repo": "example-owner/sample", "number": 414, "title": "Legacy open ticket",
+             "lane": "spark", "state": "running"},
+        ]
+        data = _lane_view_data({"lanes": [{"body": comment}], "pull_requests": [], "tickets": {}}, tickets)
+        by_lane = {row["lane"]: row for row in data["lanes"]}
+        self.assertIsNone(by_lane["codex"]["ticket"])
+        self.assertIsNone(by_lane["claude"]["ticket"])
+        self.assertEqual(by_lane["spark"]["ticket"]["number"], 414)
+        body = render_lanes(data)
+        self.assertNotIn("Closed running ticket", body)
+        self.assertNotIn("Closed pr ticket", body)
+        self.assertIn("Legacy open ticket", body)
+        self.assertIn("Working <span class=\"machine-fact\">1, on a ticket now</span>", body)
+        self.assertIn("Ready <span class=\"machine-fact\">2, waiting for work</span>", body)
+
 
 
 class LaneViewComplexityTest(unittest.TestCase):
