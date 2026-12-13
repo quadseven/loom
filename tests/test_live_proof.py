@@ -122,6 +122,14 @@ class WriteStepsAreRefused(unittest.TestCase):
         "Live: `kubectl rollout restart deploy/web` brings `Running`.",
         "Live: `kubectl delete pod web-0` leaves `Running`.",
         "Live: `kubectl get secret web -o yaml` shows `token`.",
+        "Live: `kubectl get pods -s https://192.0.2.1:1 --insecure-skip-tls-verify` prints `ok`.",
+        "Live: `kubectl get --raw /api/v1/se%63rets` prints `ok`.",
+        "Live: `kubectl get \"sec\"\"ret\" demo-app -o json` prints `ok`.",
+        "Live: `kubectl get pods --\"kubeconfig\" /tmp/x` prints `ok`.",
+        "Live: `kubectl get pods --context other` prints `ok`.",
+        "Live: `kubectl get -f /tmp/pod.yaml` prints `ok`.",
+        "Live: `kubectl get pods -o go-template-file=/etc/passwd` prints `ok`.",
+        "Live: `kubectl get pods,secrets -n dev` prints `ok`.",
         "Live: `make deploy` prints `deployed`.",
         "Live: `systemctl restart loom` prints `active`.",
         "Live: `curl -X POST https://example.com/roll` answers `ok`.",
@@ -149,10 +157,16 @@ class WriteStepsAreRefused(unittest.TestCase):
         refusing = Refusing(self)
         sources = live_proof.Sources(log=refusing, query=refusing, gh=refusing,
                                      fetch=refusing, runner=refusing)
-        for step in (live_proof.Step("kubectl", "kubectl scale deploy/web --replicas=0", (), 0),
-                     live_proof.Step("query", "UPDATE runs SET done = 1", (), 0),
-                     live_proof.Step("gh", "/repos/o/r -X PATCH", (), 0),
-                     live_proof.Step("shell", "rm -rf /", (), 0)):
+        for step in (
+                live_proof.Step("kubectl", "kubectl scale deploy/web --replicas=0", (), 0),
+                live_proof.Step("kubectl", "kubectl get pods -s https://192.0.2.1:1 --insecure-skip-tls-verify", (), 0),
+                live_proof.Step("kubectl", "kubectl get --raw /api/v1/se%63rets", (), 0),
+                live_proof.Step("kubectl", 'kubectl get "sec""ret" demo-app -o json', (), 0),
+                live_proof.Step("kubectl", 'kubectl get pods --"kubeconfig" /tmp/x', (), 0),
+                live_proof.Step("kubectl", "kubectl get pods,secrets -n dev", (), 0),
+                live_proof.Step("query", "UPDATE runs SET done = 1", (), 0),
+                live_proof.Step("gh", "/repos/o/r -X PATCH", (), 0),
+                live_proof.Step("shell", "rm -rf /", (), 0)):
             with self.subTest(step=step):
                 ok, seen = live_proof.run(step, DEPLOYED, sources)
                 self.assertFalse(ok)
@@ -161,11 +175,27 @@ class WriteStepsAreRefused(unittest.TestCase):
     def test_read_only_steps_run(self):
         gh = SimpleNamespace(rest=lambda method, path: SimpleNamespace(
             data={"state": "enabled"}) if method == "GET" else self.fail(method))
-        body = ticket("Live: `gh api /repos/o/r/actions/workflows/1` shows `enabled`.",
-                      "Live: `SELECT state FROM rolls` returns `done`.")
-        sources = live_proof.Sources(gh=gh, query=lambda sql: ["done"])
+        ran = []
+
+        def runner(argv, **kwargs):
+            ran.append(argv)
+            if argv[1] == "get":
+                return SimpleNamespace(returncode=0, stdout="false\n")
+            return SimpleNamespace(returncode=0, stdout="successfully rolled out\n")
+
+        body = ticket(
+            "Live: `gh api /repos/o/r/actions/workflows/1` shows `enabled`.",
+            "Live: `SELECT state FROM rolls` returns `done`.",
+            "Live: `kubectl get cronjob roller -n dev -o jsonpath={.spec.suspend}` prints `false`.",
+            "Live: `kubectl rollout status deploy/app -n dev` says `successfully rolled out`.",
+        )
+        sources = live_proof.Sources(gh=gh, query=lambda sql: ["done"], runner=runner)
         outcome = live_proof.prove(body, DEPLOYED, sources, now=DEPLOYED + HOUR)
         self.assertTrue(outcome.proven, outcome.missing)
+        self.assertEqual(ran, [
+            ["kubectl", "get", "cronjob", "roller", "-n", "dev", "-o", "jsonpath={.spec.suspend}"],
+            ["kubectl", "rollout", "status", "deploy/app", "-n", "dev"],
+        ])
 
     def test_plain_log_strings_are_not_commands(self):
         for span in ("make sure the sync ran", "update: applied", "select a lane",

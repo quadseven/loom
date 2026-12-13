@@ -98,9 +98,27 @@ _TICKED_RE = re.compile(r"^\s*[-*] \[([xX])\]\s+(.*?)\s*$")
 URL_RE = re.compile(r"\bhttps://[^\s`\"'<>)]+")
 _SPAN_RE = re.compile(r"`([^`\n]+)`|\"([^\"\n]+)\"")
 _GH_WRITE = re.compile(r"(?:^|\s)(?:-X|--method|-f|-F|--field|--raw-field|--input|-H|--header)\b")
-_KUBECTL_FORBIDDEN = re.compile(
-    r"\bsecrets?\b|--kubeconfig|--token|--server|--as\b|--as-group|--username|--password"
-    r"|--client-key|--client-certificate|\bexec\b|\bport-forward\b", re.I)
+_KUBECTL_RESOURCES = frozenset((
+    "pod", "pods", "po",
+    "deployment", "deployments", "deploy",
+    "cronjob", "cronjobs", "cj",
+    "job", "jobs",
+    "service", "services", "svc",
+    "statefulset", "statefulsets", "sts",
+    "daemonset", "daemonsets", "ds",
+    "ingress", "ingresses", "ing",
+    "configmap", "configmaps", "cm",
+    "node", "nodes", "no",
+    "namespace", "namespaces", "ns",
+    "replicaset", "replicasets", "rs",
+    "hpa", "horizontalpodautoscaler", "horizontalpodautoscalers",
+))
+_KUBECTL_LONG_FLAGS = frozenset((
+    "--namespace", "--selector", "--field-selector", "--timeout", "--output",
+))
+_KUBECTL_SHORT_FLAGS = frozenset(("-n", "-l", "-o"))
+_KUBECTL_OUTPUT_FORMATS = frozenset(("json", "yaml", "name", "wide"))
+_KUBECTL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 CHECK_TIMEOUT = 30
 BODY_LIMIT = 1 << 20
 ASK_SHOWN = 4
@@ -234,11 +252,123 @@ def check_of(text: str) -> Optional[Check]:
         if found is not None:
             rest = tuple(s for s in spans if s != span)
             return found._replace(expects=rest)
-    url = URL_RE.search(text or "")
+    url = URL_RE.search(_SPAN_RE.sub(" ", text or ""))
     if url:
         target = url.group(0).rstrip(".,;:")
         return Check("url", target, tuple(s for s in spans if target not in s))
     return None
+
+
+def _valid_kubectl_output(value: str) -> bool:
+    """Whether a `-o`/`--output` value is a safe read-only format."""
+    if value in _KUBECTL_OUTPUT_FORMATS:
+        return True
+    return value.startswith("jsonpath=") and len(value) > len("jsonpath=")
+
+
+def _consume_kubectl_long_flag(argv: Sequence[str], index: int) -> Optional[int]:
+    token = argv[index]
+    if "=" in token:
+        flag, value = token.split("=", 1)
+        next_index = index + 1
+    else:
+        flag = token
+        if index + 1 >= len(argv) or argv[index + 1].startswith("-"):
+            return None
+        value = argv[index + 1]
+        next_index = index + 2
+    if flag not in _KUBECTL_LONG_FLAGS or not value:
+        return None
+    if flag == "--output" and not _valid_kubectl_output(value):
+        return None
+    return next_index
+
+
+def _consume_kubectl_short_flag(argv: Sequence[str], index: int) -> Optional[int]:
+    token = argv[index]
+    if len(token) < 2 or token[:2] not in _KUBECTL_SHORT_FLAGS:
+        return None
+    flag = token[:2]
+    if len(token) > 2:
+        value = token[3:] if token[2] == "=" else token[2:]
+        next_index = index + 1
+    else:
+        if index + 1 >= len(argv) or argv[index + 1].startswith("-"):
+            return None
+        value = argv[index + 1]
+        next_index = index + 2
+    if not value:
+        return None
+    if flag == "-o" and not _valid_kubectl_output(value):
+        return None
+    return next_index
+
+
+def _valid_kubectl_resource_part(part: str) -> Optional[bool]:
+    """Validate one comma-separated resource token; return True if it carries `/name`,
+    False if it is a bare resource type, or None if disallowed."""
+    if not part:
+        return None
+    if "/" in part:
+        resource, _, name = part.partition("/")
+        if resource.lower() not in _KUBECTL_RESOURCES or not _KUBECTL_NAME_RE.fullmatch(name):
+            return None
+        return True
+    return False if part.lower() in _KUBECTL_RESOURCES else None
+
+
+def _valid_kubectl_positionals(positionals: Sequence[str], rollout: bool) -> bool:
+    if not positionals or len(positionals) > 2:
+        return False
+    parts = positionals[0].split(",")
+    if rollout and len(parts) != 1:
+        return False
+    has_slash = False
+    for part in parts:
+        slashed = _valid_kubectl_resource_part(part)
+        if slashed is None:
+            return False
+        has_slash = has_slash or slashed
+    if len(positionals) == 2:
+        return (not has_slash and len(parts) == 1
+                and bool(_KUBECTL_NAME_RE.fullmatch(positionals[1])))
+    return not rollout or has_slash
+
+
+def _validate_kubectl_argv(argv: Sequence[str]) -> Optional[List[str]]:
+    """Return a validated read-only `kubectl` argv list, or None if disallowed."""
+    if len(argv) < 3 or argv[0] != "kubectl":
+        return None
+    if argv[1] == "get":
+        index, rollout = 2, False
+    elif argv[1:3] == ["rollout", "status"]:
+        index, rollout = 3, True
+    else:
+        return None
+    positionals: List[str] = []
+    while index < len(argv):
+        token = argv[index]
+        if token.startswith("--"):
+            next_index = _consume_kubectl_long_flag(argv, index)
+        elif token.startswith("-"):
+            next_index = _consume_kubectl_short_flag(argv, index)
+        else:
+            positionals.append(token)
+            next_index = index + 1
+        if next_index is None:
+            return None
+        index = next_index
+    if not _valid_kubectl_positionals(positionals, rollout):
+        return None
+    return list(argv)
+
+
+def _kubectl_argv(span: str) -> Optional[List[str]]:
+    try:
+        argv = shlex.split(span)
+    except ValueError:
+        return None
+    return _validate_kubectl_argv(argv)
 
 
 def _command(span: str) -> Optional[Check]:
@@ -251,8 +381,7 @@ def _command(span: str) -> Optional[Check]:
     if len(argv) >= 3 and argv[:2] == ["gh", "api"] and argv[2].startswith(("/", "repos/")) \
             and not _GH_WRITE.search(span) and len(argv) == 3:
         return Check("gh", "/" + argv[2].lstrip("/"), ())
-    if argv[:1] == ["kubectl"] and len(argv) >= 3 and not _KUBECTL_FORBIDDEN.search(span) \
-            and (argv[1] == "get" or argv[1:3] == ["rollout", "status"]):
+    if _validate_kubectl_argv(argv) is not None:
         return Check("kubectl", span, ())
     return None
 
@@ -312,11 +441,16 @@ def run(check: Check, gh: Any,
         if check.kind == "gh":
             text = json.dumps(gh.rest("GET", check.target).data)
             seen, ok = "GitHub answered", True
-        else:
-            done = runner(shlex.split(check.target), capture_output=True, text=True,
+        elif check.kind == "kubectl":
+            argv = _kubectl_argv(check.target)
+            if argv is None:
+                raise ValueError("kubectl command is not allowed")
+            done = runner(argv, capture_output=True, text=True,
                           timeout=CHECK_TIMEOUT, check=False)
             text, ok = str(done.stdout or ""), done.returncode == 0
             seen = "exit %d" % done.returncode
+        else:
+            raise ValueError("unknown check kind")
     except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError,
             GitHubError) as err:
         # A check that cannot run is a failed check, said on the ticket by

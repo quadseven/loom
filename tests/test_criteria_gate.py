@@ -116,10 +116,63 @@ class Checks(unittest.TestCase):
                      "`kubectl exec deploy/app -- sh` works",
                      "`kubectl delete pod app` restarts it",
                      "`kubectl get pods --kubeconfig /tmp/x` lists it",
+                     "`kubectl get pods -s https://192.0.2.1:1 --insecure-skip-tls-verify` prints `ok`",
+                     "`kubectl get pods -shttps://192.0.2.1:1` prints `ok`",
+                     "`kubectl get pods --server=https://192.0.2.1:1` prints `ok`",
+                     "`kubectl get --raw /api/v1/se%63rets` prints `ok`",
+                     "`kubectl get \"sec\"\"ret\" demo-app -o json` prints `ok`",
+                     "`kubectl get pods --\"kubeconfig\" /tmp/x` prints `ok`",
+                     "`kubectl get pods --context other` prints `ok`",
+                     "`kubectl get pods --cluster other` prints `ok`",
+                     "`kubectl get pods --user other` prints `ok`",
+                     "`kubectl get pods --as admin --as-group wheel --as-uid 0` prints `ok`",
+                     "`kubectl get pods --token tok` prints `ok`",
+                     "`kubectl get pods --username u --password p` prints `ok`",
+                     "`kubectl get pods --client-key k --client-certificate c` prints `ok`",
+                     "`kubectl get pods --certificate-authority ca --tls-server-name s` prints `ok`",
+                     "`kubectl get -f /tmp/pod.yaml` prints `ok`",
+                     "`kubectl get --filename=/tmp/pod.yaml` prints `ok`",
+                     "`kubectl get pods -o go-template-file=/etc/passwd` prints `ok`",
+                     "`kubectl get pods -ogo-template-file=/etc/passwd` prints `ok`",
+                     "`kubectl get pods --output=custom-columns-file=/etc/passwd` prints `ok`",
+                     "`kubectl get pods,secrets -n dev` prints `ok`",
+                     "`kubectl rollout status secret/app -n dev` prints `ok`",
                      "`curl http://192.0.2.1/` answers",
                      "the roller is enabled"):
             with self.subTest(text=text):
                 self.assertIsNone(criteria_gate.check_of(text))
+
+    def test_allowed_kubectl_reads_are_accepted(self):
+        for cmd in (
+                "kubectl get pods -n dev -o wide",
+                "kubectl get pods -ndev --selector app=web -o name",
+                "kubectl get deploy web --namespace=dev -l app=web --field-selector=status.phase=Running -o json",
+                "kubectl get cronjob roller -n dev -o jsonpath={.spec.suspend}",
+                "kubectl get pods,deployments -n dev --timeout=30s -o yaml",
+                "kubectl rollout status deploy/app -n dev --timeout=60s",
+                "kubectl rollout status deployment app -n dev",
+        ):
+            with self.subTest(cmd=cmd):
+                check = criteria_gate.check_of("Verify `%s` prints `ok`" % cmd)
+                self.assertEqual(check, criteria_gate.Check("kubectl", cmd, ("ok",)))
+
+    def test_run_revalidates_hand_built_kubectl_checks(self):
+        def refuse(*args, **kwargs):
+            self.fail("disallowed kubectl command ran: %r" % (args,))
+
+        for cmd in (
+                "kubectl get pods -s https://192.0.2.1:1 --insecure-skip-tls-verify",
+                "kubectl get --raw /api/v1/se%63rets",
+                'kubectl get "sec""ret" demo-app -o json',
+                'kubectl get pods --"kubeconfig" /tmp/x',
+                "kubectl get pods,secrets -n dev",
+                "kubectl get pods -o go-template-file=/etc/passwd",
+        ):
+            with self.subTest(cmd=cmd):
+                check = criteria_gate.Check("kubectl", cmd, ("ok",))
+                self.assertEqual(
+                    criteria_gate.run(check, None, runner=refuse),
+                    (False, "the check could not run (ValueError)"))
 
     def test_a_check_passes_only_with_every_expected_string(self):
         check = criteria_gate.check_of("Live: `https://status.example.com/` serves `ok` and `v2`")
