@@ -356,6 +356,15 @@ class LaneClaimGuardTest(unittest.TestCase):
                 self.assertIn("could not be resolved", run.stderr)
                 self.assertIn("fails closed", run.stderr)
 
+        # Missing git binary propagates GuardError out of _run_git and fails closed in run_git.
+        run = self.guard_git(
+            "-C", str(repo), "push", "origin", "HEAD",
+            CLAIM_GUARD_GIT=str(self.tmp / "no-such-git"))
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("the push target could not be resolved", run.stderr)
+        self.assertIn("fails closed", run.stderr)
+        self.assertNotIn("Traceback", run.stderr)
+
     # the brief
 
     def test_a_brief_names_the_stations_claim_and_a_ticket_cannot(self):

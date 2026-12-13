@@ -322,10 +322,7 @@ def _run_git_proc(globals_: list, *args):
 
 
 def _run_git(globals_: list, *args):
-    try:
-        r = _run_git_proc(globals_, *args)
-    except GuardError:
-        return None
+    r = _run_git_proc(globals_, *args)
     return r.stdout.strip() if r.returncode == 0 else None
 
 
@@ -485,12 +482,14 @@ def run_git(argv: list, identity: str) -> int:
         print("claim guard: git push %s refused: name the branches to push, so each one's "
               "claim can be checked." % push["all"], file=sys.stderr)
         return 1
-    remote, branches = _push_targets(globals_, push)
+    remote = None
     try:
+        remote, branches = _push_targets(globals_, push)
         urls = _resolve_push_urls(globals_, remote)
     except GuardError as e:
-        print("claim guard: git push refused: the push URL for %r could not be resolved (%s). "
-              "The guard fails closed." % (remote, e), file=sys.stderr)
+        what = ("the push URL for %r" % remote) if remote is not None else "the push target"
+        print("claim guard: git push refused: %s could not be resolved (%s). "
+              "The guard fails closed." % (what, e), file=sys.stderr)
         return 1
     repos = []
     for url in urls:
