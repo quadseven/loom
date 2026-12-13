@@ -30,11 +30,55 @@ def client():
 
 
 class Block(unittest.TestCase):
-    def test_an_unknown_field_prints_unknown_never_a_guess(self):
+    def test_an_unknown_field_is_left_out_of_the_line_and_kept_in_the_comment(self):
+        # loom#3988: the visible line names only what is known; the comment keeps
+        # all five fields, unknown included, for its readers.
         with mock.patch.dict(os.environ, {}, clear=True):
             text = provenance.stamp("Body.", {"lane": "station"})
-        self.assertIn("Posted by: unknown, engine unknown, model unknown, lane station, run unknown", text)
-        self.assertEqual(provenance.parse(text)["model"], "unknown")
+        self.assertIn("\nPosted by: lane station\n", text)
+        self.assertNotIn("unknown", text.split("<!--")[0])
+        self.assertEqual(provenance.parse(text), {"identity": "unknown", "engine": "unknown",
+                                                  "model": "unknown", "lane": "station",
+                                                  "run": "unknown"})
+
+    def test_the_line_names_each_known_field_in_order(self):
+        cases = [
+            ({"identity": "app[bot]", "engine": "codex", "model": "m-1", "lane": "lane-x", "run": "r-1"},
+             "Posted by: app[bot], engine codex, model m-1, lane lane-x, run r-1"),
+            ({"identity": "app[bot]", "model": "m-1"}, "Posted by: app[bot], model m-1"),
+            ({"engine": "codex", "run": "r-1"}, "Posted by: engine codex, run r-1"),
+            ({"engine": "deterministic", "model": "none"}, "Posted by: deterministic, no model"),
+            ({"engine": "none", "model": "none"}, "Posted by: no engine, no model"),
+            ({"model": "/" + "Users" + "/x"}, "Posted by: loom"),
+            ({}, "Posted by: loom"),
+        ]
+        for known, want in cases:
+            with self.subTest(known=known):
+                self.assertEqual(provenance.line(known, env={}), want)
+                text = provenance.stamp("Body.", known, env={})
+                self.assertIn("\n" + want + "\n<!-- loom:provenance ", text)
+                self.assertEqual(provenance.strip(text), "Body.")
+
+    def test_a_station_post_says_deterministic_no_model_and_its_pass(self):
+        from bus import station
+        known = station.station_provenance({"identity": "loom-station[bot]"}, 1765380600.0)
+        self.assertEqual(provenance.line(known, env={}),
+                         "Posted by: loom-station[bot], deterministic, no model, lane station,"
+                         " run pass-20251210T153000Z")
+        self.assertEqual(provenance.parse(provenance.stamp("x", known, env={}))["run"],
+                         "pass-20251210T153000Z")
+        # A field the client already set is kept.
+        kept = station.station_provenance({"lane": "other", "run": "r-1"}, 0.0)
+        self.assertEqual((kept["lane"], kept["run"], kept["model"]), ("other", "r-1", "none"))
+
+    def test_a_line_in_the_old_form_is_still_stripped_and_replaced(self):
+        old = ("Body.\n\nPosted by: unknown, engine unknown, model unknown, lane station, run unknown\n"
+               '<!-- loom:provenance {"engine":"unknown","identity":"unknown","lane":"station",'
+               '"model":"unknown","run":"unknown"} -->')
+        self.assertEqual(provenance.strip(old), "Body.")
+        new = provenance.stamp(old, {"lane": "station"}, env={})
+        self.assertEqual(new.count("Posted by:"), 1)
+        self.assertNotIn("engine unknown", new)
 
     def test_a_value_that_is_not_a_plain_token_is_unknown(self):
         for bad in BAD:
@@ -69,26 +113,10 @@ class Block(unittest.TestCase):
 
     def test_a_chat_message_that_brings_its_own_posted_by_line_gets_the_real_one(self):
         forged = "hello\nPosted by: someone, engine x, model y, lane z, run 1"
-        got = provenance.chat(forged, {"lane": "station", "model": "m1"}, env={})
+        got = provenance.chat(forged, {"lane": "station"}, env={})
         self.assertEqual(got.count("Posted by:"), 1)
-        self.assertTrue(got.endswith("model m1, lane station, run unknown"))
-        self.assertEqual(provenance.chat(got, {"lane": "station", "model": "m1"}, env={}), got)
-
-    def test_a_chat_line_that_would_say_nothing_is_left_out(self):
-        # loom#3944: every Loom message ended in an all-unknown line.
-        self.assertEqual(provenance.line({"lane": "station"}, env={}), "")
-        self.assertEqual(provenance.chat("hello", {"lane": "station"}, env={}), "hello")
-        # A forged all-unknown line is still removed, never kept.
-        self.assertEqual(provenance.chat("hello\nPosted by: unknown, engine unknown",
-                                         {"lane": "station"}, env={}), "hello")
-
-    def test_a_chat_line_with_one_real_field_is_kept(self):
-        for known in ({"lane": "station", "engine": "opencode"}, {"lane": "station", "model": "m1"},
-                      {"lane": "station", "run": "r1"}, {"lane": "station", "identity": "x[bot]"}):
-            with self.subTest(known=known):
-                text = provenance.chat("hello", known, env={})
-                self.assertTrue(text.startswith("hello\nPosted by: "), text)
-                self.assertIn("lane station", text)
+        self.assertTrue(got.endswith("\nPosted by: lane station"))
+        self.assertEqual(provenance.chat(got, {"lane": "station"}, env={}), got)
 
     def test_the_block_is_ascii(self):
         self.assertTrue(provenance.stamp("x", {"model": "\u2014"}, env={}).isascii())
@@ -205,29 +233,9 @@ class EveryPostPath(unittest.TestCase):
         sent = [b for b in sent if b]
         self.assertEqual(len(sent), 2)
         for body in sent:
-            # With nothing known but the lane, no line is added (loom#3944).
-            self.assertNotIn("Posted by:", body["content"])
+            self.assertRegex(body["content"].splitlines()[-1],
+                             r"^Posted by: deterministic, no model, lane station$")
             self.assertLessEqual(len(body["content"]), station.DISCORD_MAX)
-
-    def test_the_station_chat_primitives_keep_a_line_that_says_something(self):
-        from bus import station
-        sent = []
-
-        class Resp:
-            status = 200
-            def __enter__(self): return self
-            def __exit__(self, *a): return False
-            def read(self): return b"{}"
-
-        class Opener:
-            def open(self, req, timeout=None):
-                sent.append(json.loads(req.data) if req.data else None)
-                return Resp()
-
-        with mock.patch.object(station, "_OPENER", Opener()), \
-                mock.patch.dict(os.environ, {"LOOM_MODEL": "m1"}):
-            station.post_webhook("https://" + "hook.invalid" + "/x", {"content": "hello"})
-        self.assertRegex(sent[0]["content"].splitlines()[-1], r"^Posted by: .*model m1, lane station")
 
 
 class ShippedNote(unittest.TestCase):

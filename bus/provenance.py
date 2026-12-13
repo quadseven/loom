@@ -7,13 +7,17 @@ model <m>, lane <l>, run <r>`, and a machine-readable
 `<!-- loom:provenance {...} -->` comment with the same five fields.
 
 The block goes on in one place, GitHub.rest (bus/github.py), so a post path
-cannot forget it. A field nobody knows is written as `unknown`, never
-guessed. A value is one short token of letters, digits and `._:@[]+-`; any
-other value (a path, a URL, a host, a sentence, a secret that wandered in)
-is written as `unknown`, because loom posts into public repos.
+cannot forget it. A field nobody knows is written as `unknown` in the
+comment, never guessed, and is left out of the visible line (loom#3988). A
+value is one short token of letters, digits and `._:@[]+-`; any other value
+(a path, a URL, a host, a sentence, a secret that wandered in) is treated
+as unknown, because loom posts into public repos.
 
-A post no model produced says so with engine and model `none`, set by the
-caller that knows (a deterministic check), not guessed here.
+A post no model produced says so, set by the caller that knows, not guessed
+here: engine `deterministic` (the station) reads `deterministic` in the
+visible line, engine `none` reads `no engine`, and model `none` reads
+`no model`. The station's posts read
+`Posted by: <app>, deterministic, no model, lane station, run pass-<UTC>`.
 """
 from __future__ import annotations
 
@@ -24,6 +28,7 @@ from typing import Any, Dict, Mapping, Optional
 
 UNKNOWN = "unknown"
 NONE = "none"
+DETERMINISTIC = "deterministic"
 FIELDS = ("identity", "engine", "model", "lane", "run")
 # What the environment supplies when the client was not told.
 ENV = {"engine": "LOOM_ENGINE", "model": "LOOM_MODEL", "lane": "LOOM_LANE",
@@ -71,8 +76,31 @@ def block(known: Optional[Mapping[str, Any]] = None,
           env: Optional[Mapping[str, str]] = None) -> str:
     """The block text: the visible line, then the machine-readable comment."""
     f = fields(known, env)
-    line = "Posted by: %s, engine %s, model %s, lane %s, run %s" % tuple(f[n] for n in FIELDS)
-    return "%s\n<!-- %s %s -->" % (line, MARKER, json.dumps(f, separators=(",", ":"), sort_keys=True))
+    return "%s\n<!-- %s %s -->" % (_visible(f), MARKER, json.dumps(f, separators=(",", ":"), sort_keys=True))
+
+
+def _visible(f: Mapping[str, str]) -> str:
+    """`Posted by: <identity>, engine <e>, model <m>, lane <l>, run <r>`, with
+    each unknown field left out and a post no model produced said in words."""
+    parts = []
+    if f["identity"] != UNKNOWN:
+        parts.append(f["identity"])
+    engine, model = f["engine"], f["model"]
+    if engine == DETERMINISTIC:
+        parts.append(DETERMINISTIC)
+    elif engine == NONE:
+        parts.append("no engine")
+    elif engine != UNKNOWN:
+        parts.append("engine " + engine)
+    if model == NONE:
+        parts.append("no model")
+    elif model != UNKNOWN:
+        parts.append("model " + model)
+    for name in ("lane", "run"):
+        if f[name] != UNKNOWN:
+            parts.append("%s %s" % (name, f[name]))
+    # Only loom stamps this line: with nothing known it still names its writer.
+    return "Posted by: " + (", ".join(parts) or "loom")
 
 
 def parse(text: str) -> Optional[Dict[str, str]]:
@@ -131,38 +159,24 @@ def stamp(body: str, known: Optional[Mapping[str, Any]] = None,
     return (head + "\n" if head else "") + gap + block(known, env) + "\n" + "\n".join(lines[cut:]) + newline
 
 
-# The fields that say something about a post beyond its lane: the lane is
-# always known (the station, the brain), so a line with only that is noise.
-_SAYING = ("identity", "engine", "model", "run")
-
-
 def line(known: Optional[Mapping[str, Any]] = None,
          env: Optional[Mapping[str, str]] = None) -> str:
-    """The visible line alone, for a channel with no HTML comments (Discord),
-    or "" when it would carry no information: every field but the lane
-    unknown (loom#3944, where every message ended in the all-unknown line)."""
-    f = fields(known, env)
-    if all(f[n] == UNKNOWN for n in _SAYING):
-        return ""
-    return "Posted by: %s, engine %s, model %s, lane %s, run %s" % tuple(f[n] for n in FIELDS)
+    """The visible line alone, for a channel with no HTML comments (Discord)."""
+    return _visible(fields(known, env))
 
 
 def chat(content: str, known: Optional[Mapping[str, Any]] = None,
          env: Optional[Mapping[str, str]] = None, limit: int = 2000) -> str:
     """A chat message with the visible line last, the message cut to leave it
-    room, or the message alone when the line would say nothing. A trailing
-    `Posted by:` line the text brings is removed first, so the line that ends
-    the message is always the real one, never a forged one."""
+    room. A trailing `Posted by:` line the text brings is removed first, so
+    the line that ends the message is always the real one, never a forged one."""
+    tail = "\n" + line(known, env)
     text = str(content or "")
     while True:
         cut = re.search(r"\n?Posted by: [^\n]*\Z", text)
         if not cut:
             break
         text = text[:cut.start()]
-    last = line(known, env)
-    if not last:
-        return text[:limit]
-    tail = "\n" + last
     return text[:max(0, limit - len(tail))].rstrip() + tail
 
 

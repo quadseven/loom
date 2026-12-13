@@ -102,6 +102,9 @@ LOOM_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # github_auth_mint, github_auth_cleanup.
 # shellcheck source=lanes/github_auth.sh
 . "$LOOM_ROOT/lanes/github_auth.sh" || exit 1
+# The write-time text check for direct gh writes (loom#3845): public_text_ok.
+# shellcheck source=lanes/public_text.sh
+. "$LOOM_ROOT/lanes/public_text.sh" || exit 1
 # The leak scanner a public-repo push reads lives in infra-public, kept at
 # $LOOM_HOME/infra-public and fast-forwarded at most hourly
 # (keep_scanner_current). The default reads it from there.
@@ -996,6 +999,25 @@ pushed_commits() {
     done
 }
 
+# The write-time text check (lanes/public_text.sh, loom#3845) before a direct
+# gh write to repo $1; the remaining arguments are public_text_ok's
+# (--title-file, --body-file, --comment-file). The ticket's own repo, when it
+# is known to be private, is not checked, as the bus guard skips a private
+# target; every other target is, the factory repo included. It reads the same
+# deny-list parameter as leak_scan. A hit or a check that cannot run returns
+# non-zero, its one line (the rule and the field, never the text) goes to the
+# lane log, and the caller posts nothing.
+public_write_ok() {
+  local repo="$1"
+  shift
+  if [ "$repo" = "${REPO:-}" ] && [ "${REPO_PRIVATE:-}" = true ]; then
+    return 0
+  fi
+  LOOM_LEAK_DENY_SSM="$LEAK_DENY_SSM" LOOM_ROOT="$LOOM_ROOT" public_text_ok "$@" 2>> "$LOG" && return 0
+  echo "a write to $repo was refused by the write-time text check; nothing was posted" >> "$LOG"
+  return 1
+}
+
 # One comment per subject, edited in place. A lane that repeats a fact (a fix
 # round on a pull request, a failure that is still failing) used to post a
 # comment each time, and every one emailed the ticket's author and
@@ -1030,6 +1052,11 @@ upsert_sticky_comment() {
     rm -f "$old_file" "$input_file" "$new_file"; return 1
   fi
   signed "$(cat "$new_file")" > "$new_file.signed" && mv "$new_file.signed" "$new_file"
+  # The whole body as it would be posted, the kept old entries included, so
+  # an entry that holds what a public comment may not is never written back.
+  if ! public_write_ok "$repo" --comment-file "$new_file"; then
+    rm -f "$old_file" "$input_file" "$new_file"; return 1
+  fi
   if [ -n "$id" ]; then
     timeout "$NET_TIMEOUT" gh api -X PATCH "repos/$repo/issues/comments/$id" \
       -F "body=@$new_file" > /dev/null 2>> "$LOG" || ok=1
@@ -2317,8 +2344,10 @@ ask_sign_in() {
 
 # File a needs:human ask titled $1 with body $2, or, with one already open,
 # keep one comment on it with a running count headed $3, never one per failure.
+# The title and the signed body pass the write-time text check first; a
+# refusal files nothing.
 file_ask() {
-  local title="$1" body="$2" headline="$3" number existing
+  local title="$1" body="$2" headline="$3" number existing text_dir
   existing="$(open_issue "$title" needs:human)"
   if [ -n "$existing" ]; then
     printf '' | upsert_sticky_comment "$FACTORY_REPO" "$existing" "$KEY_REPEAT_MARKER" repeat \
@@ -2326,9 +2355,19 @@ file_ask() {
       echo "could not update the open ask $FACTORY_REPO#$existing" >> "$LOG"
     return 0
   fi
-  number="$(gh issue create --repo "$FACTORY_REPO" --title "$title" \
+  text_dir="$(mktemp -d "${TMPDIR:-/tmp}/loom-ask.XXXXXX")" || {
+    echo "needs:human ask not filed: no folder for the write-time text check" >> "$LOG"; return 0; }
+  printf '%s' "$title" > "$text_dir/title"
+  signed "$body" > "$text_dir/body"
+  if ! public_write_ok "$FACTORY_REPO" --title-file "$text_dir/title" --body-file "$text_dir/body"; then
+    rm -rf "$text_dir"
+    echo "needs:human ask not filed: its text failed the write-time text check" >> "$LOG"
+    return 0
+  fi
+  rm -rf "$text_dir"
+  number="$(timeout "${NET_TIMEOUT:-30}" gh issue create --repo "$FACTORY_REPO" --title "$title" \
              --label needs:human --body "$(signed "$body")" 2>>"$LOG" ||
-           gh issue create --repo "$FACTORY_REPO" --title "$title" --body "$(signed "$body")" 2>>"$LOG")"
+           timeout "${NET_TIMEOUT:-30}" gh issue create --repo "$FACTORY_REPO" --title "$title" --body "$(signed "$body")" 2>>"$LOG")"
   number="${number##*/}"
   case "$number" in
     ''|*[!0-9]*) echo "needs:human ask filing failed" >> "$LOG" ;;
@@ -2347,7 +2386,7 @@ file_ask() {
 # Only needs:human issues count, for the reason open_issue gives.
 settle_ask() {
   local title="$1" number="$2" headline="$3" first
-  first="$(TITLE="$title" gh issue list --repo "$FACTORY_REPO" --state open --limit 500 \
+  first="$(TITLE="$title" timeout "${NET_TIMEOUT:-30}" gh issue list --repo "$FACTORY_REPO" --state open --limit 500 \
              --label needs:human \
              --json number,title --jq '.[] | select(.title == env.TITLE) | .number' \
              2>>"$LOG" | tr -cd '0-9\n' | sort -n | head -1)" || return 0
@@ -2356,7 +2395,7 @@ settle_ask() {
   # incident: the duplicate then stays open, as before this check.
   if PYTHONPATH="$LOOM_ROOT" python3 -B -m bus.shadow gh-guard --lane "$PWD" \
        issue close --repo "$FACTORY_REPO" "$number" >>"$LOG" 2>&1; then
-    gh issue close --repo "$FACTORY_REPO" "$number" --reason "not planned" --comment "Filed in the same moment as #$first, which holds this ask.$(sign_tail)" >/dev/null 2>>"$LOG" ||
+    timeout "${NET_TIMEOUT:-30}" gh issue close --repo "$FACTORY_REPO" "$number" --reason "not planned" --comment "Filed in the same moment as #$first, which holds this ask.$(sign_tail)" >/dev/null 2>>"$LOG" ||
       echo "could not close the duplicate ask $FACTORY_REPO#$number" >> "$LOG"
   fi
   printf '' | upsert_sticky_comment "$FACTORY_REPO" "$first" "$KEY_REPEAT_MARKER" repeat \
@@ -2899,14 +2938,22 @@ failing_summary() {  # log offset
     [ "$total" -le 3 ] || printf ', and %s more' "$(( total - 3 ))"
   } | LC_ALL=C cut -c1-400
 }
-# Error lines from a check's output for incident details: up to 8 lines
-# matching error|Error|FAILED|make: \*\*\*, each cut to 200 chars, or the
-# last 3 non-empty lines when none match (loom#2946).
+# Error lines from a check's output for incident details: the failure
+# headers a test runner named (unittest FAIL:/ERROR:, pytest FAILED/ERROR
+# with a node id, go --- FAIL:), else up to 8 lines matching
+# error|Error|FAILED|make: \*\*\*, each cut to 200 chars, or the last 3
+# non-empty lines when none match (loom#2946). Headers first: a red
+# unittest run also prints passing tests whose names say "error", and the
+# error-word grep kept only those, so the incident named no failing test
+# (loom#3923).
 check_error_tail() {  # log offset
   local out lines
   out="$(tail -c +"$(( $1 + 1 ))" "$LOG" 2>/dev/null)"
   # LC_ALL=C: a check's output may be any bytes.
-  lines="$(printf '%s\n' "$out" | LC_ALL=C grep -E 'error|Error|FAILED|make: \*\*\*' | tail -n 8 | LC_ALL=C cut -c1-200)"
+  lines="$(printf '%s\n' "$out" | LC_ALL=C grep -E '^(FAIL|ERROR): |^(FAILED|ERROR) [^ ]+::|^--- FAIL: ' | tail -n 8 | LC_ALL=C cut -c1-200)"
+  if [ -z "$lines" ]; then
+    lines="$(printf '%s\n' "$out" | LC_ALL=C grep -E 'error|Error|FAILED|make: \*\*\*' | tail -n 8 | LC_ALL=C cut -c1-200)"
+  fi
   if [ -z "$lines" ]; then
     lines="$(printf '%s\n' "$out" | LC_ALL=C grep -av '^[[:space:]]*$' | tail -n 3)"
   fi
@@ -3094,7 +3141,7 @@ INCIDENT_REPEAT_MARKER="<!-- loom:incident-repeat v1 -->"
 # open an issue with the exact title, but only a collaborator can label it:
 # an outsider's issue must never swallow the lane's ask or incident.
 open_issue() {
-  TITLE="$1" gh search issues --repo "$FACTORY_REPO" --state open --label "$2" \
+  TITLE="$1" timeout "${NET_TIMEOUT:-30}" gh search issues --repo "$FACTORY_REPO" --state open --label "$2" \
     --json number,title --jq '.[] | select(.title == env.TITLE) | .number' \
     -- "$1" 2>>"$LOG" | head -1
 }
@@ -3119,7 +3166,7 @@ shared_incident_number() {  # kind
     echo "could not name this repo's $1 incident; another host's incident stays open until a pass that can" >> "${LOG:-/dev/null}"
     return 1
   fi
-  if ! listed="$(TITLE="Factory incident: $subject validation $1" MARKER="$INCIDENT_MARKER"     gh issue list --repo "$FACTORY_REPO" --state open --limit 200     --json number,title,body     --jq '.[] | select(.title == env.TITLE and (.body | contains(env.MARKER))) | .number'     2>>"$LOG")"; then
+  if ! listed="$(TITLE="Factory incident: $subject validation $1" MARKER="$INCIDENT_MARKER"     timeout "${NET_TIMEOUT:-30}" gh issue list --repo "$FACTORY_REPO" --state open --limit 200     --json number,title,body     --jq '.[] | select(.title == env.TITLE and (.body | contains(env.MARKER))) | .number'     2>>"$LOG")"; then
     echo "could not read the open $1 incidents on $FACTORY_REPO; a stale one stays open until the next pass" >> "$LOG"
     return 1
   fi
@@ -3199,7 +3246,7 @@ resolve_factory_incidents() {
       # Shadow mode (bus/shadow.py): the guard reads the issue and lets a
       # factory incident's close through; anything else it records and holds.
       PYTHONPATH="$LOOM_ROOT" python3 -B -m bus.shadow gh-guard --lane "$PWD"         issue close --repo "$FACTORY_REPO" "$number" >>"$LOG" 2>&1 || continue
-      gh issue close --repo "$FACTORY_REPO" "$number" --comment "Cleared: $text$(sign_tail)" >>"$LOG" 2>&1 || continue
+      timeout "${NET_TIMEOUT:-30}" gh issue close --repo "$FACTORY_REPO" "$number" --comment "Cleared: $text$(sign_tail)" >>"$LOG" 2>&1 || continue
     fi
     rm -f "$file"
   done
@@ -3208,7 +3255,7 @@ resolve_factory_incidents() {
       number="$(probed_incident_number)" || return 0
       PYTHONPATH="$LOOM_ROOT" python3 -B -m bus.shadow gh-guard --lane "$PWD" \
         issue close --repo "$FACTORY_REPO" "$number" >>"$LOG" 2>&1 || return 0
-      gh issue close --repo "$FACTORY_REPO" "$number" --comment "Cleared: $text$(sign_tail)" >>"$LOG" 2>&1 || true
+      timeout "${NET_TIMEOUT:-30}" gh issue close --repo "$FACTORY_REPO" "$number" --comment "Cleared: $text$(sign_tail)" >>"$LOG" 2>&1 || true
       ;;
   esac
 }
@@ -3295,7 +3342,7 @@ incident_filing_failed() {  # step, error file
 # failed listing proves nothing, so the new incident then stays.
 settle_incident() {  # title, number, detail, ticket
   local title="$1" number="$2" first
-  first="$(TITLE="$title" MARKER="$INCIDENT_MARKER" gh issue list --repo "$FACTORY_REPO" \
+  first="$(TITLE="$title" MARKER="$INCIDENT_MARKER" timeout "${NET_TIMEOUT:-30}" gh issue list --repo "$FACTORY_REPO" \
              --state open --limit 200 --json number,title,body \
              --jq '.[] | select(.title == env.TITLE and (.body | contains(env.MARKER))) | .number' \
              2>>"$LOG" | tr -cd '0-9\n' | sort -n | head -1)" || first=""
@@ -3305,7 +3352,7 @@ settle_incident() {  # title, number, detail, ticket
   fi
   if PYTHONPATH="$LOOM_ROOT" python3 -B -m bus.shadow gh-guard --lane "$PWD" \
        issue close --repo "$FACTORY_REPO" "$number" >>"$LOG" 2>&1; then
-    gh issue close --repo "$FACTORY_REPO" "$number" --reason "not planned" --comment "Filed in the same moment as #$first, which holds this incident.$(sign_tail)" >/dev/null 2>>"$LOG" ||
+    timeout "${NET_TIMEOUT:-30}" gh issue close --repo "$FACTORY_REPO" "$number" --reason "not planned" --comment "Filed in the same moment as #$first, which holds this incident.$(sign_tail)" >/dev/null 2>>"$LOG" ||
       echo "could not close the duplicate incident $FACTORY_REPO#$number" >> "$LOG"
   fi
   printf '%s' "$3" | upsert_sticky_comment "$FACTORY_REPO" "$first" "$INCIDENT_REPEAT_MARKER" repeat \
@@ -3340,10 +3387,10 @@ file_factory_incident() {  # kind, detail
     printf '%s' "$detail" | upsert_sticky_comment "$FACTORY_REPO" "$number" "$INCIDENT_REPEAT_MARKER" repeat \
       --headline "Still failing" --items-label "Tickets seen" --item "$ticket" || true
   else
-    if ! number="$(gh issue create --repo "$FACTORY_REPO" --title "$title" \
+    if ! number="$(timeout "${NET_TIMEOUT:-30}" gh issue create --repo "$FACTORY_REPO" --title "$title" \
       --body "$(signed "$body")" --label loom:factory 2>"$err")"; then
       cat "$err" >> "$LOG" 2>/dev/null
-      number="$(gh issue create --repo "$FACTORY_REPO" --title "$title" \
+      number="$(timeout "${NET_TIMEOUT:-30}" gh issue create --repo "$FACTORY_REPO" --title "$title" \
         --body "$(signed "$body")" 2>"$err")" || cat "$err" >> "$LOG" 2>/dev/null
     fi
     number="${number##*/}"

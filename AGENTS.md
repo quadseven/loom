@@ -127,7 +127,7 @@ a scanner doesn't have.
 
 ## This repo
 
-Loom is a software factory: it turns goals into tickets, has AI lanes build them, reviews and merges the pull requests, ships them, and checks the result live. It is plain Python 3 on the standard library with shell lane scripts. There is no dependency file, build step or lint job. This checkout is also what the factory runs, so a merge changes the running system (see Deploy).
+Loom is a software factory: it turns goals into tickets, has AI lanes build them, reviews and merges the pull requests, ships them, and checks the result live. It is plain Python 3 on the standard library with shell lane scripts. There is no dependency file or build step, and its only lint is `tests/test_review_lint.py`. This checkout is also what the factory runs, so a merge changes the running system (see Deploy).
 
 Layout:
 
@@ -178,8 +178,8 @@ Hand-off intake:
 
 Traps:
 
-- The `Generic` metric in `bus/metrics.py` fails on a game word in any tracked file outside `tests/`, `docs/` and dotfiles, this file included. The words are in `GENERIC_TERMS`. A `Generic: 1 files` failure in `tests/test_bus_metrics.py` is that, not a flake.
-- An `owner/name#N` literal in a test fixture fails the leak scan. Build it in the test: `"%s#%d" % (repo, number)`.
+- The `Generic` metric in `bus/metrics.py` fails on a game word in any tracked file outside `tests/`, `docs/` and dotfiles, this file included. The words are in `GENERIC_TERMS`. A `Generic: 1 files` failure in `tests/test_bus_metrics.py` (`test_all_nine_pass_on_a_complete_day`) is that, not a flake; it still failed 3 PRs (#3811, #3911, #3917). Run `python3 -B .github/unittest_parallel.py --allow-skips --only tests.test_bus_metrics` after adding a file outside those paths.
+- An `owner/name#N` literal in a test fixture fails `tests/test_fixture_ref_literals.py` and the leak scan; it still failed 4 PRs (#3759, #3908, #3909, #3910). Build it in the test: `"%s#%d" % (repo, number)`, and run `python3 -B .github/unittest_parallel.py --allow-skips --only tests.test_fixture_ref_literals` before pushing a test change.
 - `tests/test_bus_factory.py` passes stand-ins for `brain.fix`, `brain.move` and `brain.merge`. A factory change that depends on what those accept also needs a test in `tests/test_bus_brain.py` against the real function.
 - Lanes run under `/bin/bash` 3.2 on macOS and `bwrap` on Linux. Keep shell in `lanes/` to bash 3.2. A test that needs macOS must skip on Linux.
 - `docs/ARCHITECTURE.md` section 3 must list exactly the lanes `run_agent()` runs; `tests/test_architecture_doc.py` enforces it.
@@ -187,6 +187,20 @@ Traps:
 - Edit `AGENTS.md` only below the repo-specific marker. The text above it is the shared template from `quadseven/infra-public`.
 
 Deploy: `lanes/mac/station.sh` runs every 60 seconds and fast-forwards the station's checkout to the head of main once that head's `unittest` passed, then runs `python3 -m bus station`. A merge is live about a minute after main's CI passes, and the next pass moves its ticket to `loom:shipped`. Local changes in that checkout stop the deploy, so never edit or pull it by hand. `LOOM_DEPLOY=0` turns the deploy off. `lane.yml` runs one lane on an ephemeral runner and takes a dispatch on main only.
+
+## Pitfalls
+
+One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it.
+
+- A ref to another repo's ticket in a PR body or diff, outside the bare names in `allowed-repo-refs` in `check.leak-scan.yml`: the leak scan fails `[private-issue-ref]` (31 runs on 23 PRs, #3708, #3852, #3985); describe a private tracker's ticket by its shape, and scan the body before posting with the command under Commands (`--text-file pr.md`).
+- An `except (GitHubError, OSError)` around a GitHub read, or an `except` that logs and lets the caller report success: Elder raises `silent-exception-swallow` (16 findings on 5 PRs, #3693, #3841, #3891); `RateLimited` is a `GitHubError`, so re-raise it first as `_own_login` in `bus/lane.py` does, and return a failure the caller checks.
+- A ticket criterion that no hunk satisfies: Elder raises `intent-mismatch` or `acceptance-criterion-unmet` (13 findings on 6 PRs, #3727, #3758, #3824); map each criterion to a hunk or a test before pushing, and quote any box the diff cannot prove under `## Ticket evidence` with its proof command.
+- A new function over cyclomatic 15 or cognitive 25, or code the linter's security and bug rules reject: Elder raises `high-complexity` (11 findings on 8 PRs, #3802, #3812, #3881) or `lint-security` and `lint-bug` (10 findings on 5 PRs, #3727, #3792, #3825); `python3 -m unittest tests.test_review_lint` runs the S,B,ASYNC part over every tracked file in the `unittest` step and fails on any file not in `tests/review_lint_baseline.txt` (the list only shrinks); for complexity too, run Elder's rule set on the changed files before pushing: `git diff --name-only --diff-filter=AM origin/main -- '*.py' | xargs -r uvx --from 'ruff>=0.16,<0.17' ruff check --isolated --output-format concise --select S,B,ASYNC,C901 --ignore S101,B008,S603,S607 --config 'lint.mccabe.max-complexity = 15'`. It scores cyclomatic only, so split a long nested function anyway.
+- A deleted test or assertion with no named replacement: Elder raises `weakened-test` (6 findings on 5 PRs, #3735, #3781, #3905); name in the PR body the test that now covers the behavior, or the ticket line that removes it.
+- A new function whose only callers are tests: Elder raises `dead-code` (6 findings on 4 PRs, #3763, #3841, #3915); call it from the shipped path in the same PR, or name its entry point in the PR body.
+- A test that compares a result with what the fake recorded from the same call: Elder raises `unsourced-test-oracle` (5 findings on 4 PRs, #3850, #3891, #4002); write the expected value from the ticket or the rule.
+- A text scrubber with no test that ordinary text survives: Elder raises `sanitizer-missing-negative-test` (4 findings on 3 PRs, #3792, #3850, #4004); add a case asserting plain text comes back unchanged.
+- An environment value, setting or file line passed into a shell command or a `grep` pattern unchecked: Elder raises `unvalidated-external-input` (4 findings on 4 PRs, #3753, #3877, #3985); match it against a fixed pattern first, and use `grep -F --` for literal text.
 
 ## How work moves here
 

@@ -1591,10 +1591,6 @@ that fails posts nothing, so a bad API answer cannot start a second comment.
   withheld; they stay in the lane log and on the ticket. A public repo's
   detail that fails the public repo leak scan is withheld the same way.
 
-## Signed chat messages
-
-A Discord message the station sends ends in a provenance line, `Posted by: <identity>, engine <e>, model <m>, lane <l>, run <r>` (`bus/provenance.py`), so a reader can tell a lane from the station from the brain. A field nobody knows is written `unknown`, never guessed, and a message whose every field but the lane would be unknown carries no line at all: a line of `unknown` everywhere says nothing and only lengthens every message (loom#3944). GitHub posts keep their full block, machine-readable comment included.
-
 ## A close says why first
 
 Every close and reopen goes through `bus/closing.py` (loom#2444). It posts a
@@ -1670,6 +1666,12 @@ pull request's review thread is not a new issue comment and is not scanned.
 | `evidence` | Evidence a scan adds to the issue it files. |
 | `status` | The first status comment of a ticket (later events edit it). |
 | `record` | A marker comment Loom reads back (a claim, a heartbeat, a handoff packet). |
+
+### Terminal kinds and the daily journal
+
+Only the kinds in `TERMINAL_KINDS` (`bus/notify.py`) may reach the operator by email: `merged`, `shipped` and `verified` (a pull request merged and moving through its states), `closed`, `ask` (needs-human), and the blocked outcomes `held`, `failure`, `runaway` and `proof-refused`. A pull request opened is not one of them; it is a status event, and it reaches a person only when it needs one. Every other kind is non-terminal: routine events edit the ticket's status comment, and a free-standing non-terminal event is appended to the holder's daily journal by edit (`journal.record_event`), never posted as a new comment. Lane behaviours that assume the journal is read instead of mail: brain ticks, goal reports and the daily digest read the journal; ticket subscribers still get the terminal comments above.
+
+Recommended per-repo watch settings for the operator: Participating and @mentions on each fleet repository, so mail is terminal comments on threads the operator joined plus mentions, while pushes, inline review replies and status edits stay in the journal and digests. GitHub-side watching is the operator's own setting; Loom cannot change it.
 
 ## Polling budget
 

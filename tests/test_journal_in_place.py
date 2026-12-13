@@ -122,6 +122,32 @@ class WriterTests(unittest.TestCase):
         [(method, path, _)] = fake.writes()
         self.assertEqual((method, path), ("POST", "/repos/%s/issues/7/comments" % REPO))
 
+    def test_record_event_posts_once_then_edits_the_days_journal(self):
+        # The non-terminal stream (loom#3856): the first event of the day
+        # posts the journal, the next edits it in place with both kept.
+        fake = Fake([])
+        gh = GitHub("t", transport=fake)
+        journal.record_event(gh, REPO, 7, "lane codex claimed example ticket 12",
+                               holder="lane-machine", now=NOW)
+        [(method, path, body)] = fake.writes()
+        self.assertEqual((method, path), ("POST", "/repos/%s/issues/7/comments" % REPO))
+        self.assertIn("lane codex claimed example ticket 12", body["body"])
+        fake.comments = [comment(41, body["body"], "2030-05-07T12:00:05Z")]
+        journal.record_event(gh, REPO, 7, "a fix round pushed quietly",
+                               holder="lane-machine",
+                               now=NOW.replace(hour=13))
+        method, path, body = fake.writes()[-1]
+        self.assertEqual((method, path), ("PATCH", "/repos/%s/issues/comments/41" % REPO))
+        self.assertIn("a fix round pushed quietly", body["body"])
+        self.assertIn("lane codex claimed example ticket 12", body["body"])
+
+    def test_record_event_with_no_text_records_nothing(self):
+        fake = Fake([])
+        with self.assertRaises(ValueError):
+            journal.record_event(GitHub("t", transport=fake), REPO, 7, "  ",
+                                 holder="lane-machine", now=NOW)
+        self.assertEqual(fake.writes(), [])
+
     def test_another_holders_or_another_logins_journal_is_never_edited(self):
         today = "2030-01-01T09:00:05Z"
         fake = Fake([comment(41, tick("2030-01-01T09:00:00Z", "muse"), today),
