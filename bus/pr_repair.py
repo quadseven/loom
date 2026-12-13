@@ -830,14 +830,7 @@ def _body_parts_main(argv: Sequence[str]) -> int:
     return 0
 
 
-def main(argv: Optional[list[str]] = None) -> int:
-    argv = sys.argv[1:] if argv is None else list(argv)
-    if argv and argv[0] == "body-parts":
-        return _body_parts_main(argv[1:])
-    if argv and argv[0] == "plan":
-        return _plan_main(argv[1:])
-    if argv and argv[0] == "sweep":
-        return _sweep_main(argv[1:])
+def _parse_reconcile_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Reconcile a PR title/body with a revised ticket brief.")
     parser.add_argument("brief", help="path to the local brief file")
@@ -860,38 +853,30 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--summary",
                         help="the lane's Intent summary, whose ## Acceptance criteria "
                              "checklist goes in the body")
-    args = parser.parse_args(argv)
-
+    args = parser.parse_args(list(argv))
     if args.apply and not args.repo:
         parser.error("--apply requires --repo")
     if args.pr_json and args.apply:
         parser.error("--pr-json and --apply are mutually exclusive")
+    return args
 
+
+def _load_pr_payload(args: argparse.Namespace) -> Optional[Dict[str, object]]:
     if args.apply:
         try:
-            pr = _gh_pr_view(args.repo, args.apply)
+            return _gh_pr_view(args.repo, args.apply)
         except (RuntimeError, json.JSONDecodeError, subprocess.TimeoutExpired) as err:
             print("cannot read pull request #%d: %s" % (args.apply, err))
-            return 3
-    else:
-        try:
-            with open(args.pr_json, encoding="utf-8") as fh:
-                pr = json.load(fh)
-        except (OSError, json.JSONDecodeError) as err:
-            print("cannot read pr-json: %s" % err)
-            return 3
+            return None
+    try:
+        with open(args.pr_json, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, json.JSONDecodeError) as err:
+        print("cannot read pr-json: %s" % err)
+        return None
 
-    current_title = str(pr.get("title") or "")
-    current_body = str(pr.get("body") or "")
 
-    result = reconcile(args.brief, current_title, current_body,
-                       args.lane, args.model, args.ticket, args.summary,
-                       repo=args.repo, public=not args.private)
-
-    if not args.apply:
-        print(json.dumps(result))
-        return 0
-
+def _apply_reconcile_result(args: argparse.Namespace, result: Dict[str, object]) -> int:
     if result["reason"]:
         print("PR text repair refused on #%d: %s (scope %s -> %s)"
               % (args.apply, result["reason"], result["old_hash"], result["new_hash"]))
@@ -899,21 +884,40 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not result["changed"]:
         print("PR text is current on #%d" % args.apply)
         return 1
-
     if args.preview:
         with open(args.preview, "w", encoding="utf-8") as fh:
             fh.write("%s\n%s\n" % (result["title"], result["body"]))
         return 0
-
     try:
         _gh_pr_edit(args.repo, args.apply, str(result["title"]), str(result["body"]))
     except (RuntimeError, subprocess.TimeoutExpired) as err:
         print("cannot update pull request #%d: %s" % (args.apply, err))
         return 3
-
     print("repaired PR text on #%d (scope %s -> %s)"
           % (args.apply, result["old_hash"], result["new_hash"]))
     return 0
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] == "body-parts":
+        return _body_parts_main(argv[1:])
+    if argv and argv[0] == "plan":
+        return _plan_main(argv[1:])
+    if argv and argv[0] == "sweep":
+        return _sweep_main(argv[1:])
+    args = _parse_reconcile_args(argv)
+    pr = _load_pr_payload(args)
+    if pr is None:
+        return 3
+    result = reconcile(
+        args.brief, str(pr.get("title") or ""), str(pr.get("body") or ""),
+        args.lane, args.model, args.ticket, args.summary,
+        repo=args.repo, public=not args.private)
+    if not args.apply:
+        print(json.dumps(result))
+        return 0
+    return _apply_reconcile_result(args, result)
 
 
 if __name__ == "__main__":
