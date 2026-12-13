@@ -138,6 +138,11 @@ def _stale_notice(payload, now=None):
             % (age, reason, html.escape(when)))
 
 
+def _inject_stale_notice(document, notice):
+    """Insert the stale-state banner right after the opening <main ...> tag."""
+    return re.sub(r"<main\b[^>]*>", lambda match: match.group(0) + notice, document, count=1)
+
+
 def _attempt_flag(attempt):
     """Format the attempt prefix for a ticket flag."""
     if isinstance(attempt, int) and attempt > 1:
@@ -1333,7 +1338,7 @@ def _handler_for(state):
             if state.stale:
                 payload = state.response()
                 notice = _stale_notice(payload)
-                document = document.replace('<main class="page-content">', '<main class="page-content">' + notice)
+                document = _inject_stale_notice(document, notice)
             self.send_bytes(code, document.encode("utf-8"), "text/html; charset=utf-8")
 
         def send_text(self, code, value):
@@ -1752,7 +1757,8 @@ def _dispatch_chain(handler, state):
     """The command chain. Its station and audit layers are the station's
     last POST /api/chain snapshot; the page itself makes no GitHub request."""
     payload = state.response()
-    data = chain_view.build_chain(payload, getattr(state, "chain", None), time.time())
+    lane_rows = _merge_lane_rows(payload.get("lanes") or [])
+    data = chain_view.build_chain(payload, getattr(state, "chain", None), time.time(), lane_rows=lane_rows)
     return handler.send_page(page("Command chain", "chain", chain_view.render_chain(data),
                                   status="stale" if payload.get("stale") else "live"))
 
@@ -1844,17 +1850,7 @@ def make_server(host: str = "", port: int = 8080, store: TicketStore = None):
 
 def _merge_lane_rows(comments):
     """Lane rows from the newest status comment, plus remote heartbeat lanes."""
-    status_comments = [c for c in comments if str(c.get("body") or "").startswith(views.LANES_MARKER)]
-    latest = max(status_comments, key=lambda c: str(c.get("created_at") or ""), default=None)
-    lane_rows = views.parse_lane_rows(latest.get("body") if latest else "")
-    by_lane = {row["lane"]: row for row in lane_rows}
-    for lane_name, remote in views.parse_remote_heartbeats(comments).items():
-        if lane_name not in by_lane:
-            lane_rows.append(remote)
-            by_lane[lane_name] = remote
-        elif "state" not in by_lane[lane_name] and remote.get("available"):
-            by_lane[lane_name]["available"] = True
-    return lane_rows
+    return views.merge_lane_rows(comments)
 
 
 def _newest_lane_models(prs):
@@ -1922,7 +1918,7 @@ def _lane_card(item, tickets, newest_pr_for_lane, usage_records):
     """One lane's card: its row plus the active ticket, model, quota and reason."""
     lane_name = item["lane"]
     active = next((ticket for ticket in tickets if ticket.get("lane") == lane_name
-                   and ticket.get("state") in ("running", "pr")), None)
+                   and ticket.get("state") in ("running", "pr") and ticket.get("open", True)), None)
     model_info = newest_pr_for_lane.get(lane_name)
     model_display = None
     if model_info:

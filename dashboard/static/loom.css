@@ -30,6 +30,8 @@
   --good-on-bg: var(--good);
   --bad-on-bg: var(--bad);
   --info-on-bg: var(--info);
+  --focus-ring: var(--accent);
+  --focus-ring-offset: var(--bg);
   --font-sans: 'Geist', system-ui, sans-serif;
   --font-mono: 'Geist Mono', ui-monospace, monospace;
 }
@@ -54,6 +56,8 @@
     --bad: #a32920;
     --info: #174f91;
     --future: #d4dae2;
+    --focus-ring: var(--accent);
+    --focus-ring-offset: var(--bg);
   }
 }
 
@@ -76,6 +80,8 @@
   --bad: #a32920;
   --info: #174f91;
   --future: #d4dae2;
+  --focus-ring: var(--accent);
+  --focus-ring-offset: var(--bg);
 }
 
 :root[data-theme="dark"] { color-scheme: dark; }
@@ -84,12 +90,26 @@ html, body { margin: 0; min-height: 100%; }
 body { background: var(--bg); color: var(--text-on-bg); font: 14px/1.45 var(--font-sans); -webkit-font-smoothing: antialiased; }
 a { color: inherit; text-decoration: none; }
 button { color: inherit; font: inherit; }
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+summary:focus-visible,
+[tabindex]:not([tabindex="-1"]):focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--focus-ring-offset);
+}
+.skip-link { position: fixed; top: 12px; left: 12px; z-index: 20; display: inline-flex; min-height: 44px; align-items: center; padding: 0 16px; border: 2px solid var(--focus-ring); border-radius: 8px; background: var(--surface); color: var(--text); font-weight: 600; transform: translateY(-200%); }
+.skip-link:focus, .skip-link:focus-visible { transform: translateY(0); }
 .desktop-nav { position: fixed; inset: 0 auto 0 0; z-index: 5; display: flex; width: 232px; flex-direction: column; gap: 18px; padding: 22px 14px 16px; border-right: 1px solid var(--line); background: var(--bg); }
 .brand { display: inline-flex; align-items: center; min-height: 44px; padding: 0 12px; font: 600 20px/1 var(--font-mono); letter-spacing: -.02em; }
 .desktop-nav nav, .more-sheet nav { display: grid; gap: 3px; }
 .nav-row { display: flex; min-height: 44px; align-items: center; padding: 0 12px; border-radius: 8px; color: var(--body); font-size: 14px; }
 .nav-row:hover, .nav-row[aria-current="page"] { background: var(--raised); color: var(--text); }
-.nav-row[aria-current="page"] { outline: 1px solid var(--line-strong); }
+.nav-row[aria-current="page"] { box-shadow: inset 0 0 0 1px var(--line-strong); }
+.nav-row[aria-current="page"]:focus-visible { box-shadow: inset 0 0 0 1px var(--line-strong), 0 0 0 2px var(--focus-ring-offset); }
 .tick-status { display: flex; align-items: center; gap: 7px; color: var(--muted); font: 11px var(--font-mono); }
 .desktop-nav > .tick-status { margin-top: auto; padding: 8px 12px; }
 .tick-status strong { color: var(--body); font-weight: 500; }
@@ -161,6 +181,8 @@ blockquote { margin: 12px 0; padding-left: 12px; border-left: 2px solid var(--ac
 footer { margin-top: 18px; color: var(--muted); font: 12px var(--font-mono); }
 .more-sheet .nav-row { min-height: 52px; }
 @media (max-width: 959px) {
+  html { scroll-padding-top: 64px; scroll-padding-bottom: calc(88px + env(safe-area-inset-bottom)); }
+  html:has(.ticket-segments) { scroll-padding-top: 120px; }
   .desktop-nav { display: none; }
   .mobile-topbar { position: sticky; top: 0; z-index: 6; display: flex; height: 52px; align-items: center; justify-content: space-between; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--bg); }
   .mobile-topbar .brand { min-height: 44px; padding: 0 4px; font-size: 18px; }
@@ -837,7 +859,7 @@ footer { margin-top: 18px; color: var(--muted); font: 12px var(--font-mono); }
 .fleet-ev.ev-beat { top: 18px; width: 4px; height: 8px; margin-left: -2px; background: var(--dim); }
 .fleet-ev.ev-report { background: var(--accent); }
 .fleet-miss { position: absolute; top: 19px; height: 6px; background: repeating-linear-gradient(90deg, var(--bad) 0 5px, transparent 5px 9px); cursor: pointer; }
-.fleet-ev:focus, .fleet-miss:focus { outline: 2px solid var(--accent); outline-offset: 2px; }
+.fleet-ev:focus-visible, .fleet-miss:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; box-shadow: 0 0 0 2px var(--focus-ring-offset); }
 .fleet-gist { display: none; position: fixed; left: 16px; right: 16px; bottom: 24px; z-index: 12; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--surface); color: var(--text); font: 13px/1.45 var(--font-sans); overflow-wrap: anywhere; }
 .fleet-ev:hover .fleet-gist, .fleet-ev:focus .fleet-gist, .fleet-miss:hover .fleet-gist, .fleet-miss:focus .fleet-gist { display: block; }
 .fleet-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 12px 0 8px; padding: 0; list-style: none; }

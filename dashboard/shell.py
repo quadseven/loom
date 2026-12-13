@@ -67,6 +67,7 @@ def page(title: str, active: str, body: str, *, status: str) -> str:
   <script src="/static/loom.js" defer></script>
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
   <aside class="desktop-nav" aria-label="Main navigation">
     <a class="brand" href="/">loom.</a>
     <nav>{nav}</nav>
@@ -78,7 +79,7 @@ def page(title: str, active: str, body: str, *, status: str) -> str:
     <span class="tick-status"><span class="status-dot" aria-hidden="true"></span><span>Last tick</span><strong>{status_text}</strong></span>
     <button class="theme-toggle" type="button" data-theme-toggle aria-label="Light theme (dark theme is on)">Light</button>
   </header>
-  <main class="page-content">
+  <main class="page-content" id="main-content" tabindex="-1">
     <h1 class="page-title">{title_text}</h1>
     {body}
   </main>
