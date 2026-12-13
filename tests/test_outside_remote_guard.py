@@ -35,6 +35,30 @@ class RepoOfTest(unittest.TestCase):
     def test_empty_owner_returns_none(self):
         self.assertIsNone(repo_of("https://github.com//repo"))
 
+    def test_trailing_newline_returns_none(self):
+        for url in (
+            "https://github.com/owner/repo\n",
+            "https://github.com/owner/repo.git\n",
+            "git@github.com:owner/repo\n",
+            "ssh://git@github.com/owner/repo/\n",
+        ):
+            with self.subTest(url=url):
+                self.assertIsNone(repo_of(url))
+
+    def test_empty_repo_name_dot_git_returns_none(self):
+        for url in (
+            "https://github.com/owner/.git",
+            "https://github.com/owner/.git/",
+            "git@github.com:owner/.git",
+            "ssh://git@github.com/owner/.git",
+        ):
+            with self.subTest(url=url):
+                self.assertIsNone(repo_of(url))
+
+    def test_dot_prefixed_repo_name_like_dot_github_is_allowed(self):
+        self.assertEqual(repo_of("https://github.com/owner/.github"), "owner/.github")
+        self.assertEqual(repo_of("https://github.com/owner/.github.git"), "owner/.github")
+
 
 class AllowedTest(unittest.TestCase):
     def test_allowed_when_repo_matches_one_of_two(self):
@@ -45,5 +69,9 @@ class AllowedTest(unittest.TestCase):
 
     def test_not_allowed_when_url_is_invalid(self):
         self.assertFalse(allowed("https://example.com/owner/repo", ["owner/repo"]))
+
+    def test_not_allowed_with_trailing_newline_or_empty_dot_git(self):
+        self.assertFalse(allowed("https://github.com/owner/repo\n", ["owner/repo"]))
+        self.assertFalse(allowed("https://github.com/owner/.git", ["owner/.git"]))
 
 

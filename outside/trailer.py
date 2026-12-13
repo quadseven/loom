@@ -14,7 +14,7 @@ import re
 
 _AGENT_RE = re.compile(r"^[^\s/]+/[^\s/]+$")
 _TASK_RE = re.compile(r"^(TASK-\d{6}|none)$")
-_SIGNOFF_RE = re.compile(r"^[^<>]+ <[^<>\s@]+@[^<>\s@]+>$")
+_SIGNOFF_RE = re.compile(r"^[^<>\s](?:[^<>]*[^<>\s])? <[^<>\s@]+@[^<>\s@]+>$")
 
 _AGENT_KEY = "Agent: "
 _TASK_KEY = "Task: "

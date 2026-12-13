@@ -22,7 +22,7 @@ import re
 
 _REMOTE_RE = re.compile(
     r"^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
-    r"([^/]+?)/([^/]+?)(?:\.git)?/?$"
+    r"([^/\s]+?)/(?!\.git(?:/|\Z))([^/\s]+?)(?:\.git)?/?\Z"
 )
 
 
