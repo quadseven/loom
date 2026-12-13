@@ -46,3 +46,4 @@ class AllowedTest(unittest.TestCase):
     def test_not_allowed_when_url_is_invalid(self):
         self.assertFalse(allowed("https://example.com/owner/repo", ["owner/repo"]))
 
+
