@@ -13,6 +13,7 @@ look at; the shape of the citation is checked either way.
 """
 from __future__ import annotations
 
+import ast
 import re
 import subprocess
 import sys
@@ -37,6 +38,59 @@ PATH = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+$")
 LABEL = re.compile(r"^(?:loom|class):[a-z0-9:_-]+$")
 TICKET = re.compile(r"#([0-9]+)\b")
 LINK_TARGET = re.compile(r"\]\([^)]*\)")
+BUS_MOD_CITE = re.compile(r"`(bus/[A-Za-z0-9_]+\.py)`\s*(?:[-:]\s*(.+)|\((`[^`\n]+`[^)\n]*)\))")
+SYMBOL_NAME = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?"
+LEADING_SYMBOLS = re.compile(
+    rf"^`({SYMBOL_NAME})`"
+    rf"(?:\s*(?:,\s*and\s+|,\s*|\s+and\s+|/\s*)`({SYMBOL_NAME})`)*"
+)
+SYMBOL_SPAN = re.compile(rf"`({SYMBOL_NAME})`")
+
+
+def _assigned_names(node: ast.AST) -> set[str]:
+    if isinstance(node, ast.Assign):
+        return {t.id for t in node.targets if isinstance(t, ast.Name)}
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        return {node.target.id}
+    return set()
+
+
+def _module_symbols(path: Path) -> set[str]:
+    """Top-level functions, classes, Class.member names, constants, and re-exports."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    symbols: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            symbols.add(node.name)
+        elif isinstance(node, ast.ClassDef):
+            symbols.add(node.name)
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    symbols.add(f"{node.name}.{item.name}")
+                else:
+                    symbols.update(f"{node.name}.{name}" for name in _assigned_names(item))
+        elif isinstance(node, ast.ImportFrom):
+            symbols.update(alias.asname or alias.name for alias in node.names)
+        else:
+            symbols.update(_assigned_names(node))
+    return symbols
+
+
+def _stage_module_symbols(lines: list[str]) -> list[tuple[str, str]]:
+    """Extract (bus/<mod>.py, symbol) citations from ## Stages lines."""
+    cited: list[tuple[str, str]] = []
+    for line in lines:
+        match = BUS_MOD_CITE.search(line)
+        if not match:
+            continue
+        mod_path = match.group(1)
+        rest = (match.group(2) or match.group(3) or "").strip()
+        lead = LEADING_SYMBOLS.match(rest)
+        if not lead:
+            continue
+        for symbol in SYMBOL_SPAN.findall(lead.group(0)):
+            cited.append((mod_path, symbol))
+    return cited
 
 
 class SdlcDoc(unittest.TestCase):
@@ -92,6 +146,42 @@ class SdlcDoc(unittest.TestCase):
         self.assertTrue(named, "docs/SDLC.md names no module")
         for span in named:
             self.assertTrue((ROOT / span).exists(), "%s does not exist" % span)
+
+    def test_every_cited_stage_symbol_exists_in_its_bus_module(self):
+        cited = _stage_module_symbols(self.section("Stages"))
+        self.assertTrue(cited, "docs/SDLC.md cites no bus/*.py symbols in ## Stages")
+        cache: dict[str, set[str]] = {}
+        for mod_path, symbol in cited:
+            if mod_path not in cache:
+                cache[mod_path] = _module_symbols(ROOT / mod_path)
+            self.assertIn(
+                symbol,
+                cache[mod_path],
+                "%s cites %r which does not exist in %s" % (DOC.name, symbol, mod_path),
+            )
+
+    def test_stage_symbol_parser_extracts_citations_and_ignores_prose(self):
+        lines = [
+            "- `bus/brain.py` - `brief` function handles brief creation",
+            "- `bus/brain.py` - `verify_due`, `audit_proof`, and `close` close tickets",
+            "- `bus/station.py` - `Station.ship_deployed` and `Station.ship_workflows` ship",
+            "- `bus/brain.py` (`pr`) stale parenthetical citation",
+            "- `bus/handoff.py` - logs `merge` stage handoff",
+            "- `bus/station.py` - polls for `loom:briefed` tickets",
+        ]
+        self.assertEqual(
+            _stage_module_symbols(lines),
+            [
+                ("bus/brain.py", "brief"),
+                ("bus/brain.py", "verify_due"),
+                ("bus/brain.py", "audit_proof"),
+                ("bus/brain.py", "close"),
+                ("bus/station.py", "Station.ship_deployed"),
+                ("bus/station.py", "Station.ship_workflows"),
+                ("bus/brain.py", "pr"),
+            ],
+        )
+        self.assertNotIn("pr", _module_symbols(ROOT / "bus" / "brain.py"))
 
     def test_every_backticked_label_is_defined(self):
         named = [span for span in self.spans() if LABEL.match(span)]
