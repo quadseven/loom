@@ -892,7 +892,7 @@ class GitHub:
         if repo not in self._repo_private_cache:
             try:
                 data = self.rest("GET", "/repos/%s" % repo, ok=(403, 404)).data
-            except GitHubOutage:
+            except RateLimited:
                 raise
             except GitHubError:
                 data = None
@@ -1063,7 +1063,7 @@ class GitHub:
             data = self.rest("POST", "/graphql",
                              {"query": lookup, "variables": {"id": thread_id}}).data
             repo = data["data"]["node"]["pullRequest"]["repository"]["nameWithOwner"]
-        except GitHubOutage:
+        except RateLimited:
             raise
         except (GitHubError, KeyError, TypeError) as err:
             raise GitHubError(
@@ -1128,6 +1128,8 @@ class GitHub:
             issue_path = "/repos/%s/issues/%s" % found.groups()
             issue = (read(issue_path) if read is not None
                      else self._rest("GET", issue_path)).data
+        except RateLimited:
+            raise
         except GitHubError as err:
             if err.status == 404:
                 return items  # the issue is gone or moved: no section to read
@@ -1227,6 +1229,8 @@ class GitHub:
             self.graphql("mutation($id: ID!) { updateSubscription(input: "
                          "{subscribableId: $id, state: UNSUBSCRIBED}) "
                          "{ subscribable { viewerSubscription } } }", {"id": node})
+        except RateLimited:
+            raise
         except (GitHubError, ValueError, TypeError, AttributeError) as err:
             self.unsubscribe_failures.append("%s: %s" % (path, err))
 
@@ -1293,7 +1297,7 @@ class GitHub:
             return None
         try:
             return self._rest("GET", "/repos/%s/issues/%d" % (found.repo, found.number)).data
-        except GitHubOutage:
+        except RateLimited:
             raise
         except Exception:  # noqa: BLE001 - any failed read holds the action
             return None
@@ -1361,7 +1365,7 @@ class GitHub:
         if self.app is not None:
             try:
                 login = self.app_login()
-            except GitHubOutage:
+            except RateLimited:
                 raise
             except GitHubError:
                 login = None
@@ -1424,6 +1428,8 @@ class GitHub:
         try:
             status, raw_headers, raw = self._transport_with_retry(
                 method, url, headers, payload, track_rate=track_rate)
+        except RateLimited:
+            raise
         except GitHubError as err:
             if (self.outage_aware and err.status == 0
                     and not isinstance(err, (RateLimited, ShadowHeld))):
@@ -1478,6 +1484,8 @@ class GitHub:
                     self.requests += 1
             try:
                 status, raw_headers, raw = self.transport(method, url, headers, payload)
+            except RateLimited:
+                raise
             except GitHubError as err:
                 if err.status != 0 or attempt == len(delays):
                     raise

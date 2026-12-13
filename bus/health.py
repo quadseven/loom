@@ -66,7 +66,7 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import quote, urlsplit
 
 from . import brain, closing, criteria_gate, naming, notify, proof, shadow, text, tickets
-from .github import GitHub, GitHubError, _OPENER
+from .github import GitHub, GitHubError, RateLimited, _OPENER
 
 EVERY = 900
 PER_PASS = 3
@@ -212,6 +212,8 @@ def _merged_prs_for_ticket(gh: GitHub, repo: str, ticket_number: int,
     for _ in range(max_pages):
         try:
             resp = gh.rest("GET", url)
+        except RateLimited:
+            raise
         except (GitHubError, ValueError, TypeError, AttributeError, IndexError):
             # If the API call fails (e.g., in tests with FakeGitHub), return what we have
             break
@@ -263,6 +265,8 @@ def _carries(gh: GitHub, repo: str, commit: str, revision: str) -> bool:
         return _COMPARES[key]
     try:
         resp = gh.rest("GET", "/repos/%s/compare/%s...%s" % (repo, commit, revision))
+    except RateLimited:
+        raise
     except (GitHubError, ValueError, TypeError, AttributeError):
         return False
     if resp.status == 404:
@@ -281,6 +285,8 @@ def _deploy_runs(gh: GitHub, repo: str, workflow: str, branch: str) -> List[Dict
     url = SHIP_RUNS_URL % (repo, workflow, quote(branch, safe=""))
     try:
         resp = gh.rest("GET", url)
+    except RateLimited:
+        raise
     except (GitHubError, ValueError, TypeError, AttributeError):
         return []
     if resp.status == 404:
@@ -330,6 +336,8 @@ def _default_branch(gh: GitHub, repo: str) -> Optional[str]:
     """Get the repo's default branch."""
     try:
         resp = gh.rest("GET", "/repos/%s" % repo)
+    except RateLimited:
+        raise
     except (GitHubError, ValueError, TypeError, AttributeError):
         return None
     if resp.status == 404 or not isinstance(resp.data, dict):
@@ -377,6 +385,8 @@ def _get_deployment_status(gh: GitHub, repo: str, pr: Dict[str, Any],
             # For now, check all workflows in the repo
             try:
                 workflows_resp = gh.rest("GET", "/repos/%s/actions/workflows" % repo)
+            except RateLimited:
+                raise
             except (GitHubError, ValueError, TypeError, AttributeError):
                 workflows_resp = None
             if workflows_resp and workflows_resp.status != 404 and isinstance(workflows_resp.data, dict):
@@ -402,6 +412,8 @@ def _get_deployment_status(gh: GitHub, repo: str, pr: Dict[str, Any],
         # Get merged pin PRs in deployment repo
         try:
             pins_resp = gh.rest("GET", "/repos/%s/pulls?state=closed&sort=updated&direction=desc&per_page=100" % deploy_repo)
+        except RateLimited:
+            raise
         except (GitHubError, ValueError, TypeError, AttributeError):
             continue
         if pins_resp.status == 404 or not isinstance(pins_resp.data, list):
@@ -412,6 +424,8 @@ def _get_deployment_status(gh: GitHub, repo: str, pr: Dict[str, Any],
             # Check pin PR files for published-from comment
             try:
                 files_resp = gh.rest("GET", "/repos/%s/pulls/%d/files" % (deploy_repo, int(pin["number"])))
+            except RateLimited:
+                raise
             except (GitHubError, ValueError, TypeError, AttributeError):
                 continue
             if files_resp.status == 404 or not isinstance(files_resp.data, list):
@@ -432,6 +446,8 @@ def _get_deployment_status(gh: GitHub, repo: str, pr: Dict[str, Any],
                                 # Check if this commit carries our merge commit
                                 try:
                                     commit_resp = gh.rest("GET", "/repos/%s/commits/%s" % (repo, short_sha))
+                                except RateLimited:
+                                    raise
                                 except (GitHubError, ValueError, TypeError, AttributeError):
                                     continue
                                 if commit_resp.status not in (404, 422) and isinstance(commit_resp.data, dict):
@@ -1043,6 +1059,8 @@ class Intake:
             try:
                 self._source(source, looked.setdefault(source.key, {}),
                              keys.setdefault(source.key, {}))
+            except RateLimited:
+                raise
             except (GitHubError, OSError) as err:
                 self.say("health %s failed: %s" % (source.key, err))
         self.state["last"] = self.now
@@ -1205,6 +1223,8 @@ class Intake:
             try:
                 self.gh.rest("PATCH", "/repos/%s/issues/comments/%s" % (repo, note_id),
                              {"body": body})
+            except RateLimited:
+                raise
             except GitHubError as err:
                 if err.status not in (404, 410):
                     raise

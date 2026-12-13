@@ -3352,6 +3352,8 @@ class Station:
             return False
         try:
             resp = self.gh.rest("GET", "/repos/%s/compare/%s...%s" % (repo, base, branch), ok=(404,))
+        except RateLimited:
+            raise
         except GitHubError as err:
             _say("could not compare %s with %s in %s: %s" % (branch, base, repo, err))
             return False
@@ -4771,8 +4773,7 @@ class Station:
             _say("shipped wait stamp carried over to the next pass: %s" % err)
             return
         except RateLimited:
-            _say("shipped wait stamp waits for the GitHub rate-limit reset")
-            return
+            raise
         except (GitHubError, OSError, TypeError, ValueError) as err:
             _say("could not refresh shipped wait stamp: %s" % err)
             return
@@ -5197,6 +5198,8 @@ class Station:
         request = review_sweep_mod.review_request(lane, sha, summary, blocking, notes)
         try:
             self._send_sweep_review(gh, repo, number, request)
+        except RateLimited:
+            raise
         except GitHubError as err:
             _say("review sweep: %s could not post its review on %s#%d: %s"
                  % (slug, repo, number, err))
@@ -5215,6 +5218,8 @@ class Station:
             gh.rest("POST", path, request)
         except ShadowHeld:
             notify.post(gh, repo, number, request["body"], notify.RECORD)
+        except RateLimited:
+            raise
         except GitHubError as err:
             if err.status != 422 or "comments" not in request:
                 raise
@@ -6487,6 +6492,8 @@ class Station:
         """Read an external PR, ignoring only a timeline reference that is gone."""
         try:
             result = self.gh.rest("GET", "/repos/%s/pulls/%d" % (repo, number)).data
+        except RateLimited:
+            raise
         except GitHubError as err:
             if err.status == 404:
                 return None
@@ -6759,6 +6766,8 @@ class Station:
         if found is None and not exempt:
             try:
                 found = brief_check.area_verdict(issue, self._area_labels(repo))
+            except RateLimited:
+                raise
             except GitHubError as err:
                 _say("%s#%d waits: the area check could not read the repo's labels (%s)"
                      % (repo, number, err))
@@ -6800,6 +6809,8 @@ class Station:
         try:
             self.gh.rest("PUT", "/repos/%s/issues/%d/labels" % (repo, number),
                          {"labels": labels})
+        except RateLimited:
+            raise
         except GitHubError as err:
             _say("%s#%d: moving it to merged failed (%s); the hold runs"
                  % (repo, number, err))
@@ -6820,6 +6831,8 @@ class Station:
         try:
             self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
                          {"labels": ["blocked"]})
+        except RateLimited:
+            raise
         except GitHubError as err:
             _say("%s#%d waits: recording its non-person blocked label failed (%s)"
                  % (repo, number, err))
@@ -7688,6 +7701,8 @@ class Station:
             self.note_stale_shipped()
         except TargetReached as err:
             _say("note_stale_shipped carried over to the next pass: %s" % err)
+        except RateLimited:
+            raise
         except (GitHubError, OSError, ValueError) as err:
             _say("note_stale_shipped failed: %s" % err)
 
@@ -7722,6 +7737,8 @@ class Station:
                 _say("step check_invariants ran (overdue by %ds)" % waited)
                 self.check_invariants()
         except TargetReached:
+            raise
+        except RateLimited:
             raise
         except (GitHubError, OSError, ValueError) as err:
             _say("check_invariants (overdue) failed: %s" % err)
@@ -8542,6 +8559,8 @@ class Station:
                     continue
                 seen: List[Dict[str, Any]] = []
                 latest = self._merged_pulls(repo, merged, seen)
+            except RateLimited:
+                raise
             except GitHubError as err:
                 _say("could not ship merged tickets of %s: %s" % (repo, err))
                 continue
@@ -8568,6 +8587,8 @@ class Station:
                 continue
             try:
                 self._ship_workflow(repo, workflow)
+            except RateLimited:
+                raise
             except GitHubError as err:
                 _say("could not ship %s on workflow %s: %s" % (repo, workflow, err))
 
@@ -9857,7 +9878,7 @@ class Station:
             done = flake.rerun_once(self.gh, repo, runs, flaky)
             if not done:
                 return False
-        except GitHubOutage:
+        except RateLimited:
             raise
         except GitHubError as err:
             self._cannot_re_run(repo, err)
@@ -9977,7 +9998,7 @@ class Station:
                     break
                 entries = entries + more
                 page += 1
-        except GitHubOutage:
+        except RateLimited:
             raise
         except (GitHubError, ValueError, TypeError, AssertionError) as err:
             _say("weakened-test pre-check: could not read %s#%d files (%s)"
@@ -10043,14 +10064,14 @@ class Station:
             goal = brain._goal_home_for_ticket(self.gh, repo, issue)
             if isinstance(goal, dict):
                 trunk = str(brain.goal_trunk(goal) or "")
-        except GitHubOutage:
+        except RateLimited:
             raise
         except (GitHubError, ValueError, TypeError):
             trunk = ""
         if not trunk:
             try:
                 trunk = self._default_branch(repo)
-            except GitHubOutage:
+            except RateLimited:
                 raise
             except (GitHubError, ValueError, TypeError):
                 trunk = ""
@@ -10063,7 +10084,7 @@ class Station:
         evidence. A GitHub outage pauses evaluation."""
         try:
             listing = self.gh.rest("GET", "/repos/%s/contents/.github/workflows" % repo).data
-        except GitHubOutage:
+        except RateLimited:
             raise
         except (GitHubError, ValueError, TypeError, AssertionError):
             return False
@@ -10077,7 +10098,7 @@ class Station:
                 continue
             try:
                 workflow = self._contents_text(repo, path)
-            except GitHubOutage:
+            except RateLimited:
                 raise
             except (GitHubError, ValueError, TypeError, AssertionError):
                 continue
@@ -10092,7 +10113,7 @@ class Station:
         try:
             data = self.gh.rest("GET", "/repos/%s/commits/%s/check-runs?per_page=100"
                                 % (repo, sha)).data or {}
-        except GitHubOutage:
+        except RateLimited:
             raise
         except (GitHubError, ValueError, TypeError, AssertionError):
             return False
@@ -10365,6 +10386,8 @@ class Station:
                 rows = base_flake_tracker.read_events(path)
                 grouped.setdefault(repo, []).extend(dict(row, lane=lane) for row in rows
                                                     if isinstance(row, dict))
+            except RateLimited:
+                raise
             except (OSError, GitHubError) as err:
                 _say("could not read base flakes for %s: %s" % (name, err))
         for repo, rows in grouped.items():
@@ -11064,6 +11087,8 @@ class Station:
         so the round is briefed as before and the runner's own check stands."""
         try:
             data = self.gh.rest("GET", "/repos/%s/pulls/%d" % (repo, pr)).data
+        except RateLimited:
+            raise
         except GitHubError:
             return False
         return isinstance(data, dict) and bool(data.get("merged_at"))
@@ -11296,7 +11321,7 @@ class Station:
                     self._nothing_to_fix(repo, int(number), step["fix"], lane, name, brief)
                 else:
                     self._settle_no_change(repo, int(number), lane, name, brief)
-            except GitHubOutage:
+            except RateLimited:
                 self._restore_no_change_retry_stamp(ticket, run, previous_stamp)
                 raise
             except (GitHubError, OSError, StateError) as err:
@@ -11570,6 +11595,8 @@ class Station:
         for number, title in cited:
             try:
                 pr = self.gh.rest("GET", "/repos/%s/pulls/%d" % (repo, number)).data
+            except RateLimited:
+                raise
             except GitHubError:
                 continue
             if (isinstance(pr, dict) and pr.get("merged_at") and pr.get("merge_commit_sha")
@@ -12064,6 +12091,8 @@ class Station:
             try:
                 found = self.gh.rest("GET", "/repos/%s/issues?state=open&labels=loom:running,lane:%s"
                                      % (repo, lane)).data
+            except RateLimited:
+                raise
             except GitHubError as err:
                 why = unreadable(err)
                 if why is None:
@@ -12457,6 +12486,8 @@ class Station:
             return None
         try:
             resp = self.gh.rest("GET", "/repos/%s/issues/%d" % (repo, number), ok=(404,))
+        except RateLimited:
+            raise
         except GitHubError:
             return issue
         live = resp.data
@@ -15035,6 +15066,8 @@ class Station:
                     break
                 try:
                     found = self._paginate("/repos/%s/issues?labels=loom:ticket&state=open&per_page=100" % repo)
+                except RateLimited:
+                    raise
                 except GitHubError as err:
                     _say("could not read the tickets of %s: %s" % (repo, err))
                     continue
@@ -15742,6 +15775,8 @@ class Station:
         login = getattr(self.gh, "app_login", None)
         try:
             named = login() if callable(login) else None
+        except RateLimited:
+            raise
         except GitHubError:
             named = None
         if isinstance(named, str) and named:
@@ -18828,6 +18863,8 @@ class Station:
         repos = [r for r in self.s.repos if tickets.REPO_RE.fullmatch(r)]
         try:
             failed = audit.held(self.gh, self._verify_repos(), self.s.authors, self.now)
+        except RateLimited:
+            raise
         except GitHubError as err:
             _say("scorecard: the failed proof audits could not be read: %s" % err)
             failed = {}
@@ -19721,6 +19758,8 @@ class Station:
                 self.gh.rest("DELETE", "/repos/%s/issues/%d/labels/needs:human" % (repo, number))
                 _write_json(ask_state_path, {})
                 _say("disk guard: closed needs:human ask on %s#%d" % (repo, number))
+            except RateLimited:
+                raise
             except (GitHubError, OSError) as err:
                 _say("disk guard: failed to close ask: %s" % err)
 
@@ -20579,7 +20618,7 @@ class Station:
             except (GitHubError, OSError) as err:
                 _say("watch_logs failed: %s" % err)
             self._refresh_shipped_priority_stamp()
-        except GitHubOutage:
+        except RateLimited:
             paused = True
             raise
         finally:
@@ -20656,13 +20695,17 @@ class Station:
                 local()
             except OSError as err:
                 _say("%s failed: %s" % (local.__name__, err))
-        if ask_about_disk:
-            try:
-                self._check_disk_guard_ask()
-            except (GitHubError, OSError) as err:
-                _say("disk guard ask failed: %s" % err)
-        # Lane meters and heartbeats can advance during a long pass.
-        self._tend_usage(now=time.time())
+        try:
+            if ask_about_disk:
+                try:
+                    self._check_disk_guard_ask()
+                except RateLimited:
+                    raise
+                except (GitHubError, OSError) as err:
+                    _say("disk guard ask failed: %s" % err)
+        finally:
+            # Lane meters and heartbeats can advance during a long pass.
+            self._tend_usage(now=time.time())
 
     def _tend_usage(self, *, now: Optional[float] = None) -> None:
         now = self.now if now is None else now
@@ -20965,7 +21008,10 @@ def _locked_pass(settings: Settings, state: str, gh: Optional[GitHub],
         paused = True
         outcome["github_outage"] = True
         _say("GitHub outage: %s; the pass paused, nothing parked or failed" % err)
-    except (RateLimited, TargetReached) as err:
+    except RateLimited as err:
+        paused = True
+        _say("%s; the pass stopped there" % err)
+    except TargetReached as err:
         _say("%s; the pass stopped there" % err)
     except (StateError, station_lease.LeaseLost) as err:
         _say("stopping: %s" % err)
@@ -20976,10 +21022,12 @@ def _locked_pass(settings: Settings, state: str, gh: Optional[GitHub],
                 st.end_pass()
             finally:
                 # Renew after a slow pass even when local cleanup fails.
-                # An outage ends GitHub work for this pass.
+                # An outage or rate limit ends GitHub work for this pass.
                 if beat is not None and not paused:
                     try:
                         beat.renew()
                     except GitHubOutage as err:
                         _say("GitHub outage: %s; could not renew the station beat" % err)
+                    except RateLimited as err:
+                        _say("GitHub rate limited: %s; could not renew the station beat" % err)
     return 0

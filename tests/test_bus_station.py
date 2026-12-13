@@ -5538,6 +5538,17 @@ class PassBudgetTest(Base):
         self.assertIn("step roll_source_pins skipped after repeated carry-over", err.getvalue())
 
     def test_a_note_pass_that_fails_does_not_stop_the_step_loop(self):
+        def broken(_station):
+            raise GitHubError("GET /repos/x/issues -> 404", 404, "")
+
+        later = mock.Mock(__name__="release_factory_held")
+        self.seed_rotation(0)
+        with mock.patch.object(station.Station, "note_stale_shipped", broken), \
+                mock.patch.object(station.Station, "release_factory_held", later):
+            self.run_pass()
+        later.assert_called_once()
+
+    def test_a_note_pass_that_hits_rate_limit_stops_the_step_loop(self):
         def limited(_station):
             raise RateLimited("GET /repos/x/issues -> 403", 403, "", 0)
 
@@ -5546,7 +5557,7 @@ class PassBudgetTest(Base):
         with mock.patch.object(station.Station, "note_stale_shipped", limited), \
                 mock.patch.object(station.Station, "release_factory_held", later):
             self.run_pass()
-        later.assert_called_once()
+        later.assert_not_called()
 
     def test_a_step_that_crashes_keeps_its_place_in_the_rotation(self):
         self.seed_rotation(0)

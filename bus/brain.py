@@ -6538,6 +6538,8 @@ def _refuse_merge_constraints(gh: GitHub, repo: str, number: int,
         return
     try:
         home, results = _goal_rule_results(gh, repo, number, association[0], ticket_issue)
+    except RateLimited:
+        raise
     except GitHubError as exc:
         raise ValueError("goal home unreadable for ticket %s#%d: %s; merge refused "
                          "until its merge constraints can be checked"
@@ -6615,6 +6617,8 @@ def _risk_tier(gh: GitHub, repo: str, number: int, pr: Dict[str, Any],
     Raises ValueError when its changed files cannot be read."""
     try:
         entries = operator_hold.pull_files(gh, repo, number)
+    except RateLimited:
+        raise
     except GitHubError as err:
         # No file list, no tier: the gate fails closed.
         raise ValueError("held: the changed files could not be read to set the risk tier "
