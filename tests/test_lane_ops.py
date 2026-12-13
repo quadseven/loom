@@ -110,20 +110,48 @@ class PreRunOpsTest(unittest.TestCase):
 
     def test_pre_run_api_meter_reads_key_from_stdin_and_meter_error_is_non_fatal(self):
         meter_out = self.loom_home / "state" / "usage" / "openrouter.meter.json"
+        stderr = io.StringIO()
         with patch.dict(os.environ, {"LOOM_HOME": str(self.loom_home)}), \
-             patch("bus.meter.read", side_effect=RuntimeError("network down")) as fake_read:
+             patch("sys.stderr", stderr), \
+             patch("bus.meter.read", side_effect=lane_ops.meter.MeterError("network down")) as fake_read:
             rc = lane_ops.run_pre_run(
                 "openrouter", True, "", meter_mode="api",
                 meter_lane="openrouter", meter_out=str(meter_out),
-                stdin=io.StringIO("sk-test-secret\nacc-123\n"),
+                stdin=io.StringIO("test-key\nacc-123\n"),
                 now=1794000000.0,
             )
         self.assertEqual(rc, 0)
         fake_read.assert_called_once()
-        self.assertEqual(fake_read.call_args[0][1], "sk-test-secret")
+        self.assertEqual(fake_read.call_args[0][1], "test-key")
         self.assertEqual(fake_read.call_args[0][2], "acc-123")
+        self.assertNotIn("test-key", stderr.getvalue())
         beat = json.loads((self.loom_home / "state" / "usage" / "openrouter.json").read_text())
         self.assertTrue(beat["available"])
+
+    def test_pre_run_rejects_malformed_or_invalid_models_before_writing_heartbeat(self):
+        bad_inputs = [
+            '"broken":',
+            '"bad model key": 1795000000',
+            '"gpt-5": "not-an-epoch"',
+            '"gpt-5": true',
+            '"gpt-5": -1',
+        ]
+        beat_path = self.loom_home / "state" / "usage" / "codex.json"
+        with patch.dict(os.environ, {"LOOM_HOME": str(self.loom_home)}):
+            for bad in bad_inputs:
+                with self.subTest(models=bad):
+                    rc = lane_ops.run_pre_run("codex", True, "", models=bad)
+                    self.assertEqual(rc, 2)
+                    self.assertFalse(beat_path.exists())
+
+    def test_pre_run_accepts_valid_limited_models_json(self):
+        with patch.dict(os.environ, {"LOOM_HOME": str(self.loom_home)}):
+            rc = lane_ops.run_pre_run(
+                "codex", True, "", models='"gpt-5": 1795000000', now=1794000000.0,
+            )
+        self.assertEqual(rc, 0)
+        beat = json.loads((self.loom_home / "state" / "usage" / "codex.json").read_text())
+        self.assertEqual(beat["limited_models"], {"gpt-5": 1795000000})
 
 
 class PublishOpsTest(unittest.TestCase):
@@ -159,7 +187,9 @@ class PublishOpsTest(unittest.TestCase):
         ]
 
     def test_publish_happy_path_composes_signs_and_probes_live_cluster(self):
-        tree, base_sha = _make_repo(self.root)
+        # Under bus/change_class.py's documented rule, a diff touching only
+        # docs/ or *.md classifies as "docs".
+        tree, base_sha = _make_repo(self.root, "docs/guide.md", "updated\n")
         other_ref = "%s/%s#%d" % ("other", "repo", 9)
         self.brief.write_text(BRIEF_TEXT.replace(
             "The thing is broken for every user.",

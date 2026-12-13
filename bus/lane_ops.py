@@ -41,6 +41,7 @@ OPERATOR_SECTION = "Operator steps before merge"
 BUGS_SECTION = "Bugs discovered"
 SENSITIVE_FILE = ".loom/sensitive-paths"
 ISSUE_REF_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#[0-9]+$")
+MODEL_KEY_RE = re.compile(r"^[A-Za-z0-9._:][A-Za-z0-9._:/@-]*$")
 VALID_CLASSES = frozenset(("sensitive", "logic", "tests", "docs"))
 
 # Dedicated exit code when live acceptance criteria verification fails closed.
@@ -115,6 +116,23 @@ def _summary_change_lines(summary_text: str) -> str:
     return "\n".join(lines)
 
 
+def _parse_limited_models(models: str) -> Dict[str, int]:
+    """Parse and validate the limited-models JSON fragment from the runner."""
+    if not models.strip():
+        return {}
+    parsed = json.loads("{" + models + "}")
+    if not isinstance(parsed, dict):
+        raise ValueError("limited_models must be a JSON object")
+    validated: Dict[str, int] = {}
+    for key, val in parsed.items():
+        if not isinstance(key, str) or not MODEL_KEY_RE.fullmatch(key):
+            raise ValueError("invalid model key in limited_models")
+        if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+            raise ValueError("invalid retry epoch in limited_models")
+        validated[key] = val
+    return validated
+
+
 def run_pre_run(slot: str, available: bool, reason: str, retry: str = "",
                 models: str = "", from_limit_file: str = "",
                 meter_mode: str = "skip", codex_sessions: str = "",
@@ -126,13 +144,18 @@ def run_pre_run(slot: str, available: bool, reason: str, retry: str = "",
     if not home:
         print("lane_ops pre-run: LOOM_HOME is not set", file=sys.stderr)
         return 2
+    try:
+        limited_models = _parse_limited_models(models)
+    except (json.JSONDecodeError, ValueError) as exc:
+        print("lane_ops pre-run: invalid --models (%s)" % type(exc).__name__, file=sys.stderr)
+        return 2
     ts = time.time() if now is None else now
     beat: Dict[str, object] = {
         "lane": slot,
         "at": int(ts),
         "available": available,
         "reason": reason,
-        "limited_models": json.loads("{" + models + "}"),
+        "limited_models": limited_models,
     }
     if retry.isascii() and retry.isdigit():
         beat["retry_at"] = int(retry)
@@ -163,8 +186,10 @@ def _run_pre_run_meter(mode: str, codex_sessions: str, meter_lane: str,
             account = lines[1].strip() if len(lines) > 1 else ""
             url = meter_url or None
             meter.write(meter_out, meter.read(meter_lane, key, account, now, dict(os.environ), url))
-    except Exception as exc:  # meter reads are best-effort, never fatal to the lane pass
-        print("lane_ops pre-run: meter read failed (%s): %s" % (type(exc).__name__, exc),
+    except (meter.MeterError, OSError, ValueError) as exc:
+        # Meter reads are best-effort and never block the lane pass; log only
+        # the exception type so no provider text or credential can reach stderr.
+        print("lane_ops pre-run: meter read failed (%s)" % type(exc).__name__,
               file=sys.stderr)
 
 
