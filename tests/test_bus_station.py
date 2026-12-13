@@ -11214,8 +11214,8 @@ class LockAndCliTest(Base):
                     os.environ[k] = v
 
 
-NOON = time.mktime((2030, 5, 5, 12, 0, 0, 0, 0, -1))
-EARLY = time.mktime((2030, 5, 5, 7, 0, 0, 0, 0, -1))
+NOON = calendar.timegm((2030, 5, 5, 12, 0, 0, 0, 0, 0))
+EARLY = calendar.timegm((2030, 5, 5, 7, 0, 0, 0, 0, 0))
 URL = "https://discord.example.com/api/webhooks/SECRET"
 
 
@@ -11585,6 +11585,9 @@ class AsksTest(Base):
             patch = mock.patch.object(ask_block, "STALE_SECONDS", 10 ** 9)
             patch.start()
             self.addCleanup(patch.stop)
+        tz_patch = mock.patch.object(station.time, "localtime", time.gmtime)
+        tz_patch.start()
+        self.addCleanup(tz_patch.stop)
 
     def go(self, now=NOON, urgency_client=None):
         def post(url, payload):
@@ -12234,8 +12237,11 @@ class ReportDigestTest(Base):
         self.settings.report_digest = ((10, 0), (21, 0))
         self.settings.authors = list(AUTHORS)
         self.sent = []
-        # A day and its neighbours with no clock change: at() counts 24 hour days.
-        self.base = time.mktime((2030, 5, 7, 0, 0, 0, 0, 0, -1))
+        # UTC day start so at() counts exact 24-hour days regardless of host TZ.
+        self.base = calendar.timegm((2030, 5, 7, 0, 0, 0, 0, 0, 0))
+        tz_patch = mock.patch.object(station.time, "localtime", time.gmtime)
+        tz_patch.start()
+        self.addCleanup(tz_patch.stop)
 
     def at(self, hour, minute=0, days=0):
         gh = GitHub("token", transport=self.fake)
@@ -14678,8 +14684,8 @@ class CloseDoneTest(Base):
         log_path = os.path.join(log_dir, "evidence.log")
         with open(log_path, "w") as f:
             f.write("")
-        # Set the modification time to 2026-04-01
-        log_timestamp = time.mktime(time.struct_time((2026, 4, 1, 0, 0, 0, 0, 0, -1)))
+        # Set the modification time to 2026-04-01 UTC
+        log_timestamp = calendar.timegm((2026, 4, 1, 0, 0, 0, 0, 0, 0))
         os.utime(log_path, (log_timestamp, log_timestamp))
         # Update settings to use this log file
         self.settings.evidence_cmds = {REPO: log_path}
@@ -14711,8 +14717,8 @@ class CloseDoneTest(Base):
         log_path = os.path.join(log_dir, "evidence.log")
         with open(log_path, "w") as f:
             f.write("")
-        # Set the modification time to 2026-02-15 (inside the window)
-        log_timestamp = time.mktime(time.struct_time((2026, 2, 15, 0, 0, 0, 0, 0, -1)))
+        # Set the modification time to 2026-02-15 UTC (inside the window)
+        log_timestamp = calendar.timegm((2026, 2, 15, 0, 0, 0, 0, 0, 0))
         os.utime(log_path, (log_timestamp, log_timestamp))
         # Update settings to use this log file
         self.settings.evidence_cmds = {REPO: log_path}
@@ -14738,7 +14744,7 @@ class CloseDoneTest(Base):
         log_path = os.path.join(log_dir, "evidence.log")
         with open(log_path, "w") as f:
             f.write("")
-        stamp = time.mktime(time.struct_time((2026, 4, 1, 0, 0, 0, 0, 0, -1)))
+        stamp = calendar.timegm((2026, 4, 1, 0, 0, 0, 0, 0, 0))
         os.utime(log_path, (stamp, stamp))
         self.settings.evidence_cmds = {REPO: log_path}
         open_window = SHIPPED_BODY.replace(
@@ -14758,8 +14764,8 @@ class CloseDoneTest(Base):
         log_path = os.path.join(log_dir, "evidence.log")
         with open(log_path, "w") as f:
             f.write("")
-        # Set the modification time to 2026-04-01
-        log_timestamp = time.mktime(time.struct_time((2026, 4, 1, 0, 0, 0, 0, 0, -1)))
+        # Set the modification time to 2026-04-01 UTC
+        log_timestamp = calendar.timegm((2026, 4, 1, 0, 0, 0, 0, 0, 0))
         os.utime(log_path, (log_timestamp, log_timestamp))
         # Update settings to use this log file
         self.settings.evidence_cmds = {REPO: log_path}
@@ -14783,7 +14789,7 @@ class CloseDoneTest(Base):
         outside = os.path.join(os.path.dirname(self.home), "evidence.outside.log")
         with open(outside, "w") as f:
             f.write("")
-        stamp = time.mktime(time.struct_time((2026, 4, 1, 0, 0, 0, 0, 0, -1)))
+        stamp = calendar.timegm((2026, 4, 1, 0, 0, 0, 0, 0, 0))
         os.utime(outside, (stamp, stamp))
         self.settings.evidence_cmds = {REPO: outside}
 

@@ -7,5 +7,4 @@ tests/test_bus_station.py
 tests/test_evidence_capture.py
 tests/test_github_app.py
 tests/test_repo_pr_cap.py
-tests/test_run_lane.py
 tests/test_signature.py

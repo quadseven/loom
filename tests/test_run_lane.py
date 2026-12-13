@@ -2880,8 +2880,8 @@ printf '%s\\n' '{json.dumps(event)}'
 
     def test_a_provider_usage_limit_is_a_limit_not_a_failure(self):
         self.drop_brief("T042-fix-the-thing.md", BRIEF)
-        started = datetime.now()
-        result = self.run_lane(FAKE_AGENT="limit")
+        started = datetime.now(timezone.utc)
+        result = self.run_lane(FAKE_AGENT="limit", TZ="UTC")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.inbox / "failed" / "T042-fix-the-thing.md").exists())
         log = (self.loom / "logs" / "codex" / "T042-fix-the-thing.log").read_text()
@@ -3115,29 +3115,26 @@ printf '%s\\n' '{json.dumps(event)}'
         # Codex said when its limit resets and the lane retried every hour
         # anyway, a ticket round each time: one ticket failed rounds 6 to 11
         # an hour apart (2026-10-21). A reset days away is trusted up to a week.
-        # Noon, as a clock change can repeat or skip the hours before 04:00.
-        later = (datetime.now() + timedelta(days=3)).replace(hour=12, minute=0, second=0,
-                                                             microsecond=0)
+        later = (datetime.now(timezone.utc) + timedelta(days=3)).replace(
+            hour=12, minute=0, second=0, microsecond=0)
         day = later.day
         suffix = "th" if 11 <= day <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
         stamp = "%s %d%s, %d %s" % (later.strftime("%b"), day, suffix, later.year,
                                     later.strftime("%I:%M %p").lstrip("0"))
         self.drop_brief()
-        self.run_lane(FAKE_AGENT="say", FAKE_OUT=(
+        self.run_lane(FAKE_AGENT="say", TZ="UTC", FAKE_OUT=(
             "ERROR: You've hit your usage limit. Upgrade to Pro or try again at %s." % stamp))
         self.assertIn("[limit]", self.run_log())
         beat = json.loads((self.loom / "state" / "usage" / "codex.json").read_text())
-        self.assertAlmostEqual(beat["retry_at"], later.timestamp(), delta=1)
+        self.assertEqual(int(beat["retry_at"]), int(later.timestamp()))
 
     def test_a_reset_time_of_day_is_its_next_occurrence(self):
-        later = (datetime.now() + timedelta(hours=5)).replace(second=0, microsecond=0)
-        if later.hour in (1, 2):  # a clock change repeats or skips these hours
-            later += timedelta(hours=2)
+        later = (datetime.now(timezone.utc) + timedelta(hours=5)).replace(second=0, microsecond=0)
         self.drop_brief()
-        self.run_lane(FAKE_AGENT="say", FAKE_OUT=(
+        self.run_lane(FAKE_AGENT="say", TZ="UTC", FAKE_OUT=(
             "ERROR: You've hit your usage limit. Try again at %s." % later.strftime("%I:%M %p").lstrip("0")))
         beat = json.loads((self.loom / "state" / "usage" / "codex.json").read_text())
-        self.assertAlmostEqual(beat["retry_at"], later.timestamp(), delta=1)
+        self.assertEqual(int(beat["retry_at"]), int(later.timestamp()))
 
     def test_a_stated_reset_duration_holds_the_lane(self):
         self.drop_brief()
@@ -4496,14 +4493,13 @@ exec /usr/bin/git "$@"
         self.assertEqual(retry_at, "")
 
     def assert_next_occurrence(self, retry_at, hour, minute, before):
-        """retry_at is the next hour:minute on the local clock, read from the
-        clock before and after the run so it may cross that time, and by the
-        calendar so a day can be 23 or 25 hours. When that occurrence falls
-        within 60 seconds of now, agent_cli.sh floors the retry at now + 60."""
+        """retry_at is the next hour:minute in before's timezone (UTC), read
+        before and after the run so it may cross that time. When that occurrence
+        falls within 60 seconds of now, agent_cli.sh floors the retry at now + 60."""
         def following(now):
             at = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
             return int((at if at > now else at + timedelta(days=1)).timestamp())
-        after = datetime.now()
+        after = datetime.now(timezone.utc)
         expected = {following(before), following(after)}
         for now in (before, after):
             nxt = following(now)
@@ -4512,12 +4508,13 @@ exec /usr/bin/git "$@"
                                       int(after.timestamp()) + 62))
         self.assertIn(int(retry_at), expected)
 
-    def classified(self, whole, tail, status=1):
+    def classified(self, whole, tail, status=1, env=None):
         script = (RUNNER.parent / "agent_cli.sh").read_text() + (
             'classify_failure "$1" "$2" edited "$3"; '
             'printf "%s %s %s\\n" "$FAIL_CLASS" "${RETRY_AT:-0}" "${OUT_OF_CREDIT:-none}"')
+        run_env = {**os.environ, **env} if env else None
         result = subprocess.run(["bash", "-c", script, "x", str(status), whole, tail],
-                                 capture_output=True, text=True, check=True)
+                                 capture_output=True, text=True, check=True, env=run_env)
         kind, retry_at, credit = result.stdout.split()
         return kind, int(retry_at), credit
 
@@ -4579,8 +4576,9 @@ exec /usr/bin/git "$@"
     def test_a_stated_reset_time_wins_over_a_credit_pattern(self):
         limit = ("ERROR: You've hit your usage limit. Upgrade to Pro, visit the usage page to "
                  "purchase more credits or try again at 10:28 AM.")
-        before = datetime.now()
-        kind, retry_at, credit = self.classified("\n".join([self.TEST_402, limit]), limit)
+        before = datetime.now(timezone.utc)
+        kind, retry_at, credit = self.classified("\n".join([self.TEST_402, limit]), limit,
+                                                 env={"TZ": "UTC"})
         self.assertEqual((kind, credit), ("limit", "none"))
         self.assert_next_occurrence(retry_at, 10, 28, before)
 
@@ -4635,8 +4633,8 @@ exec /usr/bin/git "$@"
 
     def test_clock_time_stated_reset_still_parses(self):
         phrase = "rate limit: try again at 7:05 PM"
-        before = datetime.now()
-        kind, retry_at, _ = self.classified(phrase, phrase)
+        before = datetime.now(timezone.utc)
+        kind, retry_at, _ = self.classified(phrase, phrase, env={"TZ": "UTC"})
         self.assertEqual(kind, "limit")
         self.assert_next_occurrence(retry_at, 19, 5, before)
 
@@ -4788,7 +4786,8 @@ exec /usr/bin/git "$@"
         deny.mkdir(parents=True)
         (deny / "deny-list").write_text("secret-product-name\n")
 
-    def egress_run(self, *, opens=False, sandbox="bwrap", **env):
+    def egress_run(self, *, opens=False, sandbox="bwrap", recheck_seconds="1",
+                   wait_for_probes=0, **env):
         root = Path(self._tmp.name)
         started, completed, probes = (root / name for name in ("started", "completed", "probes"))
         deny, allow = "192.0.2.1", "allow.example.invalid"
@@ -4804,6 +4803,21 @@ if host in ({deny!r}, {allow!r}):
     sys.exit(0 if connected else 1)
 os.execv({shutil.which("timeout")!r}, ["timeout", *args])
 """)
+        if wait_for_probes:
+            wait_py = (
+                "import pathlib, time\n"
+                "p = pathlib.Path(%r)\n"
+                "deadline = time.monotonic() + 10.0\n"
+                "while time.monotonic() < deadline:\n"
+                "    if p.exists() and sum(1 for line in p.read_text().splitlines() "
+                "if line.startswith(%r)) >= %d:\n"
+                "        break\n"
+                "    time.sleep(0.02)\n"
+                % (str(probes), deny + " 1 ", wait_for_probes)
+            )
+            wait_cmd = "python3 -c " + shlex.quote(wait_py)
+        else:
+            wait_cmd = "sleep 3.5"
         self.write_tool(self.bin / "opencode", f"""#!/bin/sh
 case "$1" in
   --version) echo 1.18.4; exit 0 ;;
@@ -4812,7 +4826,7 @@ case "$1" in
 esac
 echo fixed > fix.txt
 echo "$$" > {shlex.quote(str(started))}
-sleep 3.5
+{wait_cmd}
 touch {shlex.quote(str(completed))}
 """)
         self.write_tool(self.bin / "sandbox-exec", '#!/bin/sh\nshift 2\nexec "$@"\n')
@@ -4820,7 +4834,7 @@ touch {shlex.quote(str(completed))}
         inbox, result = self.pod_lane(LOOM_SANDBOX=sandbox, LOOM_CLUSTER_RUNNER="1",
                                       LOOM_EGRESS_DENY_PROBES=deny + ":443",
                                       LOOM_EGRESS_ALLOW_PROBE=allow + ":443",
-                                      LOOM_EGRESS_RECHECK_SECONDS="1", **env)
+                                      LOOM_EGRESS_RECHECK_SECONDS=recheck_seconds, **env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(started.exists())
         calls = [line.split() for line in probes.read_text().splitlines()] if probes.exists() else []
@@ -4870,10 +4884,22 @@ exec /bin/rm "$@"
         self.assertIn("factory incident ", reason)
 
     def test_a_runner_rechecks_at_the_configured_interval_and_allows_provider_outages(self):
-        inbox, completed, checks = self.egress_run()
+        sleeps = Path(self._tmp.name) / "watchdog.sleeps"
+        real_sleep = shutil.which("sleep")
+        self.write_tool(self.bin / "sleep", f"""#!/usr/bin/env python3
+import os, sys
+arg = sys.argv[1] if len(sys.argv) > 1 else ""
+if arg == "7":
+    with open({str(sleeps)!r}, "a") as out:
+        print(arg, file=out)
+    sys.exit(0)
+os.execv({real_sleep!r}, ["sleep", *sys.argv[1:]])
+""")
+        inbox, completed, checks = self.egress_run(recheck_seconds="7", wait_for_probes=2)
         self.assertGreaterEqual(len(checks), 2)
-        for earlier, later in zip(checks, checks[1:]):
-            self.assertAlmostEqual(later - earlier, 1, delta=0.5)
+        recorded = sleeps.read_text().splitlines()
+        self.assertGreaterEqual(len(recorded), 2)
+        self.assertTrue(all(interval == "7" for interval in recorded), recorded)
         self.assertTrue(completed.exists())
         self.assertTrue((inbox / "done" / "T042-fix-the-thing.md").exists())
         self.assertEqual(self.pushed_files(), ["fix.txt"])

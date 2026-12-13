@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import signal
 import subprocess
 import tempfile
 import threading
@@ -197,14 +198,23 @@ class MetricsTest(unittest.TestCase):
     def test_metrics_deadline_interrupts_a_read_and_housekeeping_runs(self):
         transport = MetricsTransport(self.gh)
         st = self.metrics_pass(transport)
-        st.s.metrics_seconds = 0.05
+        st.s.metrics_seconds = 30
         path = "/repos/%s/issues" % REPO
         attempted = []
+        interrupted = []
+        completed = []
+        timer_armed = []
 
         def slow_read(method, url, headers, body):
             if urlsplit(url).path == path:
                 attempted.append(True)
-                time.sleep(1)
+                timer_armed.append(signal.getitimer(signal.ITIMER_REAL)[0] > 0)
+                try:
+                    os.kill(os.getpid(), signal.SIGALRM)
+                except metrics.Deferred:
+                    interrupted.append(True)
+                    raise
+                completed.append(True)
             return transport(method, url, headers, body)
 
         st.gh.transport = slow_read
@@ -224,12 +234,13 @@ class MetricsTest(unittest.TestCase):
                 mock.patch.object(station.scorecard.Scorecard, "due", return_value=False), \
                 mock.patch.object(st, "_timed", timed):
             mocked["disk_low"].return_value = False
-            started = time.monotonic()
             st.run_pass()
-            elapsed = time.monotonic() - started
         self.assertIn("post_metrics", steps)
         self.assertEqual(attempted, [True])
-        self.assertLess(elapsed, 0.75)
+        self.assertEqual(timer_armed, [True])
+        self.assertEqual(interrupted, [True])
+        self.assertEqual(completed, [])
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL)[0], 0.0)
         self.assertEqual(self.gh.posts, [])
         mocked["watch_logs"].assert_called_once()
         mocked["_end_pass_locally"].assert_called_once()
@@ -707,26 +718,31 @@ class WaitsCommandTest(unittest.TestCase):
 
 
 class SlowEvents:
-    """A GitHub boundary for waits_for_repos whose every request sleeps:
-    four tickets per repo (plus one too old to count and a pull request,
+    """A GitHub boundary for waits_for_repos that synchronizes concurrent event
+    reads: four tickets per repo (plus one too old to count and a pull request,
     neither read further) and one queued event per ticket."""
 
-    def __init__(self, now, delay=0.03, failing=None):
-        self.now, self.delay, self.failing = now, delay, failing
-        self.lock = threading.Lock()
+    def __init__(self, now, expected=2, timeout=5.0, failing=None):
+        self.now, self.expected, self.timeout, self.failing = now, expected, timeout, failing
+        self.cond = threading.Condition(threading.Lock())
         self.active = self.max_active = 0
-        self.request_time = 0.0
+        self.reached = expected <= 1
         self.paths = []
 
     def paginate(self, path):
-        started = time.monotonic()
-        with self.lock:
+        is_event = "/events" in path
+        with self.cond:
             self.paths.append(path)
-            self.active += 1
-            self.max_active = max(self.max_active, self.active)
+            if is_event:
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+                if self.active >= self.expected:
+                    self.reached = True
+                    self.cond.notify_all()
+                elif not self.reached:
+                    self.cond.wait_for(lambda: self.reached, timeout=self.timeout)
         try:
-            time.sleep(self.delay)
-            if "/events" not in path:
+            if not is_event:
                 return ([{"number": n, "updated_at": iso(self.now - n * 60)} for n in range(1, 5)]
                         + [{"number": 9, "updated_at": iso(self.now - 8 * 86400)},
                            {"number": 10, "updated_at": iso(self.now), "pull_request": {}}])
@@ -736,9 +752,9 @@ class SlowEvents:
             return [{"event": "labeled", "label": {"name": "loom:queued"},
                      "created_at": iso(self.now - number * 3600)}]
         finally:
-            with self.lock:
-                self.active -= 1
-                self.request_time += time.monotonic() - started
+            if is_event:
+                with self.cond:
+                    self.active -= 1
 
 
 class WaitsReadTest(unittest.TestCase):
@@ -749,22 +765,20 @@ class WaitsReadTest(unittest.TestCase):
     REPOS = ["example-owner/one", "example-owner/two", "example-owner/three"]
 
     def test_event_reads_overlap_and_the_result_matches_a_serial_read(self):
-        gh = SlowEvents(NOW)
+        gh = SlowEvents(NOW, expected=2)
         entered = {}
-        started = time.monotonic()
         rows, bottleneck = metrics.waits_for_repos(gh, self.REPOS, NOW, entered)
-        elapsed = time.monotonic() - started
         self.assertEqual(len([p for p in gh.paths if "/events" in p]), 12)
-        self.assertGreater(gh.max_active, 1)
-        self.assertLess(elapsed, gh.request_time * 0.5)
+        self.assertTrue(gh.reached)
+        self.assertGreaterEqual(gh.max_active, 2)
         serial_entered = {}
-        want = metrics.waits_for_repos(SlowEvents(NOW, delay=0), self.REPOS, NOW, serial_entered,
+        want = metrics.waits_for_repos(SlowEvents(NOW, expected=1), self.REPOS, NOW, serial_entered,
                                        workers=1)
         self.assertEqual((rows, bottleneck), want)
         self.assertEqual(list(entered.items()), list(serial_entered.items()))
         self.assertEqual(list(entered), ["%s#%d" % (repo, n) for repo in self.REPOS for n in range(1, 5)])
 
     def test_one_failed_event_read_fails_the_whole_read(self):
-        gh = SlowEvents(NOW, delay=0, failing="example-owner/two/issues/3/")
+        gh = SlowEvents(NOW, expected=1, failing="example-owner/two/issues/3/")
         with self.assertRaises(GitHubError):
             metrics.waits_for_repos(gh, self.REPOS, NOW, {})
