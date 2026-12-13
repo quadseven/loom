@@ -103,54 +103,66 @@ def container_lookup_overrides(source: str, patch: str = "") -> List[str]:
     return sorted(found)
 
 
+def _patch_identifiers(patch: str) -> Set[str]:
+    """Extract changed non-test def and assignment names directly from diff lines."""
+    changed: Set[str] = set()
+    for line in patch.splitlines():
+        if not line.startswith(("+", "-")) or line.startswith(("+++", "---")):
+            continue
+        match = re.match(r"[+-](?:async\s+def|def)\s+([A-Za-z_]\w*)", line)
+        if not match:
+            match = re.match(r"[+-]([A-Za-z_]\w*)\s*(?::[^=]+)?=", line)
+        if match and not match.group(1).startswith("test"):
+            changed.add(match.group(1))
+    return changed
+
+
+def _target_names(target: ast.expr) -> Set[str]:
+    """Return identifier names bound by an assignment target."""
+    if isinstance(target, ast.Name):
+        return {target.id}
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return set().union(*(_target_names(item) for item in target.elts))
+    return set()
+
+
+def _declaration_names(node: ast.stmt) -> Set[str]:
+    """Return non-test identifier names declared by a statement."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return {node.name} if not node.name.startswith("test") else set()
+    if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        return set().union(*(_target_names(item) for item in targets))
+    return set()
+
+
+def _node_touches_lines(node: ast.stmt, changed_lines: Set[int]) -> bool:
+    """Return whether any changed line falls within a statement's span."""
+    end_lineno = getattr(node, "end_lineno", node.lineno)
+    return any(node.lineno <= line <= end_lineno for line in changed_lines)
+
+
+def _changed_scope_names(body: Sequence[ast.stmt], changed_lines: Set[int]) -> Set[str]:
+    """Return declared names for statements in body that touch changed_lines."""
+    changed: Set[str] = set()
+    for member in body:
+        if _node_touches_lines(member, changed_lines):
+            changed.update(_declaration_names(member))
+    return changed
+
+
 def _changed_identifiers(source: str, patch: str) -> Set[str]:
     """Return changed names declared at module or non-test class scope."""
     changed_lines = _added_lines(patch)
     tree = ast.parse(source)
-    changed: Set[str] = set()
-    if not changed_lines or 0 in changed_lines:
-        for line in patch.splitlines():
-            if not line.startswith(("+", "-")) or line.startswith(("+++", "---")):
-                continue
-            match = re.match(r"[+-](?:async\s+def|def)\s+([A-Za-z_]\w*)", line)
-            if not match:
-                match = re.match(r"[+-]([A-Za-z_]\w*)\s*(?::[^=]+)?=", line)
-            if match and not match.group(1).startswith("test"):
-                changed.add(match.group(1))
-
-    def target_names(target: ast.expr) -> Set[str]:
-        if isinstance(target, ast.Name):
-            return {target.id}
-        if isinstance(target, (ast.Tuple, ast.List)):
-            return set().union(*(target_names(item) for item in target.elts))
-        return set()
-
-    def declaration_names(node: ast.stmt) -> Set[str]:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            return {node.name} if not node.name.startswith("test") else set()
-        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            return set().union(*(target_names(item) for item in targets))
-        return set()
-
+    changed = _patch_identifiers(patch) if not changed_lines or 0 in changed_lines else set()
     for node in tree.body:
-        is_test_class = isinstance(node, ast.ClassDef) and any(
-            isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and member.name.startswith("test") for member in node.body)
-        if (not is_test_class and any(
-                node.lineno <= line <= getattr(node, "end_lineno", node.lineno)
-                for line in changed_lines)):
-            changed.update(declaration_names(node))
-        if not isinstance(node, ast.ClassDef):
+        if _is_test_class(node):
             continue
-        is_test_class = any(isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
-                            and member.name.startswith("test") for member in node.body)
-        if is_test_class:
-            continue
-        for member in node.body:
-            if any(member.lineno <= line <= getattr(member, "end_lineno", member.lineno)
-                   for line in changed_lines):
-                changed.update(declaration_names(member))
+        if _node_touches_lines(node, changed_lines):
+            changed.update(_declaration_names(node))
+        if isinstance(node, ast.ClassDef):
+            changed.update(_changed_scope_names(node.body, changed_lines))
     return changed
 
 

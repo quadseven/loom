@@ -132,3 +132,128 @@ class VacuousTests(unittest.TestCase):
             self.assertEqual(result.passed_on_base, ["tests.test_new.TestNew.test_passes_on_base"])
             self.assertEqual(result.failed_on_base, ["tests.test_new.TestNew.test_fails_on_base"])
 
+
+class ChangedIdentifiersTests(unittest.TestCase):
+    def test_patch_only_fallback_when_changed_lines_empty_or_contains_zero(self):
+        self.assertEqual(vacuous._changed_identifiers("KEEP = 1\n", ""), set())
+        self.assertEqual(vacuous._changed_identifiers("KEEP = 1\n", "-OLD = 1\n"), {"OLD"})
+
+        headerless_patch = (
+            "--- a/tests/test_mod.py\n"
+            "+++ b/tests/test_mod.py\n"
+            "-OLD_VAL = 1\n"
+            "+NEW_VAL: int = 2\n"
+            "+def helper():\n"
+            "+async def async_helper():\n"
+            "+def test_ignored():\n"
+            "+test_var = 3\n"
+        )
+        self.assertEqual(
+            vacuous._changed_identifiers("", headerless_patch),
+            {"OLD_VAL", "NEW_VAL", "helper", "async_helper"},
+        )
+
+    def test_module_level_defs_and_assignments(self):
+        source = (
+            "PLAIN = 1\n"
+            "TYPED: int = 2\n"
+            "COUNT = 0\n"
+            "COUNT += 1\n"
+            "def helper():\n"
+            "    return 1\n"
+            "async def async_helper():\n"
+            "    return 2\n"
+            "UNCHANGED = 9\n"
+        )
+        patch = (
+            "@@ -1,8 +1,8 @@\n"
+            "+PLAIN = 1\n"
+            "+TYPED: int = 2\n"
+            " COUNT = 0\n"
+            "+COUNT += 1\n"
+            " def helper():\n"
+            "+    return 1\n"
+            " async def async_helper():\n"
+            "+    return 2\n"
+        )
+        self.assertEqual(
+            vacuous._changed_identifiers(source, patch),
+            {"PLAIN", "TYPED", "COUNT", "helper", "async_helper"},
+        )
+
+    def test_non_test_class_and_changed_members(self):
+        source = (
+            "class Fixtures:\n"
+            "    SHARED = 1\n"
+            "    UNCHANGED = 2\n"
+            "    def build(self):\n"
+            "        return self.SHARED\n"
+        )
+        patch = (
+            "@@ -2,4 +2,4 @@\n"
+            "+    SHARED = 1\n"
+            "     UNCHANGED = 2\n"
+            "     def build(self):\n"
+            "+        return self.SHARED\n"
+        )
+        self.assertEqual(
+            vacuous._changed_identifiers(source, patch),
+            {"Fixtures", "SHARED", "build"},
+        )
+
+    def test_skips_test_classes_and_test_functions(self):
+        source = (
+            "def test_top():\n"
+            "    return 1\n"
+            "async def test_async_top():\n"
+            "    return 2\n"
+            "class TestSync:\n"
+            "    DATA = 1\n"
+            "    def helper(self):\n"
+            "        return 1\n"
+            "    def test_case(self):\n"
+            "        return self.DATA\n"
+            "class TestAsync:\n"
+            "    DATA = 2\n"
+            "    async def test_async_case(self):\n"
+            "        return self.DATA\n"
+        )
+        patch = (
+            "@@ -1,14 +1,14 @@\n"
+            "+def test_top():\n"
+            "     return 1\n"
+            "+async def test_async_top():\n"
+            "     return 2\n"
+            " class TestSync:\n"
+            "+    DATA = 1\n"
+            "+    def helper(self):\n"
+            "         return 1\n"
+            "+    def test_case(self):\n"
+            "         return self.DATA\n"
+            " class TestAsync:\n"
+            "+    DATA = 2\n"
+            "+    async def test_async_case(self):\n"
+            "         return self.DATA\n"
+        )
+        self.assertEqual(vacuous._changed_identifiers(source, patch), set())
+
+    def test_tuple_and_list_unpacking_targets(self):
+        source = (
+            "A, (B, [C, D]) = 1, (2, [3, 4])\n"
+            "[E, F] = [5, 6]\n"
+            "G = H = 7\n"
+            "obj.attr = 8\n"
+        )
+        patch = (
+            "@@ -1,4 +1,4 @@\n"
+            "+A, (B, [C, D]) = 1, (2, [3, 4])\n"
+            "+[E, F] = [5, 6]\n"
+            "+G = H = 7\n"
+            "+obj.attr = 8\n"
+        )
+        self.assertEqual(
+            vacuous._changed_identifiers(source, patch),
+            {"A", "B", "C", "D", "E", "F", "G", "H"},
+        )
+
+
