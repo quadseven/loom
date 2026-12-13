@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from bus import factory, status, tickets  # noqa: E402
-from bus.github import GitHub  # noqa: E402
+from bus.github import GitHub, GitHubError, RateLimited  # noqa: E402
 
 REPO = "example-owner/example-repo"
 APP = {"login": "example-loom[bot]"}
@@ -106,7 +106,14 @@ class SectionTest(unittest.TestCase):
         events = [("2030-01-01T%02d:00:00Z" % (h % 24), "x" * 5000) for h in range(20)]
         body = status.with_body_events(TICKET, events)
         self.assertLessEqual(len(body), 65536)
-        self.assertEqual(status.body_events(body)[0], events[0])
+        self.assertLessEqual(len(body), status.BODY_MAX_CHARS)
+        parsed = status.body_events(body)
+        self.assertEqual(parsed[0], events[0])
+        dropped = len(events) - len(parsed)
+        self.assertGreater(dropped, 0)
+        self.assertIn("Older status events truncated (%d omitted to fit size limit)." % dropped, body)
+        self.assertTrue(body.isascii())
+        self.assertEqual(parsed, events[:len(parsed)])
         with self.assertRaises(ValueError):
             status.with_body_events("y" * 65000, [("2030-01-01T00:00:00Z", "x" * 5000)])
 
@@ -176,6 +183,73 @@ class AddToBodyTest(unittest.TestCase):
         self.assertEqual(len(fake.writes("POST")), 1)
         self.assertNotIn(status.BODY_BEGIN, fake.issue["body"])
 
+    def test_fallback_on_body_overflow_migrates_events_deduplicates_and_strips_body(self):
+        prior = [("2030-01-01T00:00:00Z", CLAIM),
+                 ("2029-12-31T23:00:00Z", "earlier")]
+        initial = status.with_body_events("y" * 64000, prior)
+        fake = FakeTransport(body=initial)
+        gh = client(fake)
+        # New event is too large for the remaining body room, triggering ValueError fallback.
+        big = "z" * 2000
+        status.add(gh, REPO, 7, big, T0 + 60, [OPERATOR["login"]])
+        self.assertEqual(len(fake.writes("POST")), 1)
+        self.assertEqual(len(fake.comments), 1)
+        self.assertEqual(status.parse(fake.comments[0]["body"]), [
+            ("2030-01-01T00:01:00Z", big),
+            ("2030-01-01T00:00:00Z", CLAIM),
+            ("2029-12-31T23:00:00Z", "earlier"),
+        ])
+        # Old body section was stripped with OwnBody so readers do not see duplicates.
+        self.assertEqual(status.body_events(fake.issue["body"]), [])
+        self.assertEqual(fake.issue["body"].strip(), "y" * 64000)
+
+    def test_fallback_on_body_overflow_deduplicates_same_timestamp_and_text(self):
+        duplicate_text = "z" * 400
+        body = "y" * 64500 + "\n\n" + "\n".join([
+            status.BODY_BEGIN, "---", "", status.BODY_HEAD, "",
+            "- 2030-01-01T00:00:00Z " + duplicate_text,
+            "- 2029-12-31T23:00:00Z earlier",
+            status.BODY_END,
+        ]) + "\n"
+        fake = FakeTransport(body=body)
+        gh = client(fake)
+        status.add(gh, REPO, 7, duplicate_text, T0, [OPERATOR["login"]])
+        self.assertEqual(len(fake.comments), 1)
+        self.assertEqual(status.parse(fake.comments[0]["body"]), [
+            ("2030-01-01T00:00:00Z", duplicate_text),
+            ("2029-12-31T23:00:00Z", "earlier"),
+        ])
+        self.assertEqual(status.body_events(fake.issue["body"]), [])
+
+    def test_fallback_after_body_tries_migrates_events_and_aborts_cleanup_on_concurrent_edits(self):
+        prior = [("2030-01-01T00:00:00Z", "earlier")]
+        fake = FakeTransport(body=status.with_body_events(TICKET, prior))
+
+        def edit(reads):
+            fake.issue["body"] = status.with_body_events(TICKET + "\nedit %d\n" % reads, prior)
+
+        fake.after_read = edit
+        status.add(client(fake), REPO, 7, CLAIM, T0 + 60, [OPERATOR["login"]])
+        # Both _add_to_body and _strip_body_section saw concurrent edits and aborted PATCH.
+        self.assertEqual(fake.writes("PATCH"), [])
+        self.assertEqual(len(fake.writes("POST")), 1)
+        self.assertEqual(status.parse(fake.comments[0]["body"]), [
+            ("2030-01-01T00:01:00Z", CLAIM),
+            ("2030-01-01T00:00:00Z", "earlier"),
+        ])
+        self.assertIn("edit ", fake.issue["body"])
+
+    def test_stranger_authored_issue_body_section_is_never_migrated_or_stripped(self):
+        forged = status.with_body_events(TICKET, [("2099-01-01T00:00:00Z", "forged event")])
+        fake = FakeTransport(author={"login": "stranger"}, body=forged)
+        status.add(client(fake), REPO, 7, CLAIM, T0, [OPERATOR["login"]])
+        self.assertEqual(fake.writes("PATCH"), [])
+        self.assertEqual(fake.issue["body"], forged)
+        self.assertEqual(len(fake.writes("POST")), 1)
+        self.assertEqual(status.parse(fake.comments[0]["body"]), [
+            ("2030-01-01T00:00:00Z", CLAIM),
+        ])
+
 
 class ReadBackTest(unittest.TestCase):
     def written(self):
@@ -238,6 +312,70 @@ class KeepSectionTest(unittest.TestCase):
         reads = fake.reads
         gh.rest("PATCH", "/repos/%s/issues/7" % REPO, {"title": "New"})
         self.assertEqual(fake.reads, reads)
+
+    def test_patch_overflow_migrates_body_events_to_a_new_status_comment(self):
+        fake = FakeTransport()
+        gh = client(fake)
+        status.add(gh, REPO, 7, "first event", T0, [OPERATOR["login"]])
+        status.add(gh, REPO, 7, CLAIM, T0 + 60, [OPERATOR["login"]])
+        huge = "b" * 64950
+        gh.rest("PATCH", "/repos/%s/issues/7" % REPO, {"body": huge})
+        self.assertEqual(fake.issue["body"], huge)
+        self.assertEqual(len(fake.writes("POST")), 1)
+        self.assertEqual(len(fake.comments), 1)
+        self.assertEqual(status.parse(fake.comments[0]["body"]), [
+            ("2030-01-01T00:01:00Z", CLAIM),
+            ("2030-01-01T00:00:00Z", "first event"),
+        ])
+
+    def test_patch_overflow_merges_into_an_existing_status_comment(self):
+        prior = [("2030-01-01T00:01:00Z", CLAIM),
+                 ("2030-01-01T00:00:00Z", "shared event")]
+        fake = FakeTransport(body=status.with_body_events(TICKET, prior))
+        fake.comments = [{
+            "id": 55,
+            "user": APP,
+            "created_at": "2030-01-01T00:00:00Z",
+            "body": status.render([
+                ("2030-01-01T00:02:00Z", "newest comment event"),
+                ("2030-01-01T00:00:00Z", "shared event"),
+            ]),
+        }]
+        gh = client(fake)
+        huge = "b" * 64950
+        gh.rest("PATCH", "/repos/%s/issues/7" % REPO, {"body": huge})
+        self.assertEqual(fake.issue["body"], huge)
+        self.assertEqual(fake.writes("POST"), [])
+        self.assertEqual(len(fake.comments), 1)
+        self.assertEqual(status.parse(fake.comments[0]["body"]), [
+            ("2030-01-01T00:02:00Z", "newest comment event"),
+            ("2030-01-01T00:01:00Z", CLAIM),
+            ("2030-01-01T00:00:00Z", "shared event"),
+        ])
+
+    def test_patch_overflow_propagates_github_error_and_rate_limited(self):
+        for status_code, headers, exc_type in (
+                (500, {}, GitHubError),
+                (403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(T0 + 60)}, RateLimited)):
+            with self.subTest(exc=exc_type.__name__):
+                prior = [("2030-01-01T00:00:00Z", CLAIM)]
+                initial = status.with_body_events(TICKET, prior)
+                fake = FakeTransport(body=initial)
+                base_call = fake.__call__
+
+                def failing_transport(method, url, req_headers, req_body,
+                                      _base=base_call, _code=status_code, _hdrs=headers):
+                    path = urlsplit(url).path
+                    if method == "POST" and path == "/repos/%s/issues/7/comments" % REPO:
+                        return _code, _hdrs, b'{"message":"boom"}'
+                    return _base(method, url, req_headers, req_body)
+
+                gh = client(failing_transport)
+                with self.assertRaises(exc_type):
+                    gh.rest("PATCH", "/repos/%s/issues/7" % REPO, {"body": "b" * 64950})
+                # The issue body PATCH must not have run when migration failed.
+                self.assertEqual(fake.issue["body"], initial)
+                self.assertEqual(fake.writes("PATCH"), [])
 
 
 class TicketTest(unittest.TestCase):

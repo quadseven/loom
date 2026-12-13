@@ -63,7 +63,7 @@ Transport = Callable[[str, str, Dict[str, str], Optional[bytes]],
 # A PATCH to one of these that sets state=closed is an issue close; every
 # programmatic close in the factory funnels through GitHub.rest, so this is
 # the choke point the close-completeness gate watches.
-_ISSUE_PATH = re.compile(r"^/repos/[^/]+/[^/]+/issues/[0-9]+$")
+_ISSUE_PATH = re.compile(r"^/repos/([^/]+/[^/]+)/issues/([0-9]+)$")
 # The repo and issue number of an issue-comment list path.
 _COMMENTS_OF = re.compile(r"/repos/([^/]+/[^/]+)/issues/([0-9]+)/comments(?:\?|$)")
 # A POST that makes a new comment, which GitHub emails: on an issue or pull
@@ -1148,12 +1148,28 @@ class GitHub:
                           "updated_at": at, status.EXPANDED: True, status.FROM_BODY: True})
         return status.resort(list(items) + extra)
 
+    def _migrate_body_events(self, repo: str, number: int, allowed: set,
+                             events: List[Tuple[str, str]]) -> None:
+        """Move live body status events to a status comment when a body PATCH
+        cannot fit them. Lets GitHubError and RateLimited propagate."""
+        found = status.find(self, repo, number, allowed)
+        if found is None:
+            notify.post(self, repo, number, status.render(events), notify.STATUS)
+            return
+        ident, existing = found
+        merged = sorted(status.merge_events(events, existing),
+                        key=lambda e: e[0], reverse=True)
+        self.rest("PATCH", "/repos/%s/issues/comments/%d" % (repo, ident),
+                  {"body": status.render(merged)})
+
     def _keep_status_section(self, method: str, path: str, body: Any) -> Any:
         """A PATCH that sets an issue's body keeps the status section the issue
         has now: the caller read the body some time ago, and the station may
         have added events since (loom#1341). The status writer's own PATCH
-        (status.OwnBody) is left as it is."""
-        if (method != "PATCH" or not _ISSUE_PATH.match(path) or not isinstance(body, dict)
+        (status.OwnBody) is left as it is. When the new body has no room for
+        the section, migrate the live events to a status comment instead."""
+        match = _ISSUE_PATH.match(path) if method == "PATCH" else None
+        if (not match or not isinstance(body, dict)
                 or isinstance(body, status.OwnBody) or "body" not in body):
             return body
         allowed = self._status_logins() if self.status_in_body else set()
@@ -1169,7 +1185,8 @@ class GitHub:
         try:
             kept = status.with_body_events(str(body.get("body") or ""), events)
         except ValueError:
-            return body
+            self._migrate_body_events(match.group(1), int(match.group(2)), allowed, events)
+            return dict(body, body=status.strip_body(body.get("body")))
         return dict(body, body=kept)
 
     def _rest(self, method: str, path: str, body: Any = None,

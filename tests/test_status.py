@@ -65,12 +65,47 @@ class RenderTest(unittest.TestCase):
         body = status.render(events)
         self.assertTrue(body.startswith(status.MARKER))
         self.assertEqual(status.parse(body), events)
+        self.assertNotIn("truncated", body.lower())
 
     def test_the_oldest_events_drop_past_the_size_limit(self):
         events = [("2030-01-01T%02d:00:00Z" % (h % 24), "x" * 5000) for h in range(20)]
         body = status.render(events)
         self.assertLessEqual(len(body), status.MAX_CHARS)
-        self.assertEqual(status.parse(body)[0], events[0])
+        parsed = status.parse(body)
+        self.assertEqual(parsed[0], events[0])
+        dropped = len(events) - len(parsed)
+        self.assertGreater(dropped, 0)
+        notice = "Older status events truncated (%d omitted to fit size limit)." % dropped
+        self.assertIn(notice, body)
+        self.assertTrue(body.isascii())
+        # The notice sits outside _EVENT_RE and _CONT, so parse ignores it.
+        self.assertEqual(parsed, events[:len(parsed)])
+
+    def test_an_oversized_newest_event_is_clamped_instead_of_emitting_zero_events(self):
+        huge = ("2030-01-01T05:00:00Z", "a" * (status.MAX_CHARS + 5000))
+        body = status.render([huge])
+        self.assertLessEqual(len(body), status.MAX_CHARS)
+        self.assertTrue(body.isascii())
+        parsed = status.parse(body)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0][0], huge[0])
+        self.assertTrue(parsed[0][1].endswith("... [truncated]"))
+        self.assertNotIn("Older status", body)
+
+    def test_an_oversized_newest_event_with_older_events_clamps_and_notes_dropped(self):
+        events = [
+            ("2030-01-01T05:00:00Z", "\n".join("line %d %s" % (i, "b" * 1000) for i in range(80))),
+            ("2030-01-01T04:00:00Z", "older one"),
+            ("2030-01-01T03:00:00Z", "older two"),
+        ]
+        body = status.render(events)
+        self.assertLessEqual(len(body), status.MAX_CHARS)
+        self.assertTrue(body.isascii())
+        parsed = status.parse(body)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0][0], events[0][0])
+        self.assertTrue(parsed[0][1].endswith("... [truncated]"))
+        self.assertIn("Older status events truncated (2 omitted to fit size limit).", body)
 
 
 class ExpandTest(unittest.TestCase):
