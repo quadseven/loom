@@ -135,7 +135,8 @@ def may_expire(issue: Dict[str, Any]) -> bool:
 
 def parse_until(text: str) -> Optional[float]:
     """The time in a wait line: an ISO date and time, with Z, UTC or an
-    offset (none is UTC), or a bare date (its last second, UTC)."""
+    offset (none is UTC), or a bare date, with or without a trailing UTC,
+    GMT or Z (its last second, UTC)."""
     value = text.strip().rstrip(".").strip()
     zone_match = re.search(r"\s*(?:UTC|GMT|Z)$", value, flags=re.I)
     if zone_match:
