@@ -16,8 +16,8 @@ from typing import Any, Callable, Container, Dict, Iterable, List, Optional, Seq
 from urllib.parse import quote
 
 from . import runners
-from .github import (GitHub, GitHubError, RateLimited, ShadowHeld, _next_link, _utc, auth_from_env,
-                     rest_login, unreadable)
+from .github import (GitHub, GitHubError, RateLimited, ShadowHeld, _json_or_none, _next_link,
+                     _utc, auth_from_env, rest_login, unreadable)
 from . import already_done, audit, change_class, close_audit, closing, criteria_gate, handoff, hunt_plan, journal, live_check_due, lock, merge_effect, notify, pr_repair, proof, quiet, stale_claims, sweep, text, ticket_move, tickets
 from . import answer, ci_facts, ci_gap, comment_findings, decision_claim, fixrounds, history, hold_boxes, human_claims, hunk_overlap, issue_reads, landing, merge_tier, merge_verdict, naming, operator_hold, per_repo, rebuttal, shadow
 from .merge_verdict import by_bot, head_commit as _head_commit
@@ -3293,7 +3293,8 @@ def intake_epic(gh: GitHub, repo: str, goal: int, room: int = 1,
                 area: Optional[str] = None,
                 exclude: Sequence[int] = (), rescue: bool = False) -> int:
     """The goal's newest open intake epic with room for `room` more tickets
-    (EPIC_TICKET_CAP is the most one holds), opened (within the epic cap) when
+    (EPIC_TICKET_CAP open, and never past GitHub's SUB_ISSUE_LIMIT
+    sub-issues in all), opened (within the epic cap) when
     none has room: where triage, rewrites, health intake, validation
     contracts and adoption file their tickets. The newest, so intake never
     refills an older epic that tickets may since have been moved into
@@ -3309,7 +3310,7 @@ def intake_epic(gh: GitHub, repo: str, goal: int, room: int = 1,
              and int(found["number"]) not in exclude
              and ((area_label in _labels(found)) if area_label else
                   is_intake_epic(found))
-             and _open_count(held) + room <= EPIC_TICKET_CAP]  # goal_tree already read its tickets
+             and _intake_held(found, held) + room <= EPIC_TICKET_CAP]  # goal_tree already read its tickets
     if roomy:
         return max(roomy)
     if area:
@@ -3544,15 +3545,40 @@ def _open_count(tickets: List[Dict[str, Any]]) -> int:
     return sum(1 for t in tickets if t.get("state", "open") != "closed")
 
 
+def _sub_issues_total(epic: Dict[str, Any]) -> Optional[int]:
+    """GitHub's own sub-issue total for the epic, None when the read that
+    listed it carried no summary."""
+    summary = epic.get("sub_issues_summary")
+    total = summary.get("total") if isinstance(summary, dict) else None
+    return total if isinstance(total, int) and not isinstance(total, bool) else None
+
+
+def _intake_held(epic: Dict[str, Any], held: List[Dict[str, Any]]) -> int:
+    """How full an intake or area epic reads against EPIC_TICKET_CAP: its open
+    tickets, raised so the tickets still to come also fit GitHub's
+    SUB_ISSUE_LIMIT sub-issues in all (#3942: a mostly closed epic at the
+    limit read as roomy, so a link to it can only be refused). The total is
+    GitHub's summary when the walk carried one, else the tickets the walk
+    listed, which can only overcount by open Part of tickets that are no
+    sub-issue, never undercount the sub-issues themselves. A pass that
+    counts each ticket it files against this number stops at whichever
+    limit comes first."""
+    total = _sub_issues_total(epic)
+    if total is None:
+        total = len(held)
+    return max(_open_count(held), EPIC_TICKET_CAP - (SUB_ISSUE_LIMIT - total))
+
+
 def _intake_with_room(tree: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]],
                       exclude: Sequence[int] = ()) -> Tuple[Optional[int], int]:
-    """The goal's newest open intake epic that has room, and the tickets it
-    holds; (None, 0) when no intake epic has room."""
-    roomy = [(int(epic["number"]), _open_count(held)) for epic, held in tree
+    """The goal's newest open intake epic that has room, and how full it
+    reads against the ticket cap (_intake_held); (None, 0) when no intake
+    epic has room."""
+    roomy = [(int(epic["number"]), _intake_held(epic, held)) for epic, held in tree
              if epic.get("state", "open") == "open"
              and int(epic.get("number") or 0) not in exclude
              and is_intake_epic(epic)
-             and _open_count(held) < EPIC_TICKET_CAP]
+             and _intake_held(epic, held) < EPIC_TICKET_CAP]
     return max(roomy) if roomy else (None, 0)
 
 
@@ -3679,9 +3705,8 @@ def sub_issue_count(gh: GitHub, repo: str, epic: Dict[str, Any],
     """How many sub-issues GitHub holds under the epic: its
     sub_issues_summary total, else its listed tickets (`held`, read when not
     given)."""
-    summary = epic.get("sub_issues_summary")
-    total = summary.get("total") if isinstance(summary, dict) else None
-    if isinstance(total, int) and not isinstance(total, bool):
+    total = _sub_issues_total(epic)
+    if total is not None:
         return total
     if held is None:
         held = [c for c in gh.paginate("/repos/%s/issues/%d/sub_issues?per_page=100"
@@ -3817,8 +3842,28 @@ def _link_to_goal(gh: GitHub, repo: str, goal: int, issue: Dict[str, Any],
     try:
         gh.rest("POST", "/repos/%s/issues/%d/sub_issues" % (repo, goal), payload)
     except GitHubError as exc:
-        print("#%s: GitHub refused the sub-issue link to goal #%d (%s)"
-              % (issue.get("number"), goal, exc), file=sys.stderr)
+        reason = ""
+        body = _json_or_none(exc.body)
+        if isinstance(body, dict):
+            parts = []
+            msg = body.get("message")
+            if isinstance(msg, str) and msg.strip():
+                parts.append(msg.strip())
+            errors = body.get("errors")
+            if isinstance(errors, list):
+                for err in errors:
+                    if isinstance(err, dict):
+                        em = err.get("message")
+                        if isinstance(em, str) and em.strip():
+                            parts.append(em.strip())
+                    elif isinstance(err, str) and err.strip():
+                        parts.append(err.strip())
+            if parts:
+                reason = ": " + "; ".join(parts)
+                if len(reason) > 162:
+                    reason = reason[:162]
+        print("#%s: GitHub refused the sub-issue link to goal #%d (%s)%s"
+              % (issue.get("number"), goal, exc, reason), file=sys.stderr)
         return False
     return True
 

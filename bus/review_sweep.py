@@ -33,10 +33,10 @@ from .github import (AppToken, GitHub, GitHubError, Transport, openssl_sign, rea
 from .labels import base_lane
 
 # The fleet reviewer Apps whose verdict the fleet merge gate counts.
-FLEET_REVIEWERS = ("agent-meta-muse", "agent-openai-codex-luna", "agent-google-gemini",
+FLEET_REVIEWERS = ("agent-meta-muse", "agent-openai-codex", "agent-google-gemini",
                    "agent-openai-dot", "agent-xai-grok")
 DEFAULT_LANES = ("codex-2", "agy")
-DEFAULT_APPS = {"codex-2": "agent-openai-codex-luna", "agy": "agent-google-gemini"}
+DEFAULT_APPS = {"codex-2": "agent-openai-codex", "agy": "agent-google-gemini"}
 EVERY = 900
 HOURS = 2.0
 PER_RUN = 6

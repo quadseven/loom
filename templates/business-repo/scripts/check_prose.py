@@ -459,29 +459,40 @@ def _section_paragraphs(section):
     return paragraphs
 
 
+def _is_decimal_point(text, index):
+    return (text[index] == "." and index > 0 and index + 1 < len(text)
+            and text[index - 1].isdigit() and text[index + 1].isdigit())
+
+
+def _skip_spaces(text, end):
+    while end < len(text) and text[end].isspace():
+        end += 1
+    return end
+
+
+def _sentence_end(text, index):
+    """Return the offset just past the terminator at `index`, its closers, spaces and tags."""
+    end = index + 1
+    while end < len(text) and text[end] in "\"')]}":
+        end += 1
+    end = _skip_spaces(text, end)
+    while end < len(text):
+        match = EVIDENCE_AT_START.match(text, end)
+        if not match:
+            break
+        end = _skip_spaces(text, match.end())
+    return end
+
+
 def _sentences(text):
     sentences = []
     start = 0
     index = 0
     while index < len(text):
-        if text[index] not in ".!?" or (text[index] == "." and index > 0
-                                         and index + 1 < len(text)
-                                         and text[index - 1].isdigit()
-                                         and text[index + 1].isdigit()):
+        if text[index] not in ".!?" or _is_decimal_point(text, index):
             index += 1
             continue
-        end = index + 1
-        while end < len(text) and text[end] in "\"')]}":
-            end += 1
-        while end < len(text) and text[end].isspace():
-            end += 1
-        while end < len(text):
-            match = EVIDENCE_AT_START.match(text, end)
-            if not match:
-                break
-            end = match.end()
-            while end < len(text) and text[end].isspace():
-                end += 1
+        end = _sentence_end(text, index)
         if end == len(text) or end > index + 1:
             sentence = text[start:end].strip()
             if sentence:
@@ -520,36 +531,57 @@ def _validate_citations(path, kind, sections, source_ids, front_matter, key_line
                                      "listed source is not cited: " + source_id))
 
 
-def _validate_numbers_and_urls(path, text, sections, findings):
-    source_lines = set()
+_NUMBER_MESSAGE = "number with a currency, percent, unit, or year needs a tag in its sentence"
+
+
+def _source_table_lines(sections):
+    lines = set()
     for section in sections:
         if section.title == "Sources":
             for group in _table_groups(section):
-                source_lines.update(line_no for line_no, _, _ in group)
+                lines.update(line_no for line_no, _, _ in group)
+    return lines
+
+
+def _validate_urls(path, text, sections, findings):
+    source_lines = _source_table_lines(sections)
     for offset, line in enumerate(text.splitlines(), 1):
-        if offset in source_lines:
-            continue
-        if URL_PATTERN.search(line):
+        if offset not in source_lines and URL_PATTERN.search(line):
             findings.append(_finding(path, offset, "url_outside_sources",
                                      "URLs may appear only in the Sources table"))
+
+
+def _untagged_numbers(text):
+    return sum(1 for sentence in _sentences(text)
+               if NUMBER_PATTERN.search(sentence) and not EVIDENCE_TAG.search(sentence))
+
+
+def _table_body_rows(group):
+    has_header = len(group) > 1 and group[1][2]
+    for index, (line_no, cells, is_separator) in enumerate(group):
+        if not is_separator and not (has_header and index == 0):
+            yield line_no, " | ".join(cells)
+
+
+def _number_rows(section):
+    """Yield (line, text) for each paragraph and table body row of a section."""
+    yield from _section_paragraphs(section)
+    for group in _table_groups(section):
+        yield from _table_body_rows(group)
+
+
+def _validate_numbers(path, sections, findings):
     for section in sections:
         if section.title == "Sources":
             continue
-        for line_no, paragraph in _section_paragraphs(section):
-            for sentence in _sentences(paragraph):
-                if NUMBER_PATTERN.search(sentence) and not EVIDENCE_TAG.search(sentence):
-                    findings.append(_finding(path, line_no, "number_citation",
-                                             "number with a currency, percent, unit, or year needs a tag in its sentence"))
-        for group in _table_groups(section):
-            has_header = len(group) > 1 and group[1][2]
-            for index, (line_no, cells, is_separator) in enumerate(group):
-                if is_separator or (has_header and index == 0):
-                    continue
-                row = " | ".join(cells)
-                for sentence in _sentences(row):
-                    if NUMBER_PATTERN.search(sentence) and not EVIDENCE_TAG.search(sentence):
-                        findings.append(_finding(path, line_no, "number_citation",
-                                                 "number with a currency, percent, unit, or year needs a tag in its sentence"))
+        for line_no, row in _number_rows(section):
+            for _ in range(_untagged_numbers(row)):
+                findings.append(_finding(path, line_no, "number_citation", _NUMBER_MESSAGE))
+
+
+def _validate_numbers_and_urls(path, text, sections, findings):
+    _validate_urls(path, text, sections, findings)
+    _validate_numbers(path, sections, findings)
 
 
 def _validate_placeholders(path, text, findings):

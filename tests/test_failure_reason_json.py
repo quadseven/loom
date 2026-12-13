@@ -55,6 +55,8 @@ class StickyCommentLogTest(unittest.TestCase):
                 script = (
                     "set -uo pipefail\n"
                     "python3() { cat > /dev/null; echo new body; }\n"
+                    # The write-time text check has its own tests.
+                    "public_write_ok() { :; }\n"
                     "NET_TIMEOUT=10 LOOM_ROOT=. LOG=\"$1\"\n"
                     + function
                     + "echo hi | upsert_sticky_comment example-owner/repo 7 '<!-- m -->' once\n")

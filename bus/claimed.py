@@ -19,8 +19,8 @@ how the issue settles.
   default branch. It lists outstanding live boxes in Proof due before
   closing. A held issue can carry `awaiting-live-check` into a later pass.
 
-An issue with a `loom:`, `needs:`, `needs-`, `ready-for-human` or `wontfix`
-label, an epic, or one with no acceptance boxes is never touched.
+An issue with a `loom:`, `needs:`, `needs-`, `ready-for-human`, `wontfix` or
+`hold` label, an epic, or one with no acceptance boxes is never touched.
 An unticked operator or decision box holds the issue open.
 LOOM_SETTLE_CLAIMED picks the mode:
 unset or `dry` logs what it would do and writes nothing, `on` writes, `off`
@@ -72,7 +72,7 @@ MAX_TEST_FILES = 10
 # head, and the merge gate takes that; the review check itself must succeed.
 PASSING = verify_data.GREEN_CONCLUSIONS + ("neutral",)
 HOLD_PREFIXES = ("loom:", "needs:", "needs-")
-HOLD_LABELS = ("ready-for-human", "epic", "wontfix")
+HOLD_LABELS = ("ready-for-human", "epic", "wontfix", "hold")
 
 _sleep = time.sleep
 _clock = time.monotonic
@@ -104,6 +104,14 @@ def mode(raw: str) -> str:
     if value in ("1", "on", "true", "yes"):
         return "on"
     return "off" if value in ("0", "off", "false", "no") else "dry"
+
+
+def unproven(raw: str) -> bool:
+    """LOOM_SETTLE_CLAIMED_UNPROVEN: whether a claimed issue with an unticked live
+    box may be closed unproven (the evidence close). Off unless set to a yes
+    word: with it off, settle-claimed closes only issues whose every box a
+    merged pull request proves."""
+    return raw.strip().lower() in ("1", "on", "true", "yes")
 
 
 def per_run(raw: str) -> int:

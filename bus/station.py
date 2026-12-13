@@ -471,7 +471,11 @@ REWRITE_COLLECT_PER_PASS = REWRITE_PER_PASS
 # for each failure in a row, at most REWRITE_RETRY, before another try; the
 # goal's record keeps {"count", "until"} per issue under "failed". It was
 # tried again on every run, so a few failing issues took most of each run's
-# slots (loom#3791).
+# slots (loom#3791). When the command fails for a second distinct issue
+# while a first is still backed off, the command itself is refusing, so the
+# goal's record also holds {"count", "until"} per repo under "cmd_holds":
+# no new rewrites for the repo start while the hold is live, on the same
+# ladder, and a collected answer ends it (loom#3934).
 REWRITE_FAIL_BACKOFF = 2 * 3600
 # Through the bot, a report is one short line (the goal's short name and the
 # report's first line) with a thread on it holding the full report.
@@ -559,6 +563,11 @@ ROLL_SIGNAL_EVERY = 3600
 ROLL_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,99}")
 PIN_SHIP_SETTLE = 3600
 PIN_SHIPS_FILE = "pin_ships.json"
+# The pinned cluster station runs the dashboard pin pass (bus.pin) from its
+# own pass when LOOM_PIN_TARGETS names a target and LOOM_DEPLOY=0 (loom#3864),
+# at most once every PIN_PASS_EVERY seconds; PIN_PASS_FILE keeps the last run.
+PIN_PASS_EVERY = 300
+PIN_PASS_FILE = "pin_pass.json"
 # Compare answers by "repo commit revision" for two full commit SHAs: whether
 # one carries the other never changes, so each pair is asked once (loom#2357).
 # A 404 or an answer with no status is never kept; the oldest go past the cap.
@@ -1231,6 +1240,7 @@ class Settings:
                  scope_model: str = "",
                  metrics_goal: str = "",
                  transcript_url: str = "",
+                 transcript_spool_dir: str = "",
                  fabric_key_ssm: str = "",
                  transcript_token_ssm: str = "",
                  watched: Optional[List[Tuple[str, str]]] = None,
@@ -1263,6 +1273,7 @@ class Settings:
                  disk_free_min_gb: float = DISK_FREE_MIN_GB,
                  settle_claimed: str = "off",
                  settle_claimed_max: int = claimed.PER_RUN,
+                 settle_claimed_unproven: bool = False,
                  ask_answerers: Sequence[str] = (),
                  claim_idle_hours: int = 0,
                  intake_per_run: int = READY_PER_RUN,
@@ -1337,6 +1348,9 @@ class Settings:
         # (bus/claimed.py). LOOM_SETTLE_CLAIMED_MAX caps the issues a run settles.
         self.settle_claimed = settle_claimed
         self.settle_claimed_max = settle_claimed_max
+        # LOOM_SETTLE_CLAIMED_UNPROVEN: let settle-claimed close a claimed issue
+        # unproven, with its live box unticked. Off by default.
+        self.settle_claimed_unproven = settle_claimed_unproven
         # LOOM_NO_TOPUP: provider lanes (anthropic) whose credit the operator
         # never tops up. Their slots held out of credit wait for the credit
         # to renew, so the lane-held invariant skips them. Empty (the
@@ -1428,6 +1442,7 @@ class Settings:
         self.metrics_reserve = metrics_reserve
         self.metrics_seconds = metrics_seconds
         self.transcript_url = transcript_url
+        self.transcript_spool_dir = transcript_spool_dir
         # SSM name of the Fabric workspace key (bus/fabric.py); empty, no question.
         self.fabric_key_ssm = fabric_key_ssm
         self.fabric_review_notes = fabric_review_notes
@@ -1498,6 +1513,7 @@ class Settings:
                    metrics_seconds=_positive_int(env.get("LOOM_METRICS_SECONDS", ""),
                                                  metrics.STEP_SECONDS),
                    transcript_url=env.get("LOOM_TRANSCRIPT_URL", "").strip(),
+                   transcript_spool_dir=env.get("LOOM_TRANSCRIPT_SPOOL_DIR", "").strip(),
                    fabric_key_ssm=env.get("LOOM_FABRIC_KEY_SSM", "").strip(),
                    fabric_review_notes=env.get("LOOM_FABRIC_REVIEW_NOTES", "").strip(),
                    review_sweep=review_sweep_mod.Config.from_env(env),
@@ -1543,6 +1559,8 @@ class Settings:
                                                 or env.get("LOOM_DISK_FREE_MIN_GB", "")),
                    settle_claimed=claimed.mode(env.get("LOOM_SETTLE_CLAIMED", "")),
                    settle_claimed_max=claimed.per_run(env.get("LOOM_SETTLE_CLAIMED_MAX", "")),
+                   settle_claimed_unproven=claimed.unproven(
+                       env.get("LOOM_SETTLE_CLAIMED_UNPROVEN", "")),
                    claim_idle_hours=stale_claims.idle_hours(env.get("LOOM_CLAIM_IDLE_HOURS", "")),
                    intake_per_run=_intake_per_run(env.get("LOOM_INTAKE_PER_RUN", "")),
                    intake_all=env.get("LOOM_INTAKE_ALL", "").strip().lower() not in ("0", "off", "no"),
@@ -2032,9 +2050,30 @@ def _with_chat_provenance(body: Any) -> Any:
     The webhook post and the bot call are the only two ways the station sends
     Discord text, so this is the one place that makes forgetting it impossible."""
     if isinstance(body, dict) and isinstance(body.get("content"), str) and body["content"].strip():
-        return dict(body, content=provenance.chat(body["content"], {"lane": "station"},
+        return dict(body, content=provenance.chat(body["content"], STATION_PROVENANCE,
                                                   limit=DISCORD_MAX))
     return body
+
+
+# The station runs no model: its posts say so, never `unknown` (loom#3988).
+STATION_PROVENANCE = {"engine": provenance.DETERMINISTIC, "model": provenance.NONE,
+                      "lane": "station"}
+
+
+def pass_run_id(started: float) -> str:
+    """The run a station pass's posts name: the pass's UTC start, to the
+    second, in the form the station log's timestamps can be matched against."""
+    return time.strftime("pass-%Y%m%dT%H%M%SZ", time.gmtime(started))
+
+
+def station_provenance(known: Dict[str, str], started: float) -> Dict[str, str]:
+    """`known`, a GitHub client's provenance, filled in for one station pass:
+    deterministic, no model, lane station, and this pass's run. A field the
+    caller already set is kept."""
+    for name, value in STATION_PROVENANCE.items():
+        known.setdefault(name, value)
+    known.setdefault("run", pass_run_id(started))
+    return known
 
 
 def post_webhook(url: str, payload: Dict[str, Any]) -> None:
@@ -5197,6 +5236,8 @@ class Station:
             if not isinstance(pr, dict) or not self._verify_link_fields(pr):
                 raise ValueError("unreadable linked pull request")
             if _covers_pr(issue, repo, pr):
+                if pr.get("state") == "closed" and pr.get("merged_at") is None:
+                    continue
                 merged, complete = self._closed_page([pr])
                 if not merged or not complete:
                     raise ValueError("linked pull request has no confirmed merge")
@@ -5237,9 +5278,15 @@ class Station:
         except RateLimited:
             raise
         except (GitHubError, OSError, ValueError) as err:
-            return branch, read, ("status %d" % err.status
-                                  if isinstance(err, GitHubError) and err.status
-                                  else type(err).__name__)
+            if isinstance(err, GitHubError) and err.status:
+                reason = "status %d" % err.status
+            elif isinstance(err, ValueError):
+                # Loom's own reads raise fixed ValueError messages; name the
+                # message so the log says which read failed (loom#3948).
+                reason = "ValueError: %s" % _clip(str(err), 120)
+            else:
+                reason = type(err).__name__
+            return branch, read, reason
 
     @staticmethod
     def _note_text(raw: Any) -> str:
@@ -6129,10 +6176,13 @@ class Station:
         for dep in released:
             if str(dep.number) in said:
                 continue
-            notify.post(self.gh, repo, number,
-                        "<!-- loom:after-release %d -->\nNot held by After: any more: "
-                        "%s was closed as not planned, so this ticket no longer waits "
-                        "for it." % (dep.number, dep.short), notify.RECORD)
+            # Routine progress: an event on the ticket's status, not a fresh
+            # comment (loom#3855). The client expands the status back into
+            # events, so the marker lookup above still reads it.
+            status.add(self.gh, repo, number,
+                       "<!-- loom:after-release %d -->\nNot held by After: any more: "
+                       "%s was closed as not planned, so this ticket no longer waits "
+                       "for it." % (dep.number, dep.short), self.now, self.s.authors)
             _say("%s#%d is no longer held by %s, closed as not planned"
                  % (repo, number, dep.short))
 
@@ -6302,21 +6352,17 @@ class Station:
         already judged for it: one it sent back for unbuilt criteria, or one
         a verify run found wanting (tickets.judged_pulls)."""
         names = _label_names(issue)
-        if set(names) & {REGRESSION, factory.REVERT_LABEL}:
-            return False
         blank = live_needles(issue.get("body")) == []
-        if blank and not _only_live_boxes_open(issue.get("body")):
+        if self._verify_before_build_excluded(issue, names, blank):
             return False
         number = int(issue["number"])
-        merged = self._merged_linked(repo, issue) or self._merged_cited(repo, issue)
+        merged = self._merged_for_verify(repo, issue)
         if not merged:
             return False
         texts = self._status_texts(repo, number)
         if any(t.startswith(tickets.FIX_MARKER) for t in texts):
             return False
-        judged = set(tickets.judged_pulls(texts))
-        fresh = [pr for pr in merged if isinstance(pr.get("number"), int)
-                 and pr["number"] not in judged]
+        fresh = self._fresh_verify_pulls(repo, merged, texts)
         if not fresh:
             return False
         pr = fresh[0]
@@ -6325,14 +6371,126 @@ class Station:
         labels.append("loom:merged")
         self.gh.rest("PUT", "/repos/%s/issues/%d/labels" % (repo, number), {"labels": labels})
         issue["labels"] = [{"name": n} for n in labels]
-        self._routine(repo, number, tickets.MERGED_FIRST_NOTE % (
-            int(pr["number"]), pr.get("merged_at"), str(pr["merge_commit_sha"])[:12]))
+        self._routine(repo, number, self._merged_verify_note(repo, pr))
         if blank:
             self._routine(repo, number, tickets.LIVE_RESTATE_NOTE)
             self._add_label(repo, number, "needs-brain")
         _say("%s#%d: merged pull request #%d may already do its work; verifying before any build"
              % (repo, number, int(pr["number"])))
         return True
+
+    @staticmethod
+    def _verify_before_build_excluded(issue: Dict[str, Any], names: List[str],
+                                      blank: bool) -> bool:
+        """Reject regression, revert, and unverifiable live tickets."""
+        return (bool(set(names) & {REGRESSION, factory.REVERT_LABEL})
+                or (blank and not _only_live_boxes_open(issue.get("body"))))
+
+    @staticmethod
+    def _merged_verify_note(repo: str, pr: Dict[str, Any]) -> str:
+        """Format status evidence for local and cross-repository merges."""
+        number = int(pr["number"])
+        merged_at = pr.get("merged_at")
+        commit = str(pr.get("merge_commit_sha"))[:12]
+        source_repo = str(pr.get("repository_full_name") or "")
+        if source_repo and source_repo.lower() != repo.lower():
+            return ("Pull request %s#%d (merged %s, merge commit %s) may already carry this "
+                    "ticket's work, so the ticket goes to a verify run before any build." % (
+                        source_repo, number, merged_at, commit))
+        return tickets.MERGED_FIRST_NOTE % (number, merged_at, commit)
+
+    def _merged_for_verify(self, repo: str, issue: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Return merged PRs linked locally or by an exact external Refs line."""
+        merged = self._merged_linked(repo, issue)
+        merged.extend(self._merged_external_refs(repo, issue))
+        return merged if merged else self._merged_cited(repo, issue)
+
+    @staticmethod
+    def _fresh_verify_pulls(repo: str, merged: List[Dict[str, Any]],
+                            texts: List[str]) -> List[Dict[str, Any]]:
+        """Filter merges already judged in the ticket's status history."""
+        judged = set(tickets.judged_pulls(texts))
+        return [pr for pr in merged if Station._verify_pull_is_fresh(pr, repo, judged, texts)]
+
+    @staticmethod
+    def _verify_pull_is_fresh(pr: Dict[str, Any], repo: str, judged: set,
+                              texts: List[str]) -> bool:
+        """Whether this merge still needs a verify pass for the ticket."""
+        pr_number = pr.get("number")
+        if not isinstance(pr_number, int):
+            return False
+        source_repo = str(pr.get("repository_full_name") or "")
+        if source_repo and source_repo.lower() != repo.lower():
+            marker = "Pull request %s#%d " % (source_repo, pr_number)
+            return not any(text.startswith(marker) for text in texts)
+        return pr_number not in judged
+
+    def _merged_external_refs(self, repo: str, issue: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Merged PRs in another repository that explicitly reference this
+        ticket. Timeline mentions alone are too broad: the PR must carry its
+        exact Refs OWNER/REPO#N line and merge into its default branch."""
+        number = int(issue.get("number", 0))
+        timeline = self._paginate("/repos/%s/issues/%d/timeline?per_page=100" % (repo, number))
+        found = []
+        seen = set()
+        for event in timeline:
+            reference = self._external_pull_reference(event, repo)
+            if reference is None:
+                continue
+            source_repo, pull_number = reference
+            key = (source_repo.lower(), pull_number)
+            if key in seen:
+                continue
+            seen.add(key)
+            pr = self._external_pull(source_repo, pull_number)
+            if pr and self._external_pull_matches(pr, repo, number, source_repo):
+                pr["repository_full_name"] = source_repo
+                found.append(pr)
+        return sorted(found, key=lambda pr: str(pr.get("merged_at") or ""), reverse=True)
+
+    @staticmethod
+    def _external_pull_reference(event: Any, repo: str) -> Optional[Tuple[str, int]]:
+        """Return a valid external pull-request reference from a timeline event."""
+        if not isinstance(event, dict) or event.get("event") != "cross-referenced":
+            return None
+        source = (event.get("source") or {}).get("issue") or {}
+        if not isinstance(source.get("pull_request"), dict):
+            return None
+        source_repo = str((source.get("repository") or {}).get("full_name") or "")
+        if not source_repo:
+            repository_url = str(source.get("repository_url") or "")
+            match = re.search(r"/repos/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)$", repository_url)
+            source_repo = match.group(1) if match else ""
+        pull_number = source.get("number")
+        if (not isinstance(pull_number, int)
+                or not tickets.REPO_RE.fullmatch(source_repo)
+                or source_repo.lower() == repo.lower()):
+            return None
+        return source_repo, pull_number
+
+    def _external_pull(self, repo: str, number: int) -> Optional[Dict[str, Any]]:
+        """Read an external PR, ignoring only a timeline reference that is gone."""
+        try:
+            result = self.gh.rest("GET", "/repos/%s/pulls/%d" % (repo, number)).data
+        except GitHubError as err:
+            if err.status == 404:
+                return None
+            raise
+        return dict(result) if isinstance(result, dict) else None
+
+    def _external_pull_matches(self, pr: Dict[str, Any], repo: str, number: int,
+                               source_repo: str) -> bool:
+        """Require an exact reference and a merge to the source default branch."""
+        exact_ref = re.compile(r"^Refs\s+%s#%d\b" %
+                               (re.escape(repo), number), re.I | re.M)
+        if not exact_ref.search(str(pr.get("body") or "")):
+            return False
+        base = pr.get("base") or {}
+        base_repo = (base.get("repo") or {}).get("full_name") or source_repo
+        return (bool(pr.get("merged_at") and pr.get("merge_commit_sha"))
+                and str(base_repo).lower() == source_repo.lower()
+                and bool(base.get("ref"))
+                and str(base.get("ref")) == self._default_branch(source_repo))
 
     def _live_fix(self, repo: str, number: int, found: Optional[Tuple[tickets.Fix, Any]]
                   ) -> Tuple[Optional[tickets.Fix], Any]:
@@ -8222,7 +8380,14 @@ class Station:
                     how, int(pr["number"]), str(pr["merge_commit_sha"])[:12], lane, model))
         key = "%s#%d" % (repo, number)
         try:
-            brain.move(self.gh, repo, number, "shipped", note=note)
+            # A malformed note fails here, before the label moves, as it did
+            # when the move carried it.
+            brain._check_written_text(note)
+            # The move without a note, and the note as a status event: a
+            # routine lifecycle step edits the ticket's one status comment
+            # instead of posting a new comment that emails every watcher
+            # (loom#3826).
+            brain.move(self.gh, repo, number, "shipped", note=None)
         except RateLimited:
             raise
         except ShadowHeld as err:
@@ -8241,9 +8406,34 @@ class Station:
                 return True
             self._deployed_seen(key, True)
             return False
+        self._ship_status(repo, number, note)
         self._deployed_seen(key, False)
         _say("shipped %s#%d: %s carries #%d" % (repo, number, what, int(pr["number"])))
         return True
+
+    def _ship_status(self, repo: str, number: int, note: str) -> None:
+        """Record the shipped note in the ticket's status (status.add): its
+        status comment edited in place, or the body's status section. When
+        that write fails, the note is posted as its own comment, as it was
+        before loom#3826, so the ship is never left without its record. Only
+        the error's type and status code are said: a GitHubError's text can
+        carry a request URL or body."""
+        try:
+            status.add(self.gh, repo, number, note, self.now, self.s.authors)
+            return
+        except RateLimited:
+            raise
+        except GitHubError as err:
+            _say("shipped %s#%d; its status write failed (%s %s), posting the note "
+                 "as a comment" % (repo, number, type(err).__name__,
+                                   getattr(err, "status", "") or ""))
+        try:
+            notify.post(self.gh, repo, number, note, notify.SHIPPED)
+        except RateLimited:
+            raise
+        except GitHubError as err:
+            _say("shipped %s#%d but could not record its note (%s %s)" % (
+                repo, number, type(err).__name__, getattr(err, "status", "") or ""))
 
     def _ship_fallback(self, repo: str, number: int, note: str) -> bool:
         """Retry a failed shipped move after checking the issue is still merged.
@@ -8271,7 +8461,7 @@ class Station:
             kept = brain._moved_labels(names, "shipped", None)
             self.gh.rest("PUT", "/repos/%s/issues/%d/labels" % (repo, number),
                          {"labels": kept})
-            notify.post(self.gh, repo, number, note, notify.SHIPPED)
+            self._ship_status(repo, number, note)
             return True
         except RateLimited:
             raise
@@ -13473,9 +13663,10 @@ class Station:
     def _rewrite_goal(self, key: str, repo: str, goal: int, rec: Dict[str, Any],
                       budget: int, cmds: Dict[str, str],
                       jobs: Optional[Dict[str, Any]] = None) -> int:
-        """Start oldest-first the rewrites the goal's hourly allowance and the
-        pass allow, each as a background agent job kept in `jobs`
-        (_start_rewrite); returns how many started."""
+        """Start oldest-first the rewrites the goal's hourly allowance, the
+        pass, and any live command hold on the repo allow, each as a
+        background agent job kept in `jobs` (_start_rewrite); returns how
+        many started."""
         jobs = {} if jobs is None else jobs
         runs = [t for t in rec.get("runs", []) if isinstance(t, (int, float))
                 and 0 <= self.now - t < 3600]
@@ -13485,6 +13676,8 @@ class Station:
                        or not 0 <= self.now - at < REWRITE_RETRY]:
             del tried[number]
         failed = self._rewrite_backoffs(rec)
+        if self.now < self._rewrite_cmd_holds(rec).get(repo, {}).get("until", 0):
+            return 0  # the repo's agent command is failing across issues
         room = min(REWRITE_PER_HOUR - len(runs), budget)
         if room <= 0:
             return 0
@@ -13564,6 +13757,52 @@ class Station:
         wait = min(REWRITE_RETRY, REWRITE_FAIL_BACKOFF * 2 ** min(count - 1, 16))
         failed[str(number)] = {"count": count, "until": self.now + wait}
         rec["failed"] = failed
+
+    def _rewrite_cmd_holds(self, rec: Dict[str, Any]) -> Dict[str, Dict[str, float]]:
+        """The goal record's command holds, by repo, without malformed entries
+        or ones a full REWRITE_RETRY past their end: a hold that long ended
+        no longer stops new rewrites (loom#3934)."""
+        holds = rec.get("cmd_holds")
+        holds = holds if isinstance(holds, dict) else {}
+        kept = {r: h for r, h in holds.items()
+                if isinstance(r, str) and r and isinstance(h, dict)
+                and self._num(h.get("until")) and self._num(h.get("count"))
+                and self.now - h["until"] < REWRITE_RETRY}
+        if kept:
+            rec["cmd_holds"] = kept
+        else:
+            rec.pop("cmd_holds", None)
+        return kept
+
+    def _rewrite_cmd_hold(self, rec: Dict[str, Any], repo: str, number: int) -> None:
+        """Record that the agent command refused a rewrite for `number`: when
+        another distinct issue of the repo is still inside its backoff, the
+        command itself is failing, so new rewrites for the whole repo wait
+        REWRITE_FAIL_BACKOFF, doubled per distinct failed issue, at most
+        REWRITE_RETRY; a wave that fails after the hold expired escalates by
+        one issue. One issue failing alone stays the per-issue backoff's job,
+        and the failures keep being recorded: the invariant stays truthful,
+        the storm just stops (loom#3934)."""
+        failed = self._rewrite_backoffs(rec)
+        holds = self._rewrite_cmd_holds(rec)
+        held = holds.get(repo) or {}
+        live = sum(1 for n, f in failed.items()
+                   if n != str(number) and f["until"] > self.now)
+        if not held and not live:
+            return
+        if held and not live and self.now > held["until"]:
+            count = int(held["count"]) + 1
+        else:
+            count = max(int(held.get("count", 0)), live + 1, 1)
+        wait = min(REWRITE_RETRY, REWRITE_FAIL_BACKOFF * 2 ** min(count - 2, 16))
+        until = self.now + wait
+        if until <= held.get("until", 0):
+            return
+        holds[repo] = {"count": count, "until": until}
+        rec["cmd_holds"] = holds
+        _say("rewrite %s: the agent command has failed for %d issue(s); new "
+             "rewrites wait until %s"
+             % (repo, count, time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(until))))
 
     def _rewrite_failed(self, repo: str, number: int, err: Exception) -> None:
         _say("rewrite %s#%d wrote nothing: %s" % (repo, number, err))
@@ -13650,6 +13889,7 @@ class Station:
                 rec["tried"].pop(str(number), None)
             if isinstance(rec, dict):
                 self._rewrite_back_off(rec, number)
+                self._rewrite_cmd_hold(rec, repo, number)
             self._rewrite_failed(repo, number, err)
             command_failed = True
             action = ""
@@ -13665,9 +13905,18 @@ class Station:
         self._rewrite_procs.pop(job_key, None)
         shutil.rmtree(folder, ignore_errors=True)
         # The command answered (or the job ended some other way): the next
-        # command failure starts the backoff from its first step again.
-        if not command_failed and isinstance(rec, dict) and isinstance(rec.get("failed"), dict):
-            rec["failed"].pop(str(number), None)
+        # command failure starts the backoff from its first step again, and
+        # the repo's command hold ends (loom#3934).
+        if not command_failed and isinstance(rec, dict):
+            if isinstance(rec.get("failed"), dict):
+                rec["failed"].pop(str(number), None)
+            holds = rec.get("cmd_holds")
+            if isinstance(holds, dict) and holds.pop(repo, None) is not None:
+                if action:
+                    _say("rewrite %s: the agent command answered; its hold on "
+                         "new rewrites ends" % repo)
+                if not holds:
+                    rec.pop("cmd_holds", None)
         if action:
             _say("rewrite %s#%d: %s" % (repo, number, action))
             self._event("rewrite_succeeded", action, "%s#%d" % (repo, number))
@@ -15571,7 +15820,11 @@ class Station:
         if not pulls or len(pulls) > claimed.MAX_PULLS or number in self._unmerged_refs[repo]:
             return 0
         try:
-            if self.s.settle_claimed == "on" and evidence_close.boxes(body):
+            # The evidence close may close a claimed issue unproven, its live box
+            # unticked (owner ruling 2026-11-19); it runs only when
+            # LOOM_SETTLE_CLAIMED_UNPROVEN opts in.
+            if (self.s.settle_claimed == "on" and self.s.settle_claimed_unproven
+                    and evidence_close.boxes(body)):
                 if self._evidence is None:
                     self._evidence = self._evidence_pass()
                 verdict = self._evidence_close(repo, issue, linked=pulls)
@@ -16854,18 +17107,25 @@ class Station:
     def _report_transcript_coverage(self, runs: Optional[List[invariants.Run]]) -> None:
         if not runs:
             return
-        if not (self.s.transcript_url and self.s.transcript_token_ssm):
+        direct = bool(self.s.transcript_url and self.s.transcript_token_ssm)
+        if not direct and not self.s.transcript_spool_dir:
             _say("transcript coverage: dashboard upload settings are missing")
             return
-        token = self._transcript_token()
-        if token is None:
-            return
-        try:
-            url = brain_memory.dashboard_url(self.s.transcript_url, transcripts.COVERAGE_PATH)
-            slots = self.fetch_transcript_coverage(url, token).get("slots")
-        except (OSError, ValueError):
-            _say("transcript coverage: dashboard read unavailable")
-            return
+        if direct:
+            token = self._transcript_token()
+            if token is None:
+                return
+            try:
+                url = brain_memory.dashboard_url(self.s.transcript_url, transcripts.COVERAGE_PATH)
+                slots = self.fetch_transcript_coverage(url, token).get("slots")
+            except (OSError, ValueError):
+                _say("transcript coverage: dashboard read unavailable")
+                return
+        else:
+            slots = transcripts.coverage_slots(self.s.transcript_spool_dir, self.now)
+            if slots is None:
+                _say("transcript coverage: dashboard read unavailable")
+                return
         if not isinstance(slots, list) or not all(isinstance(slot, str) for slot in slots):
             _say("transcript coverage: dashboard sent an invalid slot list")
             return
@@ -16874,12 +17134,22 @@ class Station:
             _say("transcript coverage: no stored run in the last 24 hours for " + ", ".join(sorted(missing)))
 
     def upload_transcripts(self) -> None:
-        """Upload each finished run's transcript to the dashboard once. A
+        """Upload or spool each finished run's transcript once. A
         failed upload is tried again on the next pass, UPLOAD_TRIES times in
         all. The first pass records the runs already finished as old: only
         runs that finish after uploads are turned on are sent."""
-        if not (self.s.transcript_url and self.s.transcript_token_ssm):
+        direct = bool(self.s.transcript_url and self.s.transcript_token_ssm)
+        spool = self.s.transcript_spool_dir if not direct else ""
+        if not direct and not spool:
             return
+        if spool:
+            try:
+                removed = transcripts.prune_spool(spool, time.time())
+            except OSError as err:
+                _say("could not inspect the transcript spool (%s)" % type(err).__name__)
+                return
+            if removed:
+                _say("removed %d expired transcript spool file(s)" % removed)
         path = os.path.join(self.state, "transcripts.json")
         ledger = _read_json(path, None)
         first = ledger is None
@@ -16887,6 +17157,13 @@ class Station:
             ledger = {}
         if not isinstance(ledger, dict):
             raise StateError("state file %s does not hold an object" % path)
+        # A cluster may inherit the direct uploader's ledger. Turning on the
+        # spool must not backfill every old lane run missing from that ledger.
+        spool_started = ledger.get("__spool_started__") if spool else None
+        if spool and not isinstance(spool_started, (int, float)):
+            spool_started = int(time.time())
+            ledger["__spool_started__"] = spool_started
+            _write_json(path, ledger)
         token: Optional[str] = None
         sent = 0
         for key, tick, build in self._transcript_runs():
@@ -16896,7 +17173,7 @@ class Station:
                 continue
             if not isinstance(rec, int) or isinstance(rec, bool) or sent >= UPLOAD_PER_PASS:
                 continue
-            if token is None:
+            if direct and token is None:
                 token = self._transcript_token()
                 if token is None:
                     return
@@ -16908,6 +17185,21 @@ class Station:
                 _say("skipped the transcript of %s: %s" % (key, err))
                 self._record(ledger, key, tick, "no ticket")
                 _write_json(path, ledger)
+                continue
+            if spool:
+                finished = datetime.fromisoformat(body["finished_at"].replace("Z", "+00:00"))
+                if finished.timestamp() < spool_started:
+                    self._record(ledger, key, tick, "old")
+                    _write_json(path, ledger)
+                    continue
+                try:
+                    transcripts.spool_body(spool, key, tick, body)
+                except (OSError, ValueError) as err:
+                    _say("could not spool the transcript of %s (%s)" % (key, type(err).__name__))
+                    return
+                self._record(ledger, key, tick, "spooled")
+                _write_json(path, ledger)
+                sent += 1
                 continue
             try:
                 self.upload(self.s.transcript_url, token, body)
@@ -19611,7 +19903,7 @@ class Station:
                 _say("cannot list lane %s's inbox, so no lane log is removed: %s" % (lane, err))
                 return None
         pending: Set[str] = set()
-        if self.s.transcript_url and self.s.transcript_token_ssm:
+        if (self.s.transcript_url and self.s.transcript_token_ssm) or self.s.transcript_spool_dir:
             ledger = _read_json(os.path.join(self.state, "transcripts.json"), None, strict=False)
             if not isinstance(ledger, dict):
                 return None
@@ -20132,6 +20424,28 @@ class Station:
         self._remote_ticker = remote_checks.Ticker(make, _say)
         self._remote_ticker.start()
 
+    def run_pinned_pin_pass(self) -> None:
+        """Run the dashboard pin pass (bus.pin) from the station pass in
+        pinned mode (loom#3864). The cluster pod runs the pinned tarball with
+        no .git and LOOM_DEPLOY=0, so nothing else calls the pass and it reads
+        the revision from the API. It runs only when LOOM_PIN_TARGETS names a
+        target, and at most once every PIN_PASS_EVERY seconds."""
+        if not os.environ.get("LOOM_PIN_TARGETS", "").strip():
+            return
+        if os.environ.get("LOOM_DEPLOY", "1") != "0":
+            return
+        path = os.path.join(self.state, PIN_PASS_FILE)
+        saved = _read_json(path, {}, strict=False)
+        last = saved.get("at") if isinstance(saved, dict) else None
+        if isinstance(last, (int, float)) and not isinstance(last, bool) \
+                and 0 <= self.now - last < PIN_PASS_EVERY:
+            return
+        from . import pin
+        if pin.main():
+            _say("pin pass failed; will retry on the next station pass")
+            return
+        _write_json(path, {"at": self.now})
+
     def run_pass(self) -> None:
         self.start_remote_check_ticker()
         self.capture_pod_logs()
@@ -20167,6 +20481,15 @@ class Station:
                 raise
             except (GitHubError, OSError, runners.ReportError) as err:
                 _say("tend_remote_checks failed: %s" % err)
+            # The pinned cluster station has no other caller for the dashboard
+            # pin pass; it runs here, throttled, before the heavy reads
+            # (loom#3864). Its own client spends no part of the pass target.
+            try:
+                self._timed(self.run_pinned_pin_pass)
+            except RateLimited:
+                raise
+            except (GitHubError, OSError, ValueError) as err:
+                _say("run_pinned_pin_pass failed: %s" % err)
             self.report_outcomes()
             # A ticket left loom:running after its run ended counts as lane
             # load, so it is settled before queued tickets look for a lane.
@@ -20508,6 +20831,7 @@ def run(settings: Settings, gh: Optional[GitHub] = None, **hooks: Any) -> int:
         # The cross-host guard (loom#3050), when LOOM_STATION_LEASE=1: only the
         # station holding the lease runs, and its state writes are fenced by
         # the lease's epoch. The flock above stays as the same-host guard.
+        keeper = None
         try:
             lease = station_lease.select(os.environ, settings.home)
             if lease is not None:
@@ -20515,6 +20839,10 @@ def run(settings: Settings, gh: Optional[GitHub] = None, **hooks: Any) -> int:
                     _say("another station holds the lease; standing down")
                     return 0
                 state_store.use(station_lease.FencedStore(state_store.active(), lease))
+                # Beat through the pass's silent steps (loom#3624): a step
+                # longer than the TTL with no state write would otherwise
+                # lose the lease to a standby mid-pass.
+                keeper = station_lease.Keeper.begin(os.environ, settings.home, lease)
         except (ValueError, StateError) as err:
             _say("stopping: %s" % err)
             return 1
@@ -20523,6 +20851,8 @@ def run(settings: Settings, gh: Optional[GitHub] = None, **hooks: Any) -> int:
             return _inbox_pass(settings, state, gh, hooks, lease)
         finally:
             _disarm_pass_deadline(deadline)
+            if keeper is not None:
+                keeper.stop()
     finally:
         os.close(fd)
 
@@ -20566,7 +20896,7 @@ def _locked_pass(settings: Settings, state: str, gh: Optional[GitHub],
         from .github import app_auth_from_env
         gh = GitHub(app_auth_from_env())
         gh.status_in_body = True
-        getattr(gh, "provenance", {}).setdefault("lane", "station")
+        station_provenance(getattr(gh, "provenance", {}), time.time())
         # The operator budget is read only with an operator credential the
         # environment names. An App-only station has none, and each read
         # failed and logged a line every retry (loom#3304).

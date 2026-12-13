@@ -27,7 +27,9 @@ jobs:
     # sample has no per-day history, but puts a successful main run at 88% of
     # the old cap. Raising both jobs to 30m gives the measured run ~70% extra
     # time for runner variance and growth while bounding stuck tests.
-    timeout-minutes: 30
+    # The suite has since grown past 9,000 tests and the macOS run reached the
+    # 30m cap after finishing, so this job alone now gets 40m. Linux stays at 30m.
+    timeout-minutes: 40
     steps:
       # Pinned by commit SHA: the station deploys what this job passes, so a
       # moved tag must not change what runs here (tests/test_ci_supply_chain.py).

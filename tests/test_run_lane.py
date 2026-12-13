@@ -148,6 +148,17 @@ if [ "$1" = api ]; then
         "${FAKE_THREAD_PATH:-fix.txt}" "$number" "$name" "${FAKE_THREAD_REPLY:-a finding}"
       exit 0 ;;
   esac
+  # The claim guard (lanes/github-bin/claim_guard.py) reads the open pull
+  # requests from a branch: there is one only when $FAKE_GH_CLAIM is set, and
+  # it carries that one label. A number it reads as an issue, below.
+  claim='' pulls=''
+  [ -z "${FAKE_GH_CLAIM:-}" ] || claim="{\\"name\\":\\"$FAKE_GH_CLAIM\\"}"
+  pull='{"number":%s,"state":"open","updated_at":"%s","labels":[%s]}'
+  case "$#:$2" in
+    "2:repos/"*"/pulls?state=open"*)
+      [ -z "$claim" ] || pulls="$(printf "$pull" 7 "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$claim")"
+      printf '[%s]\\n' "$pulls"; exit 0 ;;
+  esac
   # The shadow guard reads an issue before it lets a close go: the issue
   # carries the one label $FAKE_GH_ISSUE_LABEL (a factory incident's default)
   # and is in state $FAKE_GH_ISSUE_STATE (default open); issue 404 is missing.
@@ -557,6 +568,16 @@ if [ "${1:-}" = run ]; then
 fi
 args="$*"; args=''', 1)
 
+# The fake aws's variable for the default deny-list parameter, and the one
+# invented term it holds in every lane run here.
+DENY_SECRET = "FAKE_SECRET__infra_leak_scan_deny_list"
+DENY_TERM = "Zorvanthide"
+# What a script that sources a runner function which posts needs for the
+# write-time text check: the shared check and the deny-list parameter the
+# runner sets at its top.
+WRITE_CHECK = ('. "%s/lanes/public_text.sh"\nLEAK_DENY_SSM=/infra/leak-scan/deny-list\n'
+               % RUNNER.parent.parent)
+
 # Fake aws: `ssm get-parameter --name N` prints $FAKE_SECRET_<N with / as _>
 # or fails like a missing parameter.
 FAKE_AWS = """#!/usr/bin/env bash
@@ -865,6 +886,12 @@ print('leak guard: clean (shape patterns only)')
             "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
             "LOOM_GITHUB_APP_ID": "124", "LOOM_APP_TOKEN_CMD": str(self.default_mint),
+            # The claim guard's one-minute read cache, this test's own.
+            "CLAIM_GUARD_CACHE": str(Path(self._tmp.name) / "claim-guard"),
+            # The shared deny-list the write-time text check reads through the
+            # fake aws before a sticky comment or an ask (loom#3845): one
+            # invented term, so ordinary lane text passes.
+            DENY_SECRET: DENY_TERM,
             **env,
         }
 
@@ -2534,11 +2561,12 @@ printf '%s\\n' '{json.dumps(event)}'
 
     FIX_BRANCH = "loom/42-fix-the-thing"
 
-    def fix_brief(self, with_head=False, check="lint", resume=None):
+    def fix_brief(self, with_head=False, check="lint", resume=None, claim=""):
         """A station fix brief for PR 7, whose branch is already on the remote
         with the lane's first commit. `with_head`: the brief names that commit
         as the head its checks failed on, as the station's does. `resume`: the
-        kept -timedout- branch the station names in the brief, if any."""
+        kept -timedout- branch the station names in the brief, if any.
+        `claim`: the station's lane claim label the brief names."""
         work = Path(self._tmp.name) / "pr-work"
         git("clone", "-q", str(self.remote), str(work))
         git("checkout", "-q", "-b", self.FIX_BRANCH, cwd=work)
@@ -2558,7 +2586,7 @@ printf '%s\\n' '{json.dumps(event)}'
             % (self.FIX_BRANCH, check, marker)))
         name = tickets.ticket_name("example/repo", 42, 2)
         self.drop_brief(name + ".md", tickets.render_brief("example/repo", issue, "codex", 2, fix,
-                                                           resume=resume))
+                                                           resume=resume, claim=claim))
         return name, self.remote_head(self.FIX_BRANCH)
 
     def keep_edits(self, side, start, text, name="earlier.txt"):
@@ -4249,6 +4277,28 @@ exec /usr/bin/git "$@"
         filed = self.log.read_text()
         self.assertIn("it changes `.github/workflows/someonexy.yml`", filed)
         self.assertNotIn("@someone", filed)
+
+    def test_a_fix_round_pushes_nothing_onto_a_pull_request_another_agent_claimed(self):
+        name, before = self.fix_brief(claim="claim:operator")
+        result = self.run_lane(FAKE_GH_CLAIM="claim:claude")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.remote_head(self.FIX_BRANCH), before)
+        self.assertTrue((self.inbox / "failed" / (name + ".md")).exists())
+        log = (self.loom / "logs" / "codex" / (name + ".log")).read_text()
+        self.assertIn("failed: [transient] nothing pushed: the claim guard refused the push to %s"
+                      % self.FIX_BRANCH, log)
+        self.assertIn("is claimed by claim:claude", log)
+        self.assertIn("whose claim is claim:operator", log)
+        self.assertFalse(any(c.startswith("gh pr comment") for c in self.calls()))
+
+    def test_a_fix_round_pushes_onto_the_stations_own_claim(self):
+        name, before = self.fix_brief(claim="claim:operator")
+        result = self.run_lane(FAKE_GH_CLAIM="claim:operator")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        after = self.remote_head(self.FIX_BRANCH)
+        self.assertNotEqual(after, before)
+        self.assertIn("gh api repos/example/repo/pulls?state=open&per_page=10&head=example%%3A%s"
+                      % self.FIX_BRANCH.replace("/", "%2F"), self.calls())
 
     def test_a_fix_brief_whose_branch_moved_during_the_run_is_parked_as_branch_moved(self):
         name, before = self.fix_brief()
@@ -6697,6 +6747,138 @@ printf '%s\\n%s' "$FAKE_BODY" "$FAKE_STATUS"
                                    "FAKE_KEY": "fake-go-key", **env},
                               capture_output=True, text=True)
 
+    # A codex lane held by its own run's usage limit asks codex again (loom#3747).
+    FAKE_CODEX_PROBE = """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$FAKE_CODEX_ARGS"
+printf 'pwd=%s home=%s\\n' "$PWD" "$CODEX_HOME" >> "$FAKE_CODEX_ARGS"
+case "$FAKE_CODEX" in
+  ok) echo ok; exit 0 ;;
+  limit) echo "ERROR: You've hit your usage limit. Try again in 3 hours." >&2; exit 1 ;;
+  signin) echo "error: authentication failed" >&2; exit 1 ;;
+esac
+exit 1
+"""
+    CODEX_SLOTS = ["codex", "codex-2", "codex-3", "codex-4"]
+
+    def hold_codex(self, slots=None, probed_at=None):
+        usage = self.loom / "state" / "usage"
+        usage.mkdir(parents=True, exist_ok=True)
+        until = int(time.time()) + 5 * 86400
+        for slot in slots or self.CODEX_SLOTS:
+            (usage / (slot + ".json")).write_text(json.dumps(
+                {"lane": slot, "at": int(time.time()), "available": False,
+                 "reason": "limit: provider limit reached; lane waits until 2026-12-08T19:32:00Z",
+                 "retry_at": until}) + "\n")
+        if probed_at is not None:
+            (usage / "codex.limit-probe").write_text("%d\n" % probed_at)
+        return until
+
+    def codex_probe(self, outcome, slot="codex", model=None):
+        self.write_tool(self.bin / "codex", self.FAKE_CODEX_PROBE)
+        args = self.home / "codex-args"
+        (self.home / ".codex").mkdir(parents=True, exist_ok=True)
+        (self.home / ".codex" / "auth.json").write_text("{}")
+        script = (RUNNER.parent / "agent_cli.sh").read_text() + self.source_functions(
+            "codex_limit_held_slots", "codex_limit_lifted",
+            "write_beat", "limited_models_json", "utc",
+            "setting_var", "lane_var", "lane_setting") + (
+            'LIMIT_RECHECK=1800 CODEX_LIMIT_PROBE_TIMEOUT=20\n'
+            'CODEX_LIMIT_REASON="limit: provider limit reached"\n'
+            'CODEX_LIMIT_PROMPT="Reply with the single word ok."\n'
+            'LOOM_ROOT=' + str(RUNNER.parent.parent) + '\n'
+            'SLOT=' + slot + ' LANE=codex BEAT="$LOOM_HOME/state/usage/$SLOT.json"\n'
+            'codex_limit_lifted; echo "rc=$?"')
+        result = subprocess.run(["bash", "-c", script, "bash"],
+                                env={**self.lane_env(), "LOOM_HOME": str(self.loom),
+                                     "TMPDIR": str(self.home), "FAKE_CODEX": outcome,
+                                     **({"LOOM_CODEX_MODEL": model} if model is not None else {}),
+                                     "FAKE_CODEX_ARGS": str(args)},
+                                capture_output=True, text=True)
+        calls = args.read_text() if args.exists() else ""
+        return result, calls
+
+    def test_a_codex_lane_held_by_a_usage_limit_comes_back_when_codex_answers_again(self):
+        # 2026-11-29: after an early reset all four codex slots sat on "lane
+        # waits until 2026-12-04" and were freed by hand.
+        self.hold_codex(probed_at=int(time.time()) - 1801)
+        result, calls = self.codex_probe("ok", slot="codex-3")
+        self.assertEqual(result.stdout.strip(), "rc=0", result.stderr)
+        for slot in self.CODEX_SLOTS:
+            beat = self.beat(slot)
+            self.assertTrue(beat["available"], slot)
+            self.assertEqual(beat["reason"], "", slot)
+        # One minimal call: read-only, no repository, the lowest effort, the
+        # one-line prompt, in an empty folder with a lane home of its own.
+        self.assertEqual(calls.count("exec "), 1, calls)
+        self.assertIn("--skip-git-repo-check --sandbox read-only", calls)
+        self.assertIn("--model gpt-test-default", calls)
+        self.assertIn('model_reasoning_effort="minimal"', calls)
+        self.assertIn("Reply with the single word ok.", calls)
+        self.assertIn("pwd=" + str(self.home) + "/codex-limit-probe.", calls)
+        self.assertNotIn("home=" + str(self.home / ".codex") + "\n", calls)
+        self.assertFalse(list(self.home.glob("codex-limit-probe.*")), "the probe folder is left behind")
+        # The next hold starts its own window.
+        self.assertFalse((self.loom / "state/usage/codex.limit-probe").exists())
+
+    def test_a_codex_probe_that_hits_the_limit_again_keeps_the_hold_at_the_stated_reset(self):
+        self.hold_codex(probed_at=int(time.time()) - 1801)
+        before = int(time.time())
+        result, _ = self.codex_probe("limit")
+        self.assertEqual(result.stdout.strip(), "rc=1", result.stderr)
+        for slot in self.CODEX_SLOTS:
+            beat = self.beat(slot)
+            self.assertFalse(beat["available"], slot)
+            self.assertTrue(beat["reason"].startswith("limit: provider limit reached; lane waits until"), beat)
+            self.assertGreaterEqual(beat["retry_at"], before + 3 * 3600 - 5)
+            self.assertLessEqual(beat["retry_at"], before + 3 * 3600 + 120)
+
+    def test_a_codex_probe_that_fails_another_way_keeps_the_hold_as_it_was(self):
+        until = self.hold_codex(probed_at=int(time.time()) - 1801)
+        result, _ = self.codex_probe("signin")
+        self.assertEqual(result.stdout.strip(), "rc=1", result.stderr)
+        for slot in self.CODEX_SLOTS:
+            beat = self.beat(slot)
+            self.assertFalse(beat["available"], slot)
+            self.assertEqual(beat["retry_at"], until, slot)
+
+    def test_a_codex_lane_asks_again_only_once_per_recheck_window(self):
+        self.hold_codex(probed_at=int(time.time()) - 60)
+        result, calls = self.codex_probe("ok")
+        self.assertEqual(result.stdout.strip(), "rc=1", result.stderr)
+        self.assertEqual(calls, "")
+        self.assertFalse(self.beat("codex")["available"])
+
+    def test_a_codex_hold_that_is_not_the_usage_limit_is_never_probed(self):
+        usage = self.loom / "state" / "usage"
+        usage.mkdir(parents=True, exist_ok=True)
+        (usage / "codex.json").write_text(json.dumps(
+            {"lane": "codex", "at": int(time.time()), "available": False,
+             "reason": "limit: model gpt-x not found by the agent CLI; lane waits until 2026-12-08T19:32:00Z",
+             "retry_at": int(time.time()) + 3600}) + "\n")
+        result, calls = self.codex_probe("ok")
+        self.assertEqual(result.stdout.strip(), "rc=1", result.stderr)
+        self.assertEqual(calls, "")
+
+    def test_a_codex_probe_never_passes_a_model_that_reads_as_a_flag(self):
+        self.hold_codex(probed_at=int(time.time()) - 1801)
+        self.write_tool(self.bin / "codex", self.FAKE_CODEX_PROBE)
+        result, calls = self.codex_probe("ok", model="--sandbox=danger-full-access")
+        self.assertEqual(result.stdout.strip(), "rc=0", result.stderr)
+        self.assertNotIn("danger-full-access", calls)
+        self.assertNotIn("--model", calls)
+
+    def test_the_first_held_pass_only_starts_the_codex_recheck_window(self):
+        self.hold_codex()
+        result, calls = self.codex_probe("ok")
+        self.assertEqual(result.stdout.strip(), "rc=1", result.stderr)
+        self.assertEqual(calls, "")
+        self.assertFalse(self.beat("codex")["available"])
+        stamp = int((self.loom / "state/usage/codex.limit-probe").read_text())
+        self.assertLessEqual(abs(stamp - int(time.time())), 5)
+
+    def test_the_held_pass_asks_codex_when_no_provider_probe_applies(self):
+        self.assertIn("if ! provider_limit_lifted && ! codex_limit_lifted; then", RUNNER.read_text())
+
     def hold_the_group(self, checked_at):
         """The group held by a provider limit, as the runner leaves it."""
         usage = self.loom / "state" / "usage"
@@ -7164,7 +7346,7 @@ echo fixed > fix.txt
         script = ('FACTORY_REPO=quadseven/loom KEY_ASK_MARKER="<!-- loom:key-ask v1 -->"\n'
                   'KEY_REPEAT_MARKER="<!-- loom:key-repeat v1 -->"\n'
                   'SLOT=opencode-go-2 LOG=/dev/null NET_TIMEOUT=30 LOOM_ROOT="%s"\n' % RUNNER.parent.parent
-                  + self.source_functions("open_issue", "upsert_sticky_comment", "file_ask",
+                  + WRITE_CHECK + self.source_functions("public_write_ok", "open_issue", "upsert_sticky_comment", "file_ask",
                                          "ask_renew_key") +
                   'ask_renew_key "API key expired: renew /k/go"\n'
                   'SLOT=opencode-go-3\n'
@@ -7186,7 +7368,7 @@ echo fixed > fix.txt
         script = ('FACTORY_REPO=quadseven/loom KEY_ASK_MARKER="<!-- loom:key-ask v1 -->"\n'
                   'KEY_REPEAT_MARKER="<!-- loom:key-repeat v1 -->"\n'
                   'SLOT=opencode-go-2 LOG=/dev/null NET_TIMEOUT=30 LOOM_ROOT="%s"\n' % RUNNER.parent.parent
-                  + self.source_functions("open_issue", "upsert_sticky_comment", "signed", "sign_tail",
+                  + WRITE_CHECK + self.source_functions("public_write_ok", "open_issue", "upsert_sticky_comment", "signed", "sign_tail",
                                          "settle_ask", "file_ask", "ask_renew_key") +
                   'ask_renew_key "API key expired: renew /k/go"\n')
         result = subprocess.run(["bash", "-c", script, "bash"],
@@ -7914,7 +8096,7 @@ exit %d
                   'KEY_REPEAT_MARKER="<!-- loom:key-repeat v1 -->"\n'
                   'LANE=agy SLOT=agy LOG=/dev/null NET_TIMEOUT=30 LOOM_ROOT="%s"\n'
                   'AGY_USER=loom AGY_HOME=/opt/lane AGY_BIN=/opt/lane/.local/bin/agy\n' % RUNNER.parent.parent
-                  + self.source_functions("signed", "open_issue", "upsert_sticky_comment",
+                  + WRITE_CHECK + self.source_functions("public_write_ok", "signed", "open_issue", "upsert_sticky_comment",
                                          "file_ask", "ask_sign_in") +
                   'ask_sign_in "sign-in lapsed: sign in the agy lane CLI again"\n')
         result = subprocess.run(["bash", "-c", script, "bash"], env=self.lane_env(),
@@ -7925,6 +8107,93 @@ exit %d
         self.assertIn("macOS user loom", body)
         self.assertIn("sudo -u loom -H ~loom/.local/bin/agy", body)
         self.assertNotIn("/opt/lane", body)
+
+    def write_check_run(self, body, **env):
+        """Run the runner's own ask and sticky comment writers in a script
+        that ends with body, against the fake gh and the fake aws. The lane
+        log is returned with the result."""
+        log = self.home / "write-check.log"
+        log.write_text("")
+        script = ('FACTORY_REPO=quadseven/loom KEY_ASK_MARKER="<!-- loom:key-ask v1 -->"\n'
+                  'KEY_REPEAT_MARKER="<!-- loom:key-repeat v1 -->"\n'
+                  'SLOT=codex LOG="%s" NET_TIMEOUT=30 LOOM_ROOT="%s"\n' % (log, RUNNER.parent.parent)
+                  + WRITE_CHECK
+                  + self.source_functions("public_write_ok", "signed", "sign_tail", "open_issue",
+                                          "upsert_sticky_comment", "settle_ask", "file_ask")
+                  + body)
+        result = subprocess.run(["bash", "-c", script, "bash"], env=self.lane_env(**env),
+                                capture_output=True, text=True)
+        return result, log.read_text()
+
+    def posted_comment_calls(self):
+        return [c for c in self.calls()
+                if c.startswith("gh api -X") or c.startswith("gh issue comment")]
+
+    def test_a_sticky_comment_holding_a_deny_listed_term_is_never_posted(self):
+        # loom#3845: the runner's sticky comments (fix rounds, incident and
+        # ask counts, plan notes, the parked outcome) went to GitHub with no
+        # write-time check. The check refuses before any write and its line
+        # in the lane log names the rule, never the term.
+        result, log = self.write_check_run(
+            'printf "Seen beside %s again.\\n" "$TERM_SEEN" |\n'
+            '  upsert_sticky_comment quadseven/loom 7 "<!-- m -->" repeat '
+            '--headline "Still failing" --items-label "Lanes seen" --item codex\n'
+            'echo "rc=$?"\n',
+            TERM_SEEN=DENY_TERM)
+        self.assertIn("rc=1", result.stdout, result.stderr)
+        self.assertEqual(self.sticky_bodies(), [])
+        self.assertEqual(self.posted_comment_calls(), [])
+        self.assertIn("deny-listed identifier", log)
+        self.assertIn("nothing was posted", log)
+        self.assertNotIn(DENY_TERM, log)
+
+    def test_a_clean_sticky_comment_is_posted_after_the_check(self):
+        result, _ = self.write_check_run(
+            'printf "Seen again.\\n" | upsert_sticky_comment quadseven/loom 7 "<!-- m -->" repeat '
+            '--headline "Still failing" --items-label "Lanes seen" --item codex\n'
+            'echo "rc=$?"\n')
+        self.assertIn("rc=0", result.stdout, result.stderr)
+        [note] = self.sticky_bodies()
+        self.assertIn("Still failing: 1 time", note)
+
+    def test_an_unreadable_deny_list_posts_no_sticky_comment_to_a_public_target(self):
+        # A check that cannot run refuses, as leak_scan does.
+        result, log = self.write_check_run(
+            'printf "Seen again.\\n" | upsert_sticky_comment quadseven/loom 7 "<!-- m -->" repeat '
+            '--headline "Still failing" --items-label "Lanes seen" --item codex\n'
+            'echo "rc=$?"\n',
+            **{DENY_SECRET: ""})
+        self.assertIn("rc=1", result.stdout, result.stderr)
+        self.assertEqual(self.sticky_bodies(), [])
+        self.assertIn("could not check the text", log)
+
+    def test_a_private_ticket_repo_is_not_held_by_the_check(self):
+        # The bus guard skips a private target; so does the runner, for the
+        # ticket's own repo once it is known to be private.
+        result, _ = self.write_check_run(
+            'REPO=example/private-repo REPO_PRIVATE=true\n'
+            'printf "Seen again.\\n" | upsert_sticky_comment example/private-repo 7 "<!-- m -->" '
+            'repeat --headline "Still failing" --items-label "Lanes seen" --item codex\n'
+            'echo "rc=$?"\n',
+            **{DENY_SECRET: ""})
+        self.assertIn("rc=0", result.stdout, result.stderr)
+        self.assertEqual(len(self.sticky_bodies()), 1)
+
+    def test_an_ask_whose_title_holds_a_deny_listed_term_is_never_filed(self):
+        result, log = self.write_check_run(
+            'file_ask "Lane $TERM_SEEN sign-in lapsed" "$KEY_ASK_MARKER body" "Sign-in failed again"\n',
+            TERM_SEEN=DENY_TERM)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse([c for c in self.calls() if c.startswith("gh issue create")], self.calls())
+        self.assertIn("refused: the title holds a deny-listed identifier", log)
+        self.assertIn("needs:human ask not filed", log)
+        self.assertNotIn(DENY_TERM, log)
+
+    def test_a_clean_ask_is_filed_after_the_check(self):
+        result, _ = self.write_check_run(
+            'file_ask "Lane codex sign-in lapsed" "$KEY_ASK_MARKER body" "Sign-in failed again"\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len([c for c in self.calls() if c.startswith("gh issue create")]), 1)
 
     def test_a_daily_allowance_with_no_reset_time_holds_the_lane_until_midnight_utc(self):
         # Retried every hour, a spent daily allowance failed a run each time.
@@ -8703,7 +8972,7 @@ exit %d
                   'incident_file() { printf "%s/%s-%s" "$INCIDENT_DIR" '
                   '"$(printf "%s" "$REPO" | tr "/" "_")" "$1"; }\n'
                   'incident_ticket() { printf "a ticket"; }\n'
-                  'python3() { return 0; }\n'
+                  'python3() { return 0; }\ntimeout() { shift; "$@"; }\n'
                   'gh() { printf "gh %s\\n" "$*" >> "$CALLS"; }\n'
                   'mkdir -p "$INCIDENT_DIR"\nprintf "99\\n" > '
                   '"$INCIDENT_DIR/example_repo-contract"\nresolve_factory_incidents\n')
@@ -8734,7 +9003,7 @@ exit %d
                   'incident_ticket() { printf "a ticket"; }\n'
                   'repo_is_public() { [ "$PUBLIC" = 1 ]; }\n'
                   'incident_subject() { repo_is_public && printf "%s" "$REPO"; }\n'
-                  'python3() { return 0; }\n'
+                  'python3() { return 0; }\ntimeout() { shift; "$@"; }\n'
                   'gh() { printf "gh %s TITLE=%s MARKER=%s\n" "$*" "$TITLE" "$MARKER" >> "$CALLS"; '
                   '[ "$1 $2" = "issue list" ] && { [ "$GH_FAILS" = 1 ] && return 1; printf "%s\n" "$LISTED"; }; return 0; }\n'
                   'mkdir -p "$INCIDENT_DIR"\nresolve_factory_incidents ' + kinds + '\n')
@@ -8881,7 +9150,7 @@ exit %d
         calls.touch()
         script = (funcs +
                   'sign_tail() { :; }\nupsert_sticky_comment() { printf "sticky %s\\n" "$2" >> "$CALLS"; }\n'
-                  'python3() { return 0; }\n'
+                  'python3() { return 0; }\ntimeout() { shift; "$@"; }\n'
                   'gh() { printf "gh %s\\n" "$*" >> "$CALLS"; case "$1 $2" in\n'
                   '  "issue list"|"search issues")\n'
                   '    case " $* " in *" --label needs:human "*) [ "$OUTSIDER" = 1 ] || printf "5\\n" ;;\n'

@@ -19,6 +19,10 @@ class PublicWriteGuardTest(unittest.TestCase):
 
         def rest(method, path, body=None, etag=None, ok=()):
             calls.append((method, path, body))
+            if method == "GET" and path.startswith("/installation/repositories"):
+                return Response(200, {"repositories": [
+                    {"private": True, "full_name": "example-owner/private-tracker"},
+                ]})
             if method == "GET" and path.startswith("/repos/"):
                 repo = path.removeprefix("/repos/")
                 private = target_private if repo == "quadseven/loom" else repo in private_repos
@@ -173,6 +177,10 @@ class PublicWriteGuardTest(unittest.TestCase):
         gh, calls = self.client(private_repos={private_repo})
         def graphql_transport(method, path, body=None, etag=None, ok=()):
             calls.append((method, path, body))
+            if method == "GET" and path.startswith("/installation/repositories"):
+                return Response(200, {"repositories": [
+                    {"private": True, "full_name": "example-owner/private-tracker"},
+                ]})
             if method == "GET" and path.startswith("/repos/"):
                 repo = path.removeprefix("/repos/")
                 return Response(200, {"private": repo == private_repo})
@@ -226,6 +234,15 @@ class PublicWriteGuardTest(unittest.TestCase):
                 gh.graphql("mutation { addPullRequestReviewThreadReply }",
                            {"id": "thread-id", "body": "A reply."})
         self.assertEqual(len(calls), 0)
+
+    def test_scrub_public_payload_leaves_ordinary_text_unchanged(self):
+        gh, calls = self.client()
+        body = {"body": "A plain progress note with no references.",
+                "title": "A plain title"}
+        cleaned = gh._scrub_public_payload(
+            body, "quadseven/loom", set(), [])
+        self.assertEqual(cleaned["body"], "A plain progress note with no references.")
+        self.assertEqual(cleaned["title"], "A plain title")
 
 
 if __name__ == "__main__":

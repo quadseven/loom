@@ -592,7 +592,9 @@ class FactoryQueue(unittest.TestCase):
     def test_a_ticket_with_no_area_label_in_an_area_repo_gets_no_lane_and_one_note(self):
         good = ("Difficulty: medium\n\n" + HEALTH_INTAKE
                 + "\nCause: refunds post to the wrong account when two land at once.\n")
-        self.gh.repo_labels = ["area:billing", "bug"]
+        # Two area labels: a repo with exactly one lends it to the ticket
+        # instead of holding it (loom#3949).
+        self.gh.repo_labels = ["area:billing", "area:search", "bug"]
         self.queued(7, good)
         self.queued(9, good, extra=("area:billing",))
         for _ in range(2):

@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from bus import ask_state, criteria_gate, label_pass, needs_you  # noqa: E402
+from bus import ask_state, capability, criteria_gate, label_pass, needs_you  # noqa: E402
 from bus.answer import HUMAN_MARKER  # noqa: E402
 from bus.github import GitHub, GitHubError  # noqa: E402
 
@@ -589,6 +589,33 @@ class Pages(unittest.TestCase):
         _, later = gh.page_plan("/repos/%s/issues?state=open&per_page=100" % REPO)
         self.assertEqual(list(range(101, 201)), [i["number"] for i in gh.read_page(later[0])])
         self.assertEqual(2, len(fake.reads))
+
+
+class Capabilities(unittest.TestCase):
+    """A burst of hand-offs for one missing capability reads as one need
+    (loom#3858): the Needs you count is of capabilities, not tasks."""
+
+    CAP = "Grant the App the operator token"
+
+    def item(self, number, said_capability=""):
+        body = "Capability: %s\n" % said_capability if said_capability else ""
+        return needs_you.judge(REPO, issue(number, body=body), [ask()], [added()],
+                               TRUSTED, [OP])
+
+    def test_items_sharing_a_capability_count_once(self):
+        items = [self.item(1, self.CAP), self.item(2, self.CAP),
+                 self.item(3, "A different capability entirely")]
+        self.assertEqual(2, needs_you.capability_count(items))
+        text = needs_you.render(items, [])
+        self.assertIn("Needs you: 2", text)
+        self.assertIn("- capability %s: 2 tasks (%s, %s)" % (
+            capability.key(self.CAP), ref(1), ref(2)), text)
+
+    def test_without_a_capability_each_item_counts(self):
+        items = [self.item(1), self.item(2)]
+        self.assertEqual(2, needs_you.capability_count(items))
+        self.assertEqual([], needs_you.capability_lines(items))
+
 
 if __name__ == "__main__":
     unittest.main()

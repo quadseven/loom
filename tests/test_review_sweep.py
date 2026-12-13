@@ -26,7 +26,7 @@ REPO = "example-owner/example-repo"
 NOW = float(int(time.time()))
 HEAD = "a" * 40
 OLD = "b" * 40
-LUNA = "agent-openai-codex-luna"
+LUNA = "agent-openai-codex"
 GEMINI = "agent-google-gemini"
 
 

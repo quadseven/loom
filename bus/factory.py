@@ -706,6 +706,9 @@ PLAN_REPAIR_MARKER = "<!-- loom:plan-repaired %s -->"
 # On the ticket's status comment: a person was asked to merge this sensitive
 # pull request on this head (Factory._ask_sensitive, loom#3534).
 SENSITIVE_ASK_MARKER = "<!-- loom:sensitive-ask #%d %s -->"
+# One person ask for a failed ticket's approved pull request that the landing
+# step would never merge on its own (_reclaim_approved), per head commit.
+RECLAIM_HELD_MARKER = "<!-- loom:reclaim-held #%d %s -->"
 # The reason that ask gives (operator_hold.ask quotes it).
 SENSITIVE_WHY = ("it is a sensitive change (class:sensitive), which only a person merges, and "
                  "it has been approved and green on its head for over 2 hours")
@@ -2809,7 +2812,7 @@ class Factory:
                       note=GAVE_UP + " (%s; ran on %s). "
                            "The brain rewrites this brief smaller, or asks the "
                            "operator one exact question." % (why, ", ".join(ran) or "none"))
-        _say("%s#%d is past the last rung; left failed for the brain" % (repo, number))
+            _say("%s#%d is past the last rung; left failed for the brain" % (repo, number))
 
     def _trusted_open(self, repo: str, pr: Dict[str, Any],
                       open_threads: Sequence[str]) -> List[Dict[str, Any]]:
@@ -3431,6 +3434,15 @@ class Factory:
         sha = str((pr.get("head") or {}).get("sha") or "")
         if not sha or not self._approved_clean(repo, number, sha):
             return None
+        comments = self._trusted_comments(repo, int(issue["number"]))
+        if self._taken_back_at(comments, number, sha):
+            # Taken back for this head before, and the judge left it failed
+            # again: another take-back only repeats the round (2026-12-01).
+            return None
+        held = self._landing_hold(repo, number, pr, issue, comments)
+        if held:
+            self._ask_failed_held(repo, number, sha, issue, comments, held)
+            return None
         labels = [x for x in brain._moved_labels(_labels(issue), "pr", None)
                   if x != HANDOFF_LABEL]
         self._relabel(repo, issue, labels)
@@ -3442,6 +3454,66 @@ class Factory:
         _say("took back failed %s#%s: pull request #%d is approved and green on its head"
              % (repo, issue["number"], number))
         return issue
+
+    @staticmethod
+    def _taken_back_at(comments: Sequence[Dict[str, Any]], number: int, sha: str) -> bool:
+        """The station already took this ticket back for head `sha` of pull
+        request `number` (the status note _reclaim_approved writes)."""
+        note = "Back from loom:failed: pull request #%d is approved on its head %s" % (
+            number, sha[:12])
+        return any(note in str(c.get("body") or "") for c in comments)
+
+    def _landing_hold(self, repo: str, number: int, pr: Dict[str, Any],
+                      issue: Dict[str, Any], comments: Sequence[Dict[str, Any]]) -> List[str]:
+        """Why the landing step would not merge this pull request on its own,
+        as the ask's reasons: a sensitive change, a risk tier outside
+        LOOM_AUTO_MERGE_TIERS (deploy-config, security, cross-repo by
+        default), or operator steps before merge (_land_or_ask_test's
+        holds). [] when it would land, or when the operator answered Merge. A
+        file list that cannot be read counts as a hold: nothing is taken back
+        on a guess."""
+        try:
+            entries = operator_hold.pull_files(self.gh, repo, number)
+        except GitHubError as err:
+            _say("%s#%d is approved but its files could not be read for the landing check (%s)"
+                 % (repo, number, err))
+            return ["its changed files could not be read"]
+        sensitive = class_of(pr) == "sensitive"
+        why = list(operator_hold.reasons(self.gh, repo, pr, str(issue.get("body") or ""), entries))
+        if sensitive:
+            why.append(SENSITIVE_WHY)
+        revert = (merge_tier.is_revert_ticket(pr, issue)
+                  and not merge_tier.revert_refusal(self.gh, repo, pr, issue, entries))
+        if not revert:
+            tier, tier_why = merge_tier.classify(repo, entries, str(issue.get("body") or ""),
+                                                 sensitive)
+            if tier not in merge_tier.auto_tiers():
+                why.append(merge_tier.operator_why(tier, tier_why))
+        if why and self._operator_verdict(repo, number, pr, issue, comments) is False:
+            return []
+        return why
+
+    def _ask_failed_held(self, repo: str, number: int, sha: str, issue: Dict[str, Any],
+                         comments: Sequence[Dict[str, Any]], why: Sequence[str]) -> None:
+        """Ask a person, once per head commit, about an approved pull request
+        whose ticket is left failed and that the landing step never merges on
+        its own. Only asks: the ticket stays loom:failed in the hand-off pool,
+        so no fix round or take-back repeats."""
+        marker = RECLAIM_HELD_MARKER % (number, sha)
+        if any(marker in str(c.get("body") or "") for c in comments):
+            return
+        ticket = int(issue["number"])
+        outcome = operator_hold.hold(self.gh, repo, ticket, number, list(why), self.human)
+        if outcome not in ("asked", "already"):
+            _say("%s#%d is approved and held, but the ask failed: %s" % (repo, number, outcome))
+            return
+        self._status_note(repo, ticket, "%s\nPull request #%d is approved on its head %s and "
+                          "its ticket is left loom:failed; the factory does not merge it "
+                          "(%s), so it was not taken back." % (marker, number, sha[:12],
+                                                               "; ".join(why)))
+        self.actions += 1
+        _say("held failed %s#%s for a person: pull request #%d is approved but %s"
+             % (repo, ticket, number, "; ".join(why)))
 
     def _approved_clean(self, repo: str, number: int, sha: str) -> bool:
         """Head `sha` of pull request `number` is approved and green
@@ -3865,11 +3937,13 @@ class Factory:
             _say("%s#%d: ticket #%d could not be put under an epic (%s); held, no lane round"
                  % (repo, number, ticket, err))
             return True
-        notify.post(self.gh, repo, ticket,
-                    "%s\n%s failed on pull request #%d only because this ticket belonged to no "
-                    "epic, which a lane cannot fix, so the factory put it under epic #%d instead "
-                    "of sending the pull request back." % (marker, self.plan_check, number, epic),
-                    notify.REPAIR)
+        # A routine successful repair, like the plan-body repair below: an
+        # event on the ticket's status, not a fresh comment (loom#3855).
+        # The marker stays readable there, so the once-per-head guard holds.
+        self._status_note(repo, ticket,
+                          "%s\n%s failed on pull request #%d only because this ticket belonged to no "
+                          "epic, which a lane cannot fix, so the factory put it under epic #%d instead "
+                          "of sending the pull request back." % (marker, self.plan_check, number, epic))
         self.actions += 1
         _say("put %s#%d under epic #%d after %s held #%d" % (repo, ticket, epic, self.plan_check, number))
         return True
@@ -4334,7 +4408,10 @@ class Factory:
         re-runs and fix rounds are the cheaper answer there, and an update
         would discard them), and at most HYGIENE_UPDATES_PER_REPO a repo a
         pass. The keep-current cooldown is shared, so a pull request the
-        held path just brought up to date is not updated again here."""
+        held path just brought up to date is not updated again here. Nor is
+        one an update would not unblock (_update_unneeded): its head still
+        waits for its review, the review bot approved it, or it may land
+        behind."""
         if _state(issue) not in ("pr", "answered", "briefed", "failed"):
             return
         sha = str((full.get("head") or {}).get("sha") or "")
@@ -4364,6 +4441,10 @@ class Factory:
             return
         if self.now - _KEPT_AT.get((repo, number), float("-inf")) < KEEP_CURRENT_COOLDOWN:
             return  # brought up to date less than the cooldown ago
+        unneeded = self._update_unneeded(repo, number, full, sha, runs)
+        if unneeded:
+            _say("hygiene: %s#%d is behind and not updated: %s" % (repo, number, unneeded))
+            return
         if self._hold_stands(repo, number, sha, _author(full)):
             return
         done = self.gh.rest("PUT", "/repos/%s/pulls/%d/update-branch" % (repo, number),
@@ -4376,6 +4457,42 @@ class Factory:
         self.hygiene_updates[repo] = self.hygiene_updates.get(repo, 0) + 1
         self.actions += 1
         _say("hygiene: brought %s#%d up to date with its base" % (repo, number))
+
+    def _update_unneeded(self, repo: str, number: int, full: Dict[str, Any], sha: str,
+                         runs: Sequence[Dict[str, Any]]) -> str:
+        """Why a behind, conflict-free pull request is better left behind,
+        or "" when an update unblocks it. An update is a new head: the
+        review bot's approval of the old one is dismissed and its review
+        runs again, so a busy base that moves every half hour kept one
+        pull request chasing it for a day and never let it land with an
+        approved head. Hygiene leaves it when its head still waits for its
+        review (the last update's review has not finished), when the review
+        bot approved this head (the landing path brings it up to date only
+        if it must, under the landing lock), and when it may land as it
+        stands (_may_land_behind: no rule requires up-to-date branches and
+        the base changes it lacks do not touch its lines)."""
+        check = self.check_for(repo)
+        if not any(r.get("name") == check and r.get("status") == "completed" for r in runs):
+            return "its head still waits for %s" % check
+        if self._bot_approved(repo, number, sha):
+            return "the review bot approved its head"
+        if self._may_land_behind(repo, full, number):
+            return "it may land as it stands"
+        return ""
+
+    def _bot_approved(self, repo: str, number: int, sha: str) -> bool:
+        """Whether the review bot's newest verdict on head commit `sha` is an
+        approval."""
+        bot = {self.review_bot.lower(), self.review_bot.lower() + "[bot]"}
+        verdicts = [r for r in self.gh.paginate("/repos/%s/pulls/%d/reviews" % (repo, number))
+                    if str(r.get("commit_id") or "") == sha
+                    and (r.get("user") or {}).get("type") == "Bot"
+                    and str((r.get("user") or {}).get("login") or "").lower() in bot
+                    and r.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")]
+        if not verdicts:
+            return False
+        newest = max(verdicts, key=lambda r: _ts(r.get("submitted_at")))
+        return newest.get("state") == "APPROVED"
 
     def _hygiene_skip(self, repo: str, reason: str, line: str) -> None:
         """Say a hygiene skip once a repo a pass, however many pull
@@ -6192,6 +6309,15 @@ class Factory:
             self._waiting(repo, number, reason)
             return reason
         if brief_check.area_verdict(issue, areas) is None:
+            return ""
+        if len(areas) == 1:
+            area = areas[0]
+            if area not in _labels(issue):
+                self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
+                             {"labels": [area]})
+                issue["labels"] = list(issue.get("labels") or []) + [{"name": area}]
+                self.actions += 1
+                _say("added %s to queued %s#%d" % (area, repo, number))
             return ""
         if "needs-brain" not in _labels(issue):
             self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),

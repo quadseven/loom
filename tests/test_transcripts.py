@@ -10,8 +10,10 @@ import os
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -295,3 +297,38 @@ class EventShape(Fixture):
         body = transcripts.run_body(self.home, "codex", "example.loom-8", "done", "",
                                     self.projects, self.codex)
         self.assertEqual(body["model"], "not recorded")
+
+
+class Spool(Fixture):
+    def test_pending_runs_are_atomic_unique_and_bounded(self):
+        folder = str(self.home / "state/transcript-spool")
+        body = {"ticket": "loom#1", "slot": "spark", "events": []}
+        with mock.patch.object(transcripts, "SPOOL_MAX_FILES", 2):
+            first = transcripts.spool_body(folder, "spark/A", None, body)
+            self.assertEqual(json.loads(first.read_text()), body)
+            self.assertEqual(transcripts.spool_body(folder, "spark/A", None, body), first)
+            second = transcripts.spool_body(folder, "spark/B", None, body)
+            self.assertNotEqual(first, second)
+            rejected = first.with_suffix(".rejected")
+            first.rename(rejected)
+            with self.assertRaisesRegex(OSError, "spool is full"):
+                transcripts.spool_body(folder, "spark/C", None, body)
+            now = time.time()
+            os.utime(rejected, (now - transcripts.SPOOL_MAX_AGE - 1,) * 2)
+            os.utime(second, (now - transcripts.SPOOL_MAX_AGE - 1,) * 2)
+            self.assertEqual(transcripts.prune_spool(folder, now), 1)
+            self.assertFalse(rejected.exists())
+            self.assertTrue(second.exists())
+            self.assertTrue(transcripts.spool_body(folder, "spark/C", None, body).exists())
+
+    def test_coverage_requires_a_fresh_well_formed_relay_read(self):
+        folder = self.home / "state/transcript-spool"
+        folder.mkdir(parents=True)
+        coverage = folder / "coverage.json"
+        now = 1_800_000_000
+        self.assertIsNone(transcripts.coverage_slots(str(folder), now))
+        coverage.write_text(json.dumps({"at": now - 30, "slots": ["codex"]}))
+        self.assertEqual(transcripts.coverage_slots(str(folder), now), ["codex"])
+        self.assertIsNone(transcripts.coverage_slots(str(folder), now + transcripts.COVERAGE_MAX_AGE))
+        coverage.write_text(json.dumps({"at": now, "slots": [7]}))
+        self.assertIsNone(transcripts.coverage_slots(str(folder), now))

@@ -5,7 +5,8 @@ rewrite_triaged ran once a turn: it started at most five jobs and wrote their
 answers only on its next run, a turn later. Finished jobs are now collected on
 every pass and the step starts jobs once an hour from Station._run_due_steps,
 under the same caps. A failing agent command backs off instead of taking a
-slot on every run.
+slot on every run, and one that fails across issues holds the repo's new
+starts too (loom#3934).
 """
 from __future__ import annotations
 
@@ -28,6 +29,20 @@ from test_bus_rewrite import BRIEF, GOAL, REPO, Base  # noqa: E402
 from bus import station  # noqa: E402
 
 KEY = "%s#%d" % (REPO, GOAL)
+
+
+def wait_results(st, numbers, limit=90):
+    """The job runner writes result.json on real time, and a slow checkout
+    mount can outlast the seconds these tests advance the fake clock; wait
+    until each job has its result (or its folder was settled away), so the
+    next pass reads a CommandFailure and not a no-result drop."""
+    def done(number):
+        folder = st._rewrite_folder(REPO, number)
+        return (not os.path.exists(folder)
+                or os.path.exists(os.path.join(folder, station.rewrite.JOB_RESULT)))
+    deadline = time.time() + limit
+    while time.time() < deadline and not all(done(n) for n in numbers):
+        time.sleep(1)
 
 
 class RewriteDueTest(Base):
@@ -158,20 +173,32 @@ class CommandFailureBackoffTest(Base):
 
     def test_a_failing_command_does_not_take_a_slot_every_run(self):
         # Five failing issues took all five slots of every run, and the
-        # issues behind them were never tried.
+        # issues behind them were never tried. Now the burst holds the repo:
+        # the next pass starts nothing, and only past the hold does the step
+        # try again (loom#3934).
         for n in range(1, 9):
             self.fake.add_triage(n, created="2030-01-%02dT00:00:00Z" % n)
         cmd = self.failing()
-        self.run_station(self.station(cmd=cmd))
+        st0 = self.station(cmd=cmd)
+        err = self.run_station(st0)
         self.assertEqual(self.fake.read_comments(), [1, 2, 3, 4, 5])
+        # The pass that starts the jobs waits a few seconds for them; the
+        # failures land in this pass or the next, and the hold they set
+        # stops the starts.
+        wait_results(st0, range(1, 6))
         self.fake.requests.clear()
-        self.run_station(self.station(cmd=cmd, now=3700))
-        self.assertEqual(self.fake.read_comments(), [6, 7, 8])
+        st = self.station(cmd=cmd, now=3700)
+        err += self.run_station(st)
+        self.assertEqual(self.fake.read_comments(), [])
+        self.assertIn("the agent command has failed for 5 issue(s)", err)
+        with open(os.path.join(st.state, "rewrite.json")) as fh:
+            held = json.load(fh)[KEY]["cmd_holds"][REPO]
+        self.assertEqual(held["count"], 5)
         self.fake.requests.clear()
-        # Past the first backoff, and the hour of the second run, the first
-        # five are tried again; the last three still wait.
-        later = max(station.REWRITE_FAIL_BACKOFF, 3700 + 3600) + 60
-        self.assertLess(later, 3700 + station.REWRITE_FAIL_BACKOFF)
+        # Past the hold its ladder set, and the hour of the second run, the
+        # first five are tried again.
+        later = held["until"] - self.start + 60
+        self.assertGreater(later, 3700 + 3600)
         self.run_station(self.station(cmd=cmd, now=later))
         self.assertEqual(self.fake.read_comments(), [1, 2, 3, 4, 5])
 
@@ -210,6 +237,86 @@ class CommandFailureBackoffTest(Base):
         self.assertEqual(len(self.fake.created), 1)
         with open(os.path.join(st.state, "rewrite.json")) as fh:
             self.assertNotIn("7", json.load(fh)[KEY].get("failed", {}))
+
+    def test_one_issue_failing_alone_sets_no_repo_hold(self):
+        # The per-issue backoff is the whole answer to one failing issue: a
+        # hold would stall every other issue of the repo for nothing. Round
+        # after round of the same issue is still one distinct issue.
+        self.fake.add_triage(7)
+        cmd = self.failing()
+        hour = station.REWRITE_FAIL_BACKOFF + 60
+        for now in (0, hour, 2 * hour, 3 * hour):
+            self.run_station(self.station(cmd=cmd, now=now))
+        st = self.station(cmd=cmd, now=4 * hour)
+        self.run_station(st)
+        with open(os.path.join(st.state, "rewrite.json")) as fh:
+            self.assertNotIn("cmd_holds", json.load(fh)[KEY])
+
+    def test_a_second_distinct_failure_holds_the_repo_on_the_ladder(self):
+        st = self.station(cmd=self.failing())
+        rec: dict = {}
+        st._rewrite_back_off(rec, 7)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            st._rewrite_cmd_hold(rec, REPO, 7)
+            self.assertNotIn("cmd_holds", rec, "its own failure is not a second issue")
+            # A second distinct issue inside the window holds the repo for
+            # REWRITE_FAIL_BACKOFF, doubled per distinct failed issue.
+            st._rewrite_back_off(rec, 8)
+            st._rewrite_cmd_hold(rec, REPO, 8)
+            self.assertEqual(rec["cmd_holds"][REPO],
+                             {"count": 2, "until": st.now + station.REWRITE_FAIL_BACKOFF})
+            self.assertIn("has failed for 2 issue(s)", err.getvalue())
+            st._rewrite_back_off(rec, 9)
+            st._rewrite_cmd_hold(rec, REPO, 9)
+            self.assertEqual(rec["cmd_holds"][REPO],
+                             {"count": 3, "until": st.now + 2 * station.REWRITE_FAIL_BACKOFF})
+            # A wave that fails after the hold expired escalates by one
+            # issue, and the ladder stops at REWRITE_RETRY.
+            rec["failed"] = {}
+            late = self.station(cmd=self.failing(), now=st.now + 3600)
+            rec["cmd_holds"][REPO] = {"count": 2, "until": late.now - 60}
+            late._rewrite_cmd_hold(rec, REPO, 11)
+            self.assertEqual(rec["cmd_holds"][REPO],
+                             {"count": 3, "until": late.now + 2 * station.REWRITE_FAIL_BACKOFF})
+            rec["cmd_holds"][REPO] = {"count": 90, "until": late.now - 60}
+            late._rewrite_cmd_hold(rec, REPO, 12)
+            self.assertEqual(rec["cmd_holds"][REPO]["until"],
+                             late.now + station.REWRITE_RETRY)
+            # A live hold is never weakened by a later failure.
+            rec["cmd_holds"][REPO] = {"count": 20, "until": late.now + 90000}
+            rec["failed"] = {"13": {"count": 1, "until": late.now + 3600}}
+            late._rewrite_cmd_hold(rec, REPO, 14)
+            self.assertEqual(rec["cmd_holds"][REPO], {"count": 20, "until": late.now + 90000})
+
+    def test_a_collected_answer_ends_the_hold(self):
+        # The hold's release is the riskiest line of the fix (loom#3934): a
+        # hold that never ends would stall the repo's intake for a day. Past
+        # the hold the agent answers, the hold ends, and both issues start.
+        for n in (7, 8):
+            self.fake.add_triage(n, created="2030-01-%02dT00:00:00Z" % n)
+        st0 = self.station(cmd=self.failing())
+        err = self.run_station(st0)
+        wait_results(st0, (7, 8))
+        st = self.station(cmd=self.failing(), now=1000)
+        err += self.run_station(st)
+        self.assertIn("the agent command has failed for 2 issue(s)", err)
+        with open(os.path.join(st.state, "rewrite.json")) as fh:
+            held = json.load(fh)[KEY]["cmd_holds"][REPO]
+        self.assertEqual(held["count"], 2)
+        # Past the hold the agent answers; the collect that writes the
+        # answers ends the hold.
+        st = self.station(cmd=self.agent(BRIEF), now=held["until"] - self.start + 60)
+        err = self.run_station(st)
+        wait_results(st, (7, 8))
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            st.collect_rewrite_jobs()
+        err += buf.getvalue()
+        self.assertEqual(len(self.fake.created), 2)
+        self.assertIn("its hold on new rewrites ends", err)
+        with open(os.path.join(st.state, "rewrite.json")) as fh:
+            self.assertNotIn("cmd_holds", json.load(fh)[KEY])
 
 
 # The station's real rewrite wrapper (lanes/rewrite_agent.sh) with a fake

@@ -425,8 +425,11 @@ class KeyNeverLeaksTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("openssl"), "the openssl CLI is not installed")
     def test_openssl_signs_a_jwt_that_verifies(self):
+        # 3072 to match what bus/runners.py mints for real; 2048 is weak by
+        # the org's post-quantum key-size bar (RSA under 3072 bits), fixtures
+        # included.
         key = subprocess.run(["openssl", "genpkey", "-algorithm", "RSA",
-                              "-pkeyopt", "rsa_keygen_bits:2048"],
+                              "-pkeyopt", "rsa_keygen_bits:3072"],
                              capture_output=True, check=True, timeout=60).stdout.decode()
         public = subprocess.run(["openssl", "pkey", "-pubout"], input=key.encode(),
                                 capture_output=True, check=True, timeout=60).stdout

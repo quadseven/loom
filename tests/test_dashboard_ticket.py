@@ -16,10 +16,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from dashboard.ticket import interleave_activity, render
 from dashboard import transcripts
-from dashboard.server import _dispatch_get, _handler_for
+from dashboard.server import TRANSCRIPT_BODY_MAX, _dispatch_get, _handler_for, _json_body
 
 
 class TicketRenderingTests(unittest.TestCase):
+    def test_transcript_request_accepts_the_builder_limit_without_widening_other_posts(self):
+        raw = json.dumps({"payload": "x" * 2_000_000}).encode()
+        handler = SimpleNamespace(headers=Message(), rfile=io.BytesIO(raw))
+        handler.headers["Content-Length"] = str(len(raw))
+        with self.assertRaisesRegex(ValueError, "invalid request size"):
+            _json_body(handler)
+        handler.rfile = io.BytesIO(raw)
+        self.assertEqual(len(_json_body(handler, TRANSCRIPT_BODY_MAX)["payload"]), 2_000_000)
+
     def test_transcript_coverage_only_returns_recent_finished_lane_slots(self):
         state = SimpleNamespace(transcripts=transcripts.Store(transcripts.MemoryBackend()),
                                 _station_state_bg=True)

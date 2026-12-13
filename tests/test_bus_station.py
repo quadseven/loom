@@ -77,6 +77,7 @@ class FakeGitHub:
         self.comments = {}
         self.editors = {}
         self.pulls = []
+        self.external_pulls = {}
         self.timeline_reads = []
         self.ticket_links = {}
         self.search_items = []
@@ -232,6 +233,25 @@ class FakeGitHub:
     def paths(self, method=None):
         return [p for m, p in self.calls if method in (None, m)]
 
+    def _repository_request(self, method, path):
+        """Serve repository metadata and external pull-request reads."""
+        if method != "GET":
+            return None
+        if path == "/repos/%s" % REPO:
+            return reply(200, {"full_name": REPO, "private": self.private,
+                               "default_branch": "main"})
+        repository = re.fullmatch(r"/repos/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)", path)
+        if repository and repository.group(1) != REPO:
+            name = repository.group(1)
+            return reply(200, {"full_name": name,
+                               "default_branch": getattr(self, "external_default_branches", {}).get(name, "main")})
+        pull = re.fullmatch(r"/repos/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/pulls/(\d+)", path)
+        if pull and pull.group(1) != REPO:
+            key = (pull.group(1), int(pull.group(2)))
+            found = self.external_pulls.get(key)
+            return reply(200, found) if found else reply(404, {"message": "Not Found"})
+        return None
+
     def __call__(self, method, url, headers, body):
         parts = urlsplit(url)
         path = parts.path + ("?" + parts.query if parts.query else "")
@@ -254,9 +274,9 @@ class FakeGitHub:
                                        "items": pages[page - 1] if page <= len(pages) else []})
                 return reply(200, {"items": self.search_items})
             return reply(200, {"items": []})
-        if method == "GET" and parts.path == "/repos/%s" % REPO:
-            return reply(200, {"full_name": REPO, "private": self.private,
-                               "default_branch": "main"})
+        repository_response = self._repository_request(method, parts.path)
+        if repository_response is not None:
+            return repository_response
         if method == "GET" and parts.path.startswith("/repos/%s/contents/" % REPO):
             if parts.path.endswith("/.github/workflows"):
                 return reply(200, [])
@@ -441,6 +461,13 @@ class FakeGitHub:
             return reply(201, {"number": 1})
         if method == "PATCH":
             self.edits.append(data["body"])
+            # As GitHub does: the edited comment reads back with its new body.
+            edited = re.match(r"issues/comments/(\d+)$", rest)
+            if edited:
+                for comments in self.comments.values():
+                    for comment in comments:
+                        if comment.get("id") == int(edited.group(1)):
+                            comment["body"] = data["body"]
             # GitHub answers a comment edit with the comment, naming its issue.
             return reply(200, getattr(self, "edit_answer",
                                       {"issue_url": "https://api.github.com/repos/%s/issues/1" % REPO}))
@@ -2252,6 +2279,72 @@ class ShipDeployedTest(Base):
         self.assertIn("2030-01-03 12:00:00Z", note)
         self.assertIn("#99", note)
         say.assert_called_once_with("shipped %s#12: deployed %s carries #99" % (REPO, DEPLOYED[:12]))
+
+    def test_the_shipped_note_is_a_status_event_not_a_new_comment(self):
+        # loom#3826: a routine lifecycle step goes to the ticket's status
+        # (status.add edits its one status comment in place) instead of a new
+        # comment that emails every watcher.
+        self.merged(12, 99)
+        self.record_deploy()
+        with mock.patch("bus.station.status.add") as add:
+            self.ship()
+        self.assertIn("loom:shipped", self.fake.names(12))
+        self.assertEqual(self.fake.comments[12], [])
+        add.assert_called_once()
+        _gh, repo, number, note, _now, authors = add.call_args.args
+        self.assertEqual((repo, number), (REPO, 12))
+        self.assertIn("deployed revision %s" % DEPLOYED[:12], note)
+        self.assertIn("#99", note)
+        self.assertEqual(list(authors), list(self.settings.authors))
+
+    def test_the_fallback_ship_is_a_status_event_too(self):
+        self.merged(12, 99)
+        self.record_deploy()
+        real = self.fake
+        rejected = False
+
+        def transient_refusal(method, url, headers, body):
+            nonlocal rejected
+            if (method == "PUT" and urlsplit(url).path.endswith("/issues/12/labels")
+                    and not rejected):
+                rejected = True
+                return reply(422, {"message": "refused"})
+            return real(method, url, headers, body)
+
+        with mock.patch("bus.station.status.add") as add:
+            self.ship(transport=transient_refusal)
+        self.assertTrue(rejected)
+        self.assertIn("loom:shipped", self.fake.names(12))
+        self.assertEqual(self.fake.comments[12], [])
+        add.assert_called_once()
+
+    def test_a_failed_status_write_posts_the_note_as_a_comment(self):
+        # The ship is never left without its record; the log names only the
+        # error's type and status, never its text (a URL or body).
+        self.merged(12, 99)
+        self.record_deploy()
+        boom = GitHubError("PATCH https://api.example/secret-path -> 500", 500)
+        with mock.patch("bus.station.status.add", side_effect=boom), \
+                mock.patch("bus.station._say") as say:
+            self.ship()
+        self.assertIn("loom:shipped", self.fake.names(12))
+        (posted,) = self.fake.comments[12]
+        self.assertIn("deployed revision %s" % DEPLOYED[:12], posted["body"])
+        said = " ".join(c.args[0] for c in say.call_args_list)
+        self.assertIn("its status write failed (GitHubError 500)", said)
+        self.assertNotIn("secret-path", said)
+
+    def test_a_malformed_note_fails_before_the_label_moves(self):
+        self.merged(12, 99)
+        self.record_deploy()
+        with mock.patch("bus.station.brain._check_written_text",
+                        side_effect=ValueError("bad note")), \
+                mock.patch("bus.station.Station._ship_fallback", return_value=False), \
+                mock.patch("bus.station.status.add") as add:
+            self.ship()
+        self.assertIn("loom:merged", self.fake.names(12))
+        self.assertNotIn("loom:shipped", self.fake.names(12))
+        add.assert_not_called()
 
     def test_a_ticket_whose_commit_is_not_yet_deployed_stays_merged(self):
         self.merged(12, 99, carried=False)
@@ -5860,8 +5953,11 @@ class ClaimTest(Base):
         self.assertEqual(self.listing(), [name + ".md"])
         with open(self.inbox("codex", name + ".md")) as fh:
             text = fh.read()
-        self.assertEqual(text, tickets.render_brief(REPO, self.fake.issues[12], "codex", 1))
+        self.assertEqual(text, tickets.render_brief(REPO, self.fake.issues[12], "codex", 1,
+                                                    claim="claim:alice-example"))
         self.assertIn("Issue: %s#12" % REPO, text)
+        # The lane's claim identity for the claim guard (lanes/github_auth.sh).
+        self.assertIn("\nClaim: claim:alice-example\n", text)
         # The brief names the claim label it adds as the run's own (loom#2507).
         self.assertIn("## This run", text)
         self.assertIn("The `claim:alice-example` label", text)
@@ -6090,12 +6186,18 @@ class ClaimTest(Base):
         self.fake.issues[5]["state"] = "closed"
         self.fake.issues[5]["state_reason"] = "not_planned"
         self.fake.add(12, body="After: #5\n" + BODY_WITH_CRITERIA)
+        # The ticket already carries its status comment, as a claimed one does.
+        self.fake.comments[12] = [{"id": 501, "user": {"login": "alice-example"},
+                                   "body": status.render([("2030-01-01T00:00:00Z", "Queued")])}]
         self.run_pass()
         self.assertEqual(self.listing(), ["example-owner.example-repo-12.md"])
-        said = [c["body"] for c in self.fake.comments[12]]
-        self.assertEqual(len(said), 2, said)
-        self.assertIn("<!-- loom:after-release 5 -->", said[0])
-        self.assertIn("#5 was closed as not planned", said[0])
+        # The release and the claim are events on the one status comment,
+        # not a fresh comment each (loom#3855).
+        self.assertEqual(len(self.fake.comments[12]), 1, self.fake.comments[12])
+        self.assertTrue(status.is_status(self.fake.comments[12][0]["body"]))
+        said = [c["body"] for c in status.expand(self.fake.comments[12], AUTHORS)]
+        self.assertTrue(any("<!-- loom:after-release 5 -->" in x
+                            and "#5 was closed as not planned" in x for x in said), said)
 
     def test_the_release_is_said_once_however_many_passes_run(self):
         self.fake.add(5, title="Dropped")
@@ -6106,8 +6208,8 @@ class ClaimTest(Base):
         self.fake.issues[12]["labels"] = [{"name": "loom:ticket"}, {"name": "loom:briefed"},
                                           {"name": "lane:codex"}]
         self.run_pass()
-        self.assertEqual(sum("loom:after-release" in str(c["body"])
-                             for c in self.fake.comments[12]), 1)
+        events = [c["body"] for c in status.expand(self.fake.comments[12], AUTHORS)]
+        self.assertEqual(sum("loom:after-release" in x for x in events), 1, events)
 
     def test_an_after_line_that_cannot_be_read_holds_the_ticket(self):
         self.fake.add(12, body="After: #404\n" + BODY_WITH_CRITERIA)
@@ -10439,6 +10541,85 @@ class VerifyBeforeBuildTest(Base):
                       % ("%040x" % 77)[:12], events[0])
         self.assertIn("verify run before any build", events[0])
 
+    def cross_repo_ref(self, *, body=None, merged=True, base="main", target=REPO):
+        """Build a timeline event backed by an external pull request."""
+        source_repo, pr_number = "other-owner/other-repo", 99
+        merged_at = "2030-01-01T00:00:00Z" if merged else None
+        self.fake.add(12, state="briefed", body=(BODY +
+            "\n## Acceptance criteria\n- [ ] Live: the log shows the new result.\n"))
+        self.fake.timelines = {12: [{"event": "cross-referenced", "source": {"issue": {
+            "number": pr_number,
+            "repository": {"full_name": source_repo},
+            "pull_request": {"merged_at": merged_at},
+        }}}]}
+        self.fake.external_pulls[(source_repo, pr_number)] = {
+            "number": pr_number,
+            "state": "closed" if merged else "open",
+            "merged_at": merged_at,
+            "merge_commit_sha": ("b" * 40) if merged else None,
+            "body": body if body is not None else "Fixes the referenced work.\nRefs %s#12\n" % target,
+            "base": {"ref": base, "repo": {"full_name": source_repo}},
+        }
+        return source_repo, pr_number
+
+    def test_a_cross_repo_merge_with_an_exact_refs_line_is_parked_for_verify(self):
+        """Park a live ticket when an external default-branch PR cites it exactly."""
+        source_repo, pr_number = self.cross_repo_ref()
+        runner = station.Station(GitHub("token", transport=self.fake), self.settings)
+        self.assertTrue(runner._verify_before_build(REPO, self.fake.issues[12]))
+        self.assertIn("loom:merged", self.fake.names(12))
+        self.assertNotIn("loom:briefed", self.fake.names(12))
+        self.assertTrue(any("Pull request %s#%d" % (source_repo, pr_number) in c["body"]
+                            for c in self.fake.comments[12]))
+        comment_count = len(self.fake.comments[12])
+        self.assertFalse(runner._verify_before_build(REPO, self.fake.issues[12]))
+        self.assertEqual(len(self.fake.comments[12]), comment_count,
+                         "a repeated pass does not duplicate the evidence note")
+
+    def test_an_unjudged_external_merge_is_seen_after_a_same_repo_merge_was_judged(self):
+        """Check external PRs after judging a linked same-repository PR."""
+        self.merged(number=77)
+        source_repo, pr_number = self.cross_repo_ref()
+        self.note(tickets.MERGED_FIRST_NOTE % (
+            77, "2030-01-01T00:00:00Z", ("%040x" % 77)[:12]))
+        runner = station.Station(GitHub("token", transport=self.fake), self.settings)
+        self.assertTrue(runner._verify_before_build(REPO, self.fake.issues[12]))
+        self.assertTrue(any("Pull request %s#%d" % (source_repo, pr_number) in edit
+                            for edit in self.fake.edits), self.fake.edits)
+
+    def test_a_cross_repo_mention_without_an_exact_refs_line_does_not_park(self):
+        """Ignore an external PR that only mentions the ticket in prose."""
+        self.cross_repo_ref(body="This PR mentions %s#12 but does not claim the work." % REPO)
+        runner = station.Station(GitHub("token", transport=self.fake), self.settings)
+        self.assertFalse(runner._verify_before_build(REPO, self.fake.issues[12]))
+        self.assertIn("loom:briefed", self.fake.names(12))
+        self.assertEqual([], self.fake.comments[12])
+
+    def test_an_open_cross_repo_pull_request_does_not_park(self):
+        """Ignore an external PR that has not merged."""
+        self.cross_repo_ref(merged=False)
+        runner = station.Station(GitHub("token", transport=self.fake), self.settings)
+        self.assertFalse(runner._verify_before_build(REPO, self.fake.issues[12]))
+        self.assertIn("loom:briefed", self.fake.names(12))
+        self.assertEqual([], self.fake.comments[12])
+
+    def test_a_closed_unmerged_cross_repo_pull_request_does_not_park(self):
+        """Ignore an external PR closed without a merge."""
+        source_repo, pr_number = self.cross_repo_ref(merged=False)
+        self.fake.external_pulls[(source_repo, pr_number)]["state"] = "closed"
+        runner = station.Station(GitHub("token", transport=self.fake), self.settings)
+        self.assertFalse(runner._verify_before_build(REPO, self.fake.issues[12]))
+        self.assertIn("loom:briefed", self.fake.names(12))
+        self.assertEqual([], self.fake.comments[12])
+
+    def test_a_cross_repo_merge_to_a_non_default_branch_does_not_park(self):
+        """Ignore an external PR merged into a non-default branch."""
+        self.cross_repo_ref(base="release")
+        runner = station.Station(GitHub("token", transport=self.fake), self.settings)
+        self.assertFalse(runner._verify_before_build(REPO, self.fake.issues[12]))
+        self.assertIn("loom:briefed", self.fake.names(12))
+        self.assertEqual([], self.fake.comments[12])
+
     def test_a_pull_request_that_merged_before_the_ticket_was_written_counts(self):
         self.fake.add(12, state="briefed", created="2030-03-01T00:00:00Z")
         self.fake.events[12] = [dict(labeled("loom:briefed", "alice-example"),
@@ -11066,23 +11247,53 @@ class StatusTest(Base):
         self.assertRegex(body, r"\| codex-4 \| off \| [^|]+ \| Heartbeat is stale \|")
 
     def test_launchd_station_prunes_only_stale_heartbeats_without_jobs(self):
-        self.heartbeat("codex-4", age=3600)
+        self.heartbeat("claude", age=3600)
         self.heartbeat("codex-5", age=3600)
         self.heartbeat("free-openrouter", age=3600)
         self.heartbeat("muse", age=3600)
         st = station.Station(GitHub("token", transport=self.fake), self.settings)
         usage = os.path.join(self.home, "state", "usage")
-        for name in ("codex-4", "codex-5", "free-openrouter", "muse"):
+        for name in ("claude", "codex-5", "free-openrouter", "muse"):
             os.utime(os.path.join(usage, name + ".json"), (st.now - 3600, st.now - 3600))
         jobs = "PID\tStatus\tLabel\n%d\t0\tcom.loom.station\n-\t0\tcom.loom.codex-5\n" % os.getpid()
         with mock.patch.object(station.sys, "platform", "darwin"), \
                 mock.patch.object(station.subprocess, "run", return_value=mock.Mock(stdout=jobs)), \
                 mock.patch.dict(os.environ, {"LOOM_RUNNER_SLOTS": "free-openrouter"}):
             st._refresh_lane_jobs()
-        self.assertFalse(os.path.exists(os.path.join(usage, "codex-4.json")))
+        self.assertFalse(os.path.exists(os.path.join(usage, "claude.json")))
         for name in ("codex", "codex-5", "free-openrouter", "muse"):
             self.assertTrue(os.path.isfile(os.path.join(usage, name + ".json")))
-        self.assertEqual(st._lane_state("codex-4").reason, "No lane job")
+        self.assertEqual(st._lane_state("claude").reason, "No lane job")
+
+    def test_launchd_station_keeps_a_tracked_codex_slot_without_a_launchd_job(self):
+        self.heartbeat("codex-4", age=3600)
+        st = station.Station(GitHub("token", transport=self.fake), self.settings)
+        usage = os.path.join(self.home, "state", "usage")
+        os.utime(os.path.join(usage, "codex-4.json"),
+                 (st.now - 3600, st.now - 3600))
+        jobs = "PID\tStatus\tLabel\n%d\t0\tcom.loom.station\n" % os.getpid()
+        with mock.patch.object(station.sys, "platform", "darwin"), \
+                mock.patch.object(station.subprocess, "run", return_value=mock.Mock(stdout=jobs)), \
+                mock.patch.dict(os.environ, {"LOOM_RUNNER_SLOTS": "free-openrouter codex-4"}):
+            st._refresh_lane_jobs()
+        self.assertTrue(os.path.isfile(os.path.join(usage, "codex-4.json")))
+        self.assertNotEqual(st._lane_state("codex-4").reason, "No lane job")
+
+    def test_a_slot_the_allowlist_does_not_name_loses_its_stale_heartbeat(self):
+        # The setting routes only the slots it names: an unnamed slot has
+        # neither a local job nor a runner, so the station no longer feeds
+        # it and its stale heartbeat goes.
+        self.heartbeat("codex-4", age=3600)
+        st = station.Station(GitHub("token", transport=self.fake), self.settings)
+        usage = os.path.join(self.home, "state", "usage")
+        os.utime(os.path.join(usage, "codex-4.json"),
+                 (st.now - 3600, st.now - 3600))
+        jobs = "PID\tStatus\tLabel\n%d\t0\tcom.loom.station\n" % os.getpid()
+        with mock.patch.object(station.sys, "platform", "darwin"), \
+                mock.patch.object(station.subprocess, "run", return_value=mock.Mock(stdout=jobs)), \
+                mock.patch.dict(os.environ, {"LOOM_RUNNER_SLOTS": "free-openrouter"}):
+            st._refresh_lane_jobs()
+        self.assertFalse(os.path.isfile(os.path.join(usage, "codex-4.json")))
 
     def test_existing_issue_is_reused(self):
         self.fake.lanes_issues = [{"number": 1}]
@@ -14000,6 +14211,48 @@ class TranscriptUploadTest(Base):
         self.assertFalse(os.path.exists(
             os.path.join(self.home, "state", "station", "transcripts.json")))
 
+    def test_a_non_codex_run_is_spooled_without_dashboard_network_or_token(self):
+        self.settings.transcript_url = ""
+        self.settings.transcript_token_ssm = ""
+        self.settings.transcript_spool_dir = os.path.join(self.home, "state", "transcript-spool")
+        self.go()
+        self.finish("S1", lane="spark")
+        self.go()
+        pending = list(Path(self.settings.transcript_spool_dir, "pending").glob("*.json"))
+        self.assertEqual(len(pending), 1)
+        body = json.loads(pending[0].read_text())
+        self.assertEqual((body["ticket"], body["slot"], body["outcome"]),
+                         (self.ref("S1"), "spark", "done"))
+        self.assertEqual(self.ledger()["spark/S1"], "spooled")
+        self.assertEqual((self.sent, self.reads), ([], 0))
+        self.go()
+        self.assertEqual(len(list(Path(self.settings.transcript_spool_dir, "pending").glob("*.json"))), 1)
+
+    def test_a_full_spool_retries_and_keeps_the_lane_log(self):
+        self.settings.transcript_url = ""
+        self.settings.transcript_spool_dir = os.path.join(self.home, "state", "transcript-spool")
+        self.go()
+        self.finish("S2", lane="spark")
+        with mock.patch.object(station.transcripts, "spool_body", side_effect=OSError("full")):
+            out = self.go()
+        self.assertIn("could not spool the transcript of spark/S2 (OSError)", out)
+        self.assertNotIn("spark/S2", self.ledger())
+        st = station.Station(GitHub("token", transport=self.fake), self.settings)
+        self.assertIn("spark/S2", st._logs_kept()[1])
+        self.go()
+        self.assertEqual(self.ledger()["spark/S2"], "spooled")
+
+    def test_enabling_spool_with_an_existing_ledger_does_not_backfill_old_runs(self):
+        self.settings.transcript_url = ""
+        self.settings.transcript_spool_dir = os.path.join(self.home, "state", "transcript-spool")
+        self.finish("OLD", lane="spark")
+        log = os.path.join(self.home, "logs", "spark", "OLD.log")
+        os.utime(log, (1_700_000_000, 1_700_000_000))
+        self.write(os.path.join(self.home, "state", "station", "transcripts.json"), "{}")
+        self.go()
+        self.assertEqual(self.ledger()["spark/OLD"], "old")
+        self.assertEqual(list(Path(self.settings.transcript_spool_dir, "pending").glob("*.json")), [])
+
     def test_a_failed_ssm_token_read_logs_its_safe_reason(self):
         # loom#2692: logged by type alone, the cause stayed unknown for days.
         from bus import github
@@ -14089,8 +14342,10 @@ class TranscriptUploadTest(Base):
 
     def test_settings_come_from_the_environment(self):
         s = station.Settings.from_env({"LOOM_TRANSCRIPT_URL": " %s " % UPLOAD_URL,
-                                       "LOOM_TRANSCRIPT_TOKEN_SSM": " /x/token "})
+                                       "LOOM_TRANSCRIPT_TOKEN_SSM": " /x/token ",
+                                       "LOOM_TRANSCRIPT_SPOOL_DIR": " /example/spool "})
         self.assertEqual((s.transcript_url, s.transcript_token_ssm), (UPLOAD_URL, "/x/token"))
+        self.assertEqual(s.transcript_spool_dir, "/example/spool")
 
     def test_install_passes_both_settings_to_the_station(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -17769,6 +18024,43 @@ class RunnerSlotClaimTest(Base):
         self.assertEqual(len(self.listing("free-gemma")), 1)
 
 
+class RunnerSlotCodexTest(Base):
+    """A codex slot on cluster runners takes public repos only."""
+
+    MEDIUM = ("Difficulty: medium\n\n## Why\nBecause.\n\n## What\nDo it.\n\n"
+              "## Acceptance criteria\n- [ ] A test fails without the fix and passes with it.\n")
+
+    def claim_codex(self, slot="codex-2"):
+        with mock.patch.dict(os.environ, {"LOOM_RUNNER_SLOTS": slot}):
+            self.heartbeat(slot)
+            self.fake.add(12, lane=slot, body=self.MEDIUM)
+            self.run_pass()
+
+    def test_a_private_ticket_labeled_for_codex_slot_is_not_briefed_there(self):
+        self.fake.private = True
+        self.claim_codex("codex-2")
+        self.assertEqual(self.listing("codex-2"), [])
+        names = self.fake.names(12)
+        self.assertNotIn("lane:codex-2", names)
+        self.assertNotIn("loom:running", names)
+        self.assertIn("loom:queued", names)
+
+    def test_a_public_ticket_labeled_for_codex_slot_is_claimed_there(self):
+        self.fake.private = False
+        self.claim_codex("codex-2")
+        self.assertEqual(len(self.listing("codex-2")), 1)
+        self.assertIn("lane:codex-2", self.fake.names(12))
+
+    def test_runner_slots_includes_codex_slots(self):
+        with mock.patch.dict(os.environ, {"LOOM_RUNNER_SLOTS": "codex-2 codex-5 codex-8"}):
+            from bus import runners
+            slots = runners.runner_slots()
+            self.assertIn("codex-2", slots)
+            self.assertIn("codex-5", slots)
+            self.assertIn("codex-8", slots)
+            self.assertNotIn("codex", slots)
+
+
 class ReviewPostFake(FakeGitHub):
     """FakeGitHub plus the pulls/<n>/comments POSTs an anchored finding
     would use, so a test sees any review thread posted."""
@@ -18212,4 +18504,42 @@ class BusinessDigestTest(Base):
             fh.write(json.dumps({"at": int(this_week), "slot": "anthropic-1", "cost_usd": 7.5}) + "\n")
         self.runner().business_digest()
         self.assertIn("Weekly cap: $100.00; spent this week: $7.50.", self.digest_body())
+
+
+class PinnedPinPassTest(Base):
+    """The cluster station pod runs only `python3 -m bus station`, so the
+    dashboard pin pass must run from the station pass in pinned mode
+    (loom#3864). It runs only when LOOM_PIN_TARGETS names a target."""
+
+    def make_station(self, now=None):
+        return station.Station(GitHub("token", transport=self.fake), self.settings,
+                               now=time.time() if now is None else now)
+
+    def test_a_pinned_station_runs_the_pin_pass_when_targets_are_set(self):
+        with mock.patch.dict(os.environ, {"LOOM_PIN_TARGETS": "[]", "LOOM_DEPLOY": "0"}), \
+                mock.patch("bus.pin.main", return_value=0) as run:
+            self.make_station().run_pinned_pin_pass()
+        run.assert_called_once_with()
+
+    def test_a_station_without_targets_skips_the_pin_pass(self):
+        saved = os.environ.pop("LOOM_PIN_TARGETS", None)
+        try:
+            with mock.patch.dict(os.environ, {"LOOM_DEPLOY": "0"}), \
+                    mock.patch("bus.pin.main") as run:
+                self.make_station().run_pinned_pin_pass()
+        finally:
+            if saved is not None:
+                os.environ["LOOM_PIN_TARGETS"] = saved
+        run.assert_not_called()
+
+    def test_the_pin_pass_waits_between_runs(self):
+        now = time.time()
+        with mock.patch.dict(os.environ, {"LOOM_PIN_TARGETS": "[]", "LOOM_DEPLOY": "0"}), \
+                mock.patch("bus.pin.main", return_value=0) as run:
+            first = self.make_station(now=now)
+            first.run_pinned_pin_pass()
+            first.run_pinned_pin_pass()
+            self.assertEqual(run.call_count, 1)
+            self.make_station(now=now + station.PIN_PASS_EVERY).run_pinned_pin_pass()
+            self.assertEqual(run.call_count, 2)
 

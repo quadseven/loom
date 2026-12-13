@@ -12,6 +12,9 @@
 # (OPENROUTER_API_KEY, POOLSIDE_API_KEY)  -  never from files.
 set -euo pipefail
 
+# shellcheck source=lanes/public_text.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../public_text.sh"
+
 BRIEF="$1"
 TICKET="$(basename "$BRIEF" .md)"
 REPO="$(grep -m1 '^Repo:' "$BRIEF" | cut -d' ' -f2-)"
@@ -40,6 +43,13 @@ git push -f -u origin "$BRANCH"
 if [ -n "$(gh pr list --head "$BRANCH" --json number --jq '.[0].number // empty')" ]; then
   echo "PR already exists for $BRANCH, skipping create"
 else
-  gh pr create --title "[$TICKET] $(grep -m1 '^# Brief:' "$BRIEF" | sed 's/# Brief: //')" \
-    --body "Part of loom ticket $TICKET. See brief for scope and definition of done."
+  # The title and body pass the write-time text check before any API write
+  # (lanes/public_text.sh, loom#3845); a refusal opens no PR.
+  TEXT_DIR="$(mktemp -d)"
+  trap 'rm -rf "$TEXT_DIR"' EXIT
+  printf '%s' "[$TICKET] $(grep -m1 '^# Brief:' "$BRIEF" | sed 's/# Brief: //')" > "$TEXT_DIR/title"
+  printf '%s' "Part of loom ticket $TICKET. See brief for scope and definition of done." > "$TEXT_DIR/body"
+  public_text_ok --title-file "$TEXT_DIR/title" --body-file "$TEXT_DIR/body" ||
+    { echo "PR text refused by the write-time check; no PR opened" >&2; exit 1; }
+  gh pr create --title "$(cat "$TEXT_DIR/title")" --body-file "$TEXT_DIR/body"
 fi

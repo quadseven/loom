@@ -48,41 +48,47 @@ regulatory: false
 entities: []"""
 
 
-def fixture_document(kind="research"):
-    """Return one complete, small document for a kind."""
+SOURCES_TABLE = ("| id | url | publisher | kind | accessed date | quote |\n"
+                 "|---|---|---|---|---|---|\n"
+                 "| [S1] | https://example.com/report | Example publisher | "
+                 "primary | 2026-12-03 | A short source quote. |")
+CITED_SECTIONS = ("Offer, positioning and pricing", "Channels and messaging",
+                  "Strengths and gaps against us", "Evidence per option",
+                  "Recommendation with confidence", "Why this recipient",
+                  "Facts used in the message", "Assumptions to test")
+SECTION_CONTENT = {
+    "Sources": SOURCES_TABLE,
+    "Owner decision": "Awaiting owner decision.",
+    "Summary": "A concise summary describes the available evidence.",
+    "Findings": "The available market evidence changed in 2025 [S1].",
+    "Budget": "The initial budget is $500 (estimate).",
+    "Not verified": "Provider terms were not independently reviewed.",
+}
+CITED_CONTENT = "The reviewed evidence supports this observation [S1]."
+DEFAULT_CONTENT = "The reviewed information supports this section."
+
+
+def section_content(section):
+    if section in SECTION_CONTENT:
+        return SECTION_CONTENT[section]
+    return CITED_CONTENT if section in CITED_SECTIONS else DEFAULT_CONTENT
+
+
+def fixture_front_matter(kind):
     status = "proposed" if kind == "memo" else "draft"
     front = COMMON_FRONT.format(kind=kind, status=status)
     if kind == "outreach":
         front += "\nrecipient: Example organization, research role\n"
         front += "contact_route: [S1]\npurpose: Request public information.\n"
         front += "channel: email\napproval:\n"
-    blocks = []
-    for section in SECTIONS[kind]:
-        if section == "Sources":
-            content = ("| id | url | publisher | kind | accessed date | quote |\n"
-                       "|---|---|---|---|---|---|\n"
-                       "| [S1] | https://example.com/report | Example publisher | "
-                       "primary | 2026-12-03 | A short source quote. |")
-        elif section == "Owner decision":
-            content = "Awaiting owner decision."
-        elif section == "Summary":
-            content = "A concise summary describes the available evidence."
-        elif section == "Findings":
-            content = "The available market evidence changed in 2025 [S1]."
-        elif section in ("Offer, positioning and pricing", "Channels and messaging",
-                         "Strengths and gaps against us", "Evidence per option",
-                         "Recommendation with confidence", "Why this recipient",
-                         "Facts used in the message", "Assumptions to test"):
-            tag = " [S1]"
-            content = "The reviewed evidence supports this observation" + tag + "."
-        elif section == "Budget":
-            content = "The initial budget is $500 (estimate)."
-        elif section == "Not verified":
-            content = "Provider terms were not independently reviewed."
-        else:
-            content = "The reviewed information supports this section."
-        blocks.append("## " + section + "\n\n" + content)
-    return "---\n" + front + "\n---\n\n" + "\n\n".join(blocks) + "\n"
+    return front
+
+
+def fixture_document(kind="research"):
+    """Return one complete, small document for a kind."""
+    blocks = ["## " + section + "\n\n" + section_content(section)
+              for section in SECTIONS[kind]]
+    return "---\n" + fixture_front_matter(kind) + "\n---\n\n" + "\n\n".join(blocks) + "\n"
 
 
 class BusinessRepoProseCheck(unittest.TestCase):

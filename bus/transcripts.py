@@ -12,8 +12,11 @@ the body at BODY_MAX bytes, dropping the oldest tool results first.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -24,6 +27,9 @@ from . import text as _text
 COVERAGE_PATH = "/api/transcripts/coverage"
 EVENT_MAX = 20000
 BODY_MAX = 8 * 1024 * 1024
+SPOOL_MAX_FILES = 128
+SPOOL_MAX_AGE = 14 * 24 * 60 * 60
+COVERAGE_MAX_AGE = 3 * 60
 CUT = "\n[cut]"
 REDACTED = "[redacted]"
 # Redaction patterns for provider key shapes (none of them is a secret).
@@ -189,3 +195,61 @@ def brain_body(home: Path, started: float, finished: float, outcome: str, model:
     return limit({"ticket": "brain/" + _utc(started), "slot": "brain", "model": model, "outcome": outcome,
                   "started_at": _utc(started), "finished_at": _utc(finished),
                   "events": convert(events)})
+
+
+def prune_spool(folder: str, now: float) -> int:
+    """Remove aged rejects, while keeping every unsent upload for retry."""
+    pending = Path(folder) / "pending"
+    pending.mkdir(parents=True, exist_ok=True, mode=0o700)
+    removed = 0
+    for path in pending.glob("*.rejected"):
+        try:
+            if path.stat().st_mtime < now - SPOOL_MAX_AGE:
+                path.unlink()
+                removed += 1
+        except FileNotFoundError:
+            continue  # the relay retired it during this pass
+    return removed
+
+
+def spool_body(folder: str, key: str, tick: Optional[float], body: Dict[str, Any]) -> Path:
+    """Write one scrubbed upload body atomically for a separate networked relay."""
+    pending = Path(folder) / "pending"
+    pending.mkdir(parents=True, exist_ok=True, mode=0o700)
+    digest = hashlib.sha256((key + "\0" + str(tick or "")).encode("utf-8")).hexdigest()
+    destination = pending / (digest + ".json")
+    if destination.exists():
+        return destination
+    if sum(1 for path in pending.iterdir() if path.suffix in (".json", ".rejected")) >= SPOOL_MAX_FILES:
+        raise OSError("the transcript spool is full")
+    payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    if len(payload) > BODY_MAX:
+        raise ValueError("the transcript upload exceeds its size limit")
+    name = ""
+    try:
+        with tempfile.NamedTemporaryFile(dir=pending, prefix=".upload-", delete=False) as stream:
+            name = stream.name
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, destination)
+    finally:
+        if name and os.path.exists(name):
+            os.unlink(name)
+    return destination
+
+
+def coverage_slots(folder: str, now: float) -> Optional[List[str]]:
+    """The relay's fresh dashboard coverage reading, or None when unavailable."""
+    try:
+        with open(Path(folder) / "coverage.json", encoding="utf-8") as stream:
+            record = json.load(stream)
+    except (OSError, ValueError):
+        return None
+    at = record.get("at") if isinstance(record, dict) else None
+    slots = record.get("slots") if isinstance(record, dict) else None
+    if not isinstance(at, (int, float)) or isinstance(at, bool) or not 0 <= now - at <= COVERAGE_MAX_AGE:
+        return None
+    if not isinstance(slots, list) or not all(isinstance(slot, str) for slot in slots):
+        return None
+    return slots

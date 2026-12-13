@@ -144,11 +144,15 @@ successful deploy: the revision and when. Each pass after one, it moves every
 open `loom:merged` ticket of `LOOM_SELF_REPO` (default the lanes repo,
 `LOOM_STATUS_REPO`) whose pull request's merge commit the deployed revision
 carries to `loom:shipped`, with a note naming the revision and the deploy
-time, and one log line per move. The pull request is the merged one whose
+time, and one log line per move. The note is a status event: it edits the
+ticket's one status comment in place (or the body's status section), never a
+new comment, since every comment emails the operator (loom#3826). Asks,
+failures, proof records and the close's evidence comment stay their own
+comments. The pull request is the merged one whose
 `Refs` line or `loom/<number>` branch names the ticket. At most 20 move a
 pass, oldest merge first. A deploy that did not happen records nothing, so it
 ships nothing. An open issue still at `loom:triage` or `loom:queued` whose
-linked pull request merged and deployed ships the same way, with one comment,
+linked pull request merged and deployed ships the same way, with its note,
 and loses `loom:triage`: only `loom:pr` tickets are reconciled from their
 pull request, so such issues sat behind after the deploy (loom#2025). A
 `loom:regression` issue, another operator's issue, or a ticket sent back to
@@ -907,6 +911,11 @@ nothing, so a dry run can be read in the station log first; `on` writes; `off`
 skips the step. `LOOM_SETTLE_CLAIMED_MAX` (default 10) caps the issues settled
 a run. Ordinary settlement writes are at least 3 seconds apart. To turn
 on writes, the operator must set `LOOM_SETTLE_CLAIMED=on` and run the installer again.
+With `on` alone the step closes only an issue whose every box a merged pull
+request proves. The evidence close, which may close a claimed issue as
+`closed-unproven` with its live box unticked, runs only when
+`LOOM_SETTLE_CLAIMED_UNPROVEN` is also set to a yes word. A `hold`
+label holds an issue out of both, as `needs:` and `loom:` labels do.
 
 A pull request that merged with the review check neutral (the review degraded)
 can never pass that gate, so its issue would stay open with its work merged
@@ -1657,6 +1666,12 @@ pull request's review thread is not a new issue comment and is not scanned.
 | `evidence` | Evidence a scan adds to the issue it files. |
 | `status` | The first status comment of a ticket (later events edit it). |
 | `record` | A marker comment Loom reads back (a claim, a heartbeat, a handoff packet). |
+
+### Terminal kinds and the daily journal
+
+Only the kinds in `TERMINAL_KINDS` (`bus/notify.py`) may reach the operator by email: `merged`, `shipped` and `verified` (a pull request merged and moving through its states), `closed`, `ask` (needs-human), and the blocked outcomes `held`, `failure`, `runaway` and `proof-refused`. A pull request opened is not one of them; it is a status event, and it reaches a person only when it needs one. Every other kind is non-terminal: routine events edit the ticket's status comment, and a free-standing non-terminal event is appended to the holder's daily journal by edit (`journal.record_event`), never posted as a new comment. Lane behaviours that assume the journal is read instead of mail: brain ticks, goal reports and the daily digest read the journal; ticket subscribers still get the terminal comments above.
+
+Recommended per-repo watch settings for the operator: Participating and @mentions on each fleet repository, so mail is terminal comments on threads the operator joined plus mentions, while pushes, inline review replies and status edits stay in the journal and digests. GitHub-side watching is the operator's own setting; Loom cannot change it.
 
 ## Polling budget
 

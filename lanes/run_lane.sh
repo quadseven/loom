@@ -102,6 +102,9 @@ LOOM_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # github_auth_mint, github_auth_cleanup.
 # shellcheck source=lanes/github_auth.sh
 . "$LOOM_ROOT/lanes/github_auth.sh" || exit 1
+# The write-time text check for direct gh writes (loom#3845): public_text_ok.
+# shellcheck source=lanes/public_text.sh
+. "$LOOM_ROOT/lanes/public_text.sh" || exit 1
 # The leak scanner a public-repo push reads lives in infra-public, kept at
 # $LOOM_HOME/infra-public and fast-forwarded at most hourly
 # (keep_scanner_current). The default reads it from there.
@@ -996,6 +999,25 @@ pushed_commits() {
     done
 }
 
+# The write-time text check (lanes/public_text.sh, loom#3845) before a direct
+# gh write to repo $1; the remaining arguments are public_text_ok's
+# (--title-file, --body-file, --comment-file). The ticket's own repo, when it
+# is known to be private, is not checked, as the bus guard skips a private
+# target; every other target is, the factory repo included. It reads the same
+# deny-list parameter as leak_scan. A hit or a check that cannot run returns
+# non-zero, its one line (the rule and the field, never the text) goes to the
+# lane log, and the caller posts nothing.
+public_write_ok() {
+  local repo="$1"
+  shift
+  if [ "$repo" = "${REPO:-}" ] && [ "${REPO_PRIVATE:-}" = true ]; then
+    return 0
+  fi
+  LOOM_LEAK_DENY_SSM="$LEAK_DENY_SSM" LOOM_ROOT="$LOOM_ROOT" public_text_ok "$@" 2>> "$LOG" && return 0
+  echo "a write to $repo was refused by the write-time text check; nothing was posted" >> "$LOG"
+  return 1
+}
+
 # One comment per subject, edited in place. A lane that repeats a fact (a fix
 # round on a pull request, a failure that is still failing) used to post a
 # comment each time, and every one emailed the ticket's author and
@@ -1030,6 +1052,11 @@ upsert_sticky_comment() {
     rm -f "$old_file" "$input_file" "$new_file"; return 1
   fi
   signed "$(cat "$new_file")" > "$new_file.signed" && mv "$new_file.signed" "$new_file"
+  # The whole body as it would be posted, the kept old entries included, so
+  # an entry that holds what a public comment may not is never written back.
+  if ! public_write_ok "$repo" --comment-file "$new_file"; then
+    rm -f "$old_file" "$input_file" "$new_file"; return 1
+  fi
   if [ -n "$id" ]; then
     timeout "$NET_TIMEOUT" gh api -X PATCH "repos/$repo/issues/comments/$id" \
       -F "body=@$new_file" > /dev/null 2>> "$LOG" || ok=1
@@ -1957,6 +1984,89 @@ lift_provider_limit() {
   done
 }
 
+# A codex lane held by its own run's usage limit has no provider endpoint to
+# ask, so it waited for the reset the run recorded even when the account was
+# reset early: on 2026-11-29 all four codex slots sat on "lane waits until
+# 2026-12-04" after a reset and were freed by hand (loom#3747). While a codex
+# slot is held that way, the runner asks codex itself at most every
+# LIMIT_RECHECK seconds: one `codex exec` with a one-line prompt, the lane's
+# model at the lowest reasoning effort, read-only, in an empty folder and a
+# lane home of its own (codex_lane_home), so it touches no repository and no
+# ticket. An answer lifts the hold on every codex slot held by the same limit.
+# A usage limit again keeps the hold and records the reset the probe states.
+# Anything else (a time-out, a lapsed sign-in, the network) keeps the hold
+# as it was and is no lift. The probe stamp is shared by the codex slots, so
+# one probe speaks for all of them in each window.
+CODEX_LIMIT_PROBE_TIMEOUT=120
+CODEX_LIMIT_REASON="limit: provider limit reached"
+CODEX_LIMIT_PROMPT="Reply with the single word ok."
+# The codex slots whose heartbeat holds the codex usage limit.
+codex_limit_held_slots() {
+  local beat slot
+  for beat in "$LOOM_HOME"/state/usage/codex.json "$LOOM_HOME"/state/usage/codex-[0-9]*.json; do
+    [ -f "$beat" ] || continue
+    slot="$(basename "$beat" .json)"
+    [[ "$slot" =~ ^codex(-[0-9]+)?$ ]] || continue
+    case "$(sed -nE 's/.*"reason": *"([^"]*)".*/\1/p' "$beat" 2>/dev/null | head -1)" in
+      "$CODEX_LIMIT_REASON"*) printf '%s\n' "$slot" ;;
+    esac
+  done
+}
+# Whether the codex usage limit has lifted: 0 when the probe answered and every
+# held codex slot was freed; 1 otherwise, with the hold kept (and, on a limit
+# again, moved to the reset the probe states).
+codex_limit_lifted() {
+  local reason stamp at now model dir out status until slot
+  [ "${LANE:-}" = codex ] || return 1
+  reason="$(sed -nE 's/.*"reason": *"([^"]*)".*/\1/p' "$BEAT" 2>/dev/null | head -1)"
+  case "$reason" in "$CODEX_LIMIT_REASON"*) ;; *) return 1 ;; esac
+  stamp="$LOOM_HOME/state/usage/codex.limit-probe"
+  now="$(date +%s)"
+  at="$(cat "$stamp" 2>/dev/null)"
+  # The first held pass only starts the window: the run that recorded the
+  # limit has just been refused, so asking again at once tells nothing.
+  if ! [[ "$at" =~ ^[0-9]+$ ]]; then
+    mkdir -p "$LOOM_HOME/state/usage" && printf '%s\n' "$now" > "$stamp"
+    return 1
+  fi
+  [ "$(( now - at ))" -ge "$LIMIT_RECHECK" ] || return 1
+  printf '%s\n' "$now" > "$stamp" || return 1
+  # The model goes to codex as one argument after --model; a value that is not
+  # a plain model name (one that starts with a dash would read as a flag) is
+  # not probed with, and codex uses its configured model instead.
+  model="$(lane_setting MODEL)"
+  [[ "$model" =~ ^[A-Za-z0-9._:@][A-Za-z0-9._:/@-]*$ ]] || model=""
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/codex-limit-probe.XXXXXX")" || return 1
+  status=0
+  out="$(cd "$dir" && AGENT_HOME="$dir/home" && mkdir -p "$AGENT_HOME" &&
+    home="$(codex_lane_home)" &&
+    CODEX_HOME="$home" timeout "$CODEX_LIMIT_PROBE_TIMEOUT" codex exec --skip-git-repo-check \
+      --sandbox read-only ${model:+--model "$model"} -c 'model_reasoning_effort="minimal"' \
+      "$CODEX_LIMIT_PROMPT" < /dev/null 2>&1)" || status=$?
+  rm -rf "$dir"
+  if [ "$status" -eq 0 ]; then
+    for slot in $(codex_limit_held_slots); do
+      write_beat "$slot" true ""
+    done
+    rm -f "$stamp"
+    echo "[$(date -u +%FT%TZ)] lane $SLOT: codex answered the limit probe, so the codex usage-limit hold ends" >&2
+    return 0
+  fi
+  classify_failure "$status" "$out" ""
+  if [ "$FAIL_CLASS" = limit ]; then
+    until="${STATED_RETRY_AT:-$RETRY_AT}"
+    if [[ "$until" =~ ^[0-9]+$ ]]; then
+      for slot in $(codex_limit_held_slots); do
+        write_beat "$slot" false "$CODEX_LIMIT_REASON; lane waits until $(utc "$until")" "$until"
+      done
+    fi
+    echo "[$(date -u +%FT%TZ)] lane $SLOT: the codex limit probe hit the usage limit again; the hold stands" >&2
+    return 1
+  fi
+  echo "[$(date -u +%FT%TZ)] lane $SLOT: the codex limit probe failed (exit $status, ${FAIL_CLASS:-unknown}); the hold stands" >&2
+  return 1
+}
+
 # A free lane whose provider has a read-only meter (openrouter: the key's
 # free-model requests today; workersai: today's Neurons) records it for the
 # Usage view through bus/meter.py, at most every five minutes. The key and the
@@ -2234,8 +2344,10 @@ ask_sign_in() {
 
 # File a needs:human ask titled $1 with body $2, or, with one already open,
 # keep one comment on it with a running count headed $3, never one per failure.
+# The title and the signed body pass the write-time text check first; a
+# refusal files nothing.
 file_ask() {
-  local title="$1" body="$2" headline="$3" number existing
+  local title="$1" body="$2" headline="$3" number existing text_dir
   existing="$(open_issue "$title" needs:human)"
   if [ -n "$existing" ]; then
     printf '' | upsert_sticky_comment "$FACTORY_REPO" "$existing" "$KEY_REPEAT_MARKER" repeat \
@@ -2243,9 +2355,19 @@ file_ask() {
       echo "could not update the open ask $FACTORY_REPO#$existing" >> "$LOG"
     return 0
   fi
-  number="$(gh issue create --repo "$FACTORY_REPO" --title "$title" \
+  text_dir="$(mktemp -d "${TMPDIR:-/tmp}/loom-ask.XXXXXX")" || {
+    echo "needs:human ask not filed: no folder for the write-time text check" >> "$LOG"; return 0; }
+  printf '%s' "$title" > "$text_dir/title"
+  signed "$body" > "$text_dir/body"
+  if ! public_write_ok "$FACTORY_REPO" --title-file "$text_dir/title" --body-file "$text_dir/body"; then
+    rm -rf "$text_dir"
+    echo "needs:human ask not filed: its text failed the write-time text check" >> "$LOG"
+    return 0
+  fi
+  rm -rf "$text_dir"
+  number="$(timeout "${NET_TIMEOUT:-30}" gh issue create --repo "$FACTORY_REPO" --title "$title" \
              --label needs:human --body "$(signed "$body")" 2>>"$LOG" ||
-           gh issue create --repo "$FACTORY_REPO" --title "$title" --body "$(signed "$body")" 2>>"$LOG")"
+           timeout "${NET_TIMEOUT:-30}" gh issue create --repo "$FACTORY_REPO" --title "$title" --body "$(signed "$body")" 2>>"$LOG")"
   number="${number##*/}"
   case "$number" in
     ''|*[!0-9]*) echo "needs:human ask filing failed" >> "$LOG" ;;
@@ -2264,7 +2386,7 @@ file_ask() {
 # Only needs:human issues count, for the reason open_issue gives.
 settle_ask() {
   local title="$1" number="$2" headline="$3" first
-  first="$(TITLE="$title" gh issue list --repo "$FACTORY_REPO" --state open --limit 500 \
+  first="$(TITLE="$title" timeout "${NET_TIMEOUT:-30}" gh issue list --repo "$FACTORY_REPO" --state open --limit 500 \
              --label needs:human \
              --json number,title --jq '.[] | select(.title == env.TITLE) | .number' \
              2>>"$LOG" | tr -cd '0-9\n' | sort -n | head -1)" || return 0
@@ -2273,7 +2395,7 @@ settle_ask() {
   # incident: the duplicate then stays open, as before this check.
   if PYTHONPATH="$LOOM_ROOT" python3 -B -m bus.shadow gh-guard --lane "$PWD" \
        issue close --repo "$FACTORY_REPO" "$number" >>"$LOG" 2>&1; then
-    gh issue close --repo "$FACTORY_REPO" "$number" --reason "not planned" --comment "Filed in the same moment as #$first, which holds this ask.$(sign_tail)" >/dev/null 2>>"$LOG" ||
+    timeout "${NET_TIMEOUT:-30}" gh issue close --repo "$FACTORY_REPO" "$number" --reason "not planned" --comment "Filed in the same moment as #$first, which holds this ask.$(sign_tail)" >/dev/null 2>>"$LOG" ||
       echo "could not close the duplicate ask $FACTORY_REPO#$number" >> "$LOG"
   fi
   printf '' | upsert_sticky_comment "$FACTORY_REPO" "$first" "$KEY_REPEAT_MARKER" repeat \
@@ -2816,14 +2938,22 @@ failing_summary() {  # log offset
     [ "$total" -le 3 ] || printf ', and %s more' "$(( total - 3 ))"
   } | LC_ALL=C cut -c1-400
 }
-# Error lines from a check's output for incident details: up to 8 lines
-# matching error|Error|FAILED|make: \*\*\*, each cut to 200 chars, or the
-# last 3 non-empty lines when none match (loom#2946).
+# Error lines from a check's output for incident details: the failure
+# headers a test runner named (unittest FAIL:/ERROR:, pytest FAILED/ERROR
+# with a node id, go --- FAIL:), else up to 8 lines matching
+# error|Error|FAILED|make: \*\*\*, each cut to 200 chars, or the last 3
+# non-empty lines when none match (loom#2946). Headers first: a red
+# unittest run also prints passing tests whose names say "error", and the
+# error-word grep kept only those, so the incident named no failing test
+# (loom#3923).
 check_error_tail() {  # log offset
   local out lines
   out="$(tail -c +"$(( $1 + 1 ))" "$LOG" 2>/dev/null)"
   # LC_ALL=C: a check's output may be any bytes.
-  lines="$(printf '%s\n' "$out" | LC_ALL=C grep -E 'error|Error|FAILED|make: \*\*\*' | tail -n 8 | LC_ALL=C cut -c1-200)"
+  lines="$(printf '%s\n' "$out" | LC_ALL=C grep -E '^(FAIL|ERROR): |^(FAILED|ERROR) [^ ]+::|^--- FAIL: ' | tail -n 8 | LC_ALL=C cut -c1-200)"
+  if [ -z "$lines" ]; then
+    lines="$(printf '%s\n' "$out" | LC_ALL=C grep -E 'error|Error|FAILED|make: \*\*\*' | tail -n 8 | LC_ALL=C cut -c1-200)"
+  fi
   if [ -z "$lines" ]; then
     lines="$(printf '%s\n' "$out" | LC_ALL=C grep -av '^[[:space:]]*$' | tail -n 3)"
   fi
@@ -3011,7 +3141,7 @@ INCIDENT_REPEAT_MARKER="<!-- loom:incident-repeat v1 -->"
 # open an issue with the exact title, but only a collaborator can label it:
 # an outsider's issue must never swallow the lane's ask or incident.
 open_issue() {
-  TITLE="$1" gh search issues --repo "$FACTORY_REPO" --state open --label "$2" \
+  TITLE="$1" timeout "${NET_TIMEOUT:-30}" gh search issues --repo "$FACTORY_REPO" --state open --label "$2" \
     --json number,title --jq '.[] | select(.title == env.TITLE) | .number' \
     -- "$1" 2>>"$LOG" | head -1
 }
@@ -3036,7 +3166,7 @@ shared_incident_number() {  # kind
     echo "could not name this repo's $1 incident; another host's incident stays open until a pass that can" >> "${LOG:-/dev/null}"
     return 1
   fi
-  if ! listed="$(TITLE="Factory incident: $subject validation $1" MARKER="$INCIDENT_MARKER"     gh issue list --repo "$FACTORY_REPO" --state open --limit 200     --json number,title,body     --jq '.[] | select(.title == env.TITLE and (.body | contains(env.MARKER))) | .number'     2>>"$LOG")"; then
+  if ! listed="$(TITLE="Factory incident: $subject validation $1" MARKER="$INCIDENT_MARKER"     timeout "${NET_TIMEOUT:-30}" gh issue list --repo "$FACTORY_REPO" --state open --limit 200     --json number,title,body     --jq '.[] | select(.title == env.TITLE and (.body | contains(env.MARKER))) | .number'     2>>"$LOG")"; then
     echo "could not read the open $1 incidents on $FACTORY_REPO; a stale one stays open until the next pass" >> "$LOG"
     return 1
   fi
@@ -3116,7 +3246,7 @@ resolve_factory_incidents() {
       # Shadow mode (bus/shadow.py): the guard reads the issue and lets a
       # factory incident's close through; anything else it records and holds.
       PYTHONPATH="$LOOM_ROOT" python3 -B -m bus.shadow gh-guard --lane "$PWD"         issue close --repo "$FACTORY_REPO" "$number" >>"$LOG" 2>&1 || continue
-      gh issue close --repo "$FACTORY_REPO" "$number" --comment "Cleared: $text$(sign_tail)" >>"$LOG" 2>&1 || continue
+      timeout "${NET_TIMEOUT:-30}" gh issue close --repo "$FACTORY_REPO" "$number" --comment "Cleared: $text$(sign_tail)" >>"$LOG" 2>&1 || continue
     fi
     rm -f "$file"
   done
@@ -3125,7 +3255,7 @@ resolve_factory_incidents() {
       number="$(probed_incident_number)" || return 0
       PYTHONPATH="$LOOM_ROOT" python3 -B -m bus.shadow gh-guard --lane "$PWD" \
         issue close --repo "$FACTORY_REPO" "$number" >>"$LOG" 2>&1 || return 0
-      gh issue close --repo "$FACTORY_REPO" "$number" --comment "Cleared: $text$(sign_tail)" >>"$LOG" 2>&1 || true
+      timeout "${NET_TIMEOUT:-30}" gh issue close --repo "$FACTORY_REPO" "$number" --comment "Cleared: $text$(sign_tail)" >>"$LOG" 2>&1 || true
       ;;
   esac
 }
@@ -3212,7 +3342,7 @@ incident_filing_failed() {  # step, error file
 # failed listing proves nothing, so the new incident then stays.
 settle_incident() {  # title, number, detail, ticket
   local title="$1" number="$2" first
-  first="$(TITLE="$title" MARKER="$INCIDENT_MARKER" gh issue list --repo "$FACTORY_REPO" \
+  first="$(TITLE="$title" MARKER="$INCIDENT_MARKER" timeout "${NET_TIMEOUT:-30}" gh issue list --repo "$FACTORY_REPO" \
              --state open --limit 200 --json number,title,body \
              --jq '.[] | select(.title == env.TITLE and (.body | contains(env.MARKER))) | .number' \
              2>>"$LOG" | tr -cd '0-9\n' | sort -n | head -1)" || first=""
@@ -3222,7 +3352,7 @@ settle_incident() {  # title, number, detail, ticket
   fi
   if PYTHONPATH="$LOOM_ROOT" python3 -B -m bus.shadow gh-guard --lane "$PWD" \
        issue close --repo "$FACTORY_REPO" "$number" >>"$LOG" 2>&1; then
-    gh issue close --repo "$FACTORY_REPO" "$number" --reason "not planned" --comment "Filed in the same moment as #$first, which holds this incident.$(sign_tail)" >/dev/null 2>>"$LOG" ||
+    timeout "${NET_TIMEOUT:-30}" gh issue close --repo "$FACTORY_REPO" "$number" --reason "not planned" --comment "Filed in the same moment as #$first, which holds this incident.$(sign_tail)" >/dev/null 2>>"$LOG" ||
       echo "could not close the duplicate incident $FACTORY_REPO#$number" >> "$LOG"
   fi
   printf '%s' "$3" | upsert_sticky_comment "$FACTORY_REPO" "$first" "$INCIDENT_REPEAT_MARKER" repeat \
@@ -3257,10 +3387,10 @@ file_factory_incident() {  # kind, detail
     printf '%s' "$detail" | upsert_sticky_comment "$FACTORY_REPO" "$number" "$INCIDENT_REPEAT_MARKER" repeat \
       --headline "Still failing" --items-label "Tickets seen" --item "$ticket" || true
   else
-    if ! number="$(gh issue create --repo "$FACTORY_REPO" --title "$title" \
+    if ! number="$(timeout "${NET_TIMEOUT:-30}" gh issue create --repo "$FACTORY_REPO" --title "$title" \
       --body "$(signed "$body")" --label loom:factory 2>"$err")"; then
       cat "$err" >> "$LOG" 2>/dev/null
-      number="$(gh issue create --repo "$FACTORY_REPO" --title "$title" \
+      number="$(timeout "${NET_TIMEOUT:-30}" gh issue create --repo "$FACTORY_REPO" --title "$title" \
         --body "$(signed "$body")" 2>"$err")" || cat "$err" >> "$LOG" 2>/dev/null
     fi
     number="${number##*/}"
@@ -5502,7 +5632,7 @@ if [ -z "$CONFIGURED_MODELS" ] && [ -n "$LIMIT_UNTIL" ] &&
   # The provider's allowance refills while the lane sleeps, so the lane asks
   # it again rather than waiting out the whole window (opencode-go,
   # 2026-10-20: the lane sat idle for days while the provider served it).
-  if ! provider_limit_lifted; then
+  if ! provider_limit_lifted && ! codex_limit_lifted; then
     # The re-check may have found a reset of its own: the beat the group hold
     # wrote says how long the lane waits now.
     NEW_UNTIL="$(sed -nE 's/.*"retry_at": *([0-9]+).*/\1/p' "$BEAT" 2>/dev/null | head -1)"
@@ -5610,6 +5740,11 @@ for BRIEF in "$INBOX"/*.md; do
   TICKET="$(basename "$BRIEF" .md)"
   REPO="$(field Repo "$BRIEF")"
   BRANCH="$(field Branch "$BRIEF")"
+  # The run's claim identity for claim_guard.py: the brief's Claim header
+  # (bus/tickets.py), read from the header block only so the ticket text
+  # below it cannot name one, else the operator login github_auth_init used.
+  BRIEF_CLAIM="$(awk 'NR > 2 && $0 == "" {exit} NR > 2 && /^Claim: / {print substr($0, 8); exit}' "$BRIEF")"
+  github_auth_claim "${BRIEF_CLAIM:-claim:$(github_auth_operator)}"
   # Optional: the branch work starts from and the PR targets. Default is the
   # remote's default branch, which is not always where work lands.
   BASE_BRANCH="$(field Base "$BRIEF" || true)"
@@ -6631,6 +6766,15 @@ for BRIEF in "$INBOX"/*.md; do
   fi
   if [ "$COMMITTED" -eq 1 ]; then
     fresh_app_token || { park "$BRIEF" "the GitHub App token could not be refreshed before the push; the edits are committed in the lane tree" transient; continue; }
+    # An open pull request from this branch that another agent has claimed
+    # takes no push from this run (lanes/github-bin/claim_guard.py); a read
+    # that fails refuses too, and the brief is retried. The guard's own text
+    # goes to the log; the park note says only what happened.
+    if ! GUARD_OUT="$(github_auth_claim_guard check --repo "$REPO" --branch "$BRANCH" --action "push to $BRANCH" 2>&1)"; then
+      printf '%s\n' "$GUARD_OUT" >> "$LOG"
+      park "$BRIEF" "nothing pushed: the claim guard refused the push to $BRANCH (an open pull request from it is claimed by another agent, or its claims could not be read); the edits are committed in the lane tree" transient; continue
+    fi
+    [ -z "$GUARD_OUT" ] || printf '%s\n' "$GUARD_OUT" >> "$LOG"
     if ! PUSH_OUT="$(timeout "$NET_TIMEOUT" git -C "$TREE" -c core.hooksPath=/dev/null -c core.fsmonitor=false push -q -u origin "$BRANCH" 2>&1)"; then
       printf '%s\n' "$PUSH_OUT" >> "$LOG"
       if [ -n "$FIX_PR" ] && grep -qE '\[rejected\].*\((fetch first|non-fast-forward)\)' <<<"$PUSH_OUT"; then

@@ -919,7 +919,23 @@ sent over https. That helper answers with the process's own App token, or
 tells git to quit without one. `lanes/github-bin/gh` runs the real `gh` only
 with an App installation token (`ghs_...`) in `GH_TOKEN` and an empty config
 directory. It refuses `gh auth login`, `refresh`, `setup-git`, `switch` and
-`token`. `lanes/fleet-token` is the one token helper: it prints only the token
+`token`. It hands every other call to `lanes/github-bin/claim_guard.py
+exec-gh`, a byte-identical copy of the fleet's claim guard (change the
+canonical copy its header names and copy it here). The guard finds the
+command wherever flags stand, checks it, and then runs the real `gh` itself.
+It refuses a write onto an open pull request that carries another agent's
+`claim:<name>` label, unless the pull request has been idle 24 hours. It also
+refuses a write it cannot read the claims for, and a repository write, write
+outside a repository or GraphQL mutation it does not know; the real `gh` then
+does not run. Without the guard file, the wrapper refuses every call. A lane
+runs the same guard
+on its branch before its push and parks the brief, unpushed, when it refuses.
+Loom's identity is `FLEET_CLAIM_IDENTITY=loom:<operator login>`, which owns
+`claim:<operator login>`: `github_auth_init` sets it from the first person
+login in `LOOM_BRIEF_AUTHORS`, and a lane run from the brief's `Claim:`
+header, which the station writes. Loom's Python GitHub client
+(`bus/github.py`) and the lane agent's own `gh` do not pass the guard.
+`lanes/fleet-token` is the one token helper: it prints only the token
 and exits 1 with empty output on every failure, which covers no App named, a
 missing or empty installation id or key, GitHub refusing, or a reply with no
 token. The station mints before its deploy step and reuses its
@@ -1941,7 +1957,10 @@ default and nothing changes until it is set.
 
 - One station holds it at a time, under a name (`LOOM_STATION_ID`, default the
   host name). It lives `LOOM_STATION_LEASE_TTL` seconds (default 180) without
-  a renewal; a pass renews it as it writes state.
+  a renewal; a pass renews it as it writes state, and a keeper thread renews
+  it every third of the TTL through a step that writes nothing, on a
+  connection of its own, so a pass longer than the TTL cannot lose the lease
+  mid-run.
 - A station that finds a peer's live lease logs "another station holds the
   lease; standing down" and exits 0, as it does for the file lock.
 - A peer takes an expired lease at a higher epoch. The epoch is the fencing
@@ -2807,8 +2826,8 @@ App wrote.
 | `LOOM_REVIEW_SWEEP_PER_RUN` | 6 | Review briefs a sweep dispatches at most. |
 | `LOOM_REVIEW_SWEEP_RETRY` | 14400 | Seconds before a head with no verdict is dispatched again. |
 | `LOOM_REVIEW_LANES` | `codex-2 agy` | Review lanes, in order of preference. |
-| `LOOM_REVIEW_APPS` | `codex-2=agent-openai-codex-luna agy=agent-google-gemini` | The reviewer App that posts each lane's verdict. |
-| `LOOM_FLEET_REVIEWERS` | `agent-meta-muse agent-openai-codex-luna agent-google-gemini agent-openai-dot agent-xai-grok` | The Apps whose verdict counts as independent. |
+| `LOOM_REVIEW_APPS` | `codex-2=agent-openai-codex agy=agent-google-gemini` | The reviewer App that posts each lane's verdict. |
+| `LOOM_FLEET_REVIEWERS` | `agent-meta-muse agent-openai-codex agent-google-gemini agent-openai-dot agent-xai-grok` | The Apps whose verdict counts as independent. |
 
 ## opencode/ - volume
 
@@ -3306,14 +3325,15 @@ uses its broker session file. API lanes include anthropic, opencode-go, zen,
 openrouter, zai, workersai, the free provider slots and spark (both through
 the gateway). The agy lane stays local.
 
-Enabling cluster runners also includes the tracked slots `anthropic-2`
-through `anthropic-8`. To move the base `anthropic` slot as well, include it
-in `LOOM_RUNNER_SLOTS`. Stop any local runner for a slot before taking its
-briefs on the cluster, and include the moved slots in `LOOM_RUNNER_SLOTS`
-when reinstalling to keep those local jobs disabled. The pods need the
-Claude CLI, access to the Anthropic API, and permission to read the shared
-`LOOM_ANTHROPIC_KEY_SSM` parameter. The API key uses the same staged SSM
-path as OpenCode Go.
+`LOOM_RUNNER_SLOTS` is an explicit allowlist: only the slots it names run on
+cluster runners, so naming `codex-2` through `codex-8` moves those alone and
+leaves the tracked workersai and opencode-go slots on the lanes that feed
+them. To move the base `anthropic` slot, name it too. Stop any local runner
+for a slot before taking its briefs on the cluster, and include the moved
+slots in `LOOM_RUNNER_SLOTS` when reinstalling to keep those local jobs
+disabled. The pods need the Claude CLI, access to the Anthropic API, and
+permission to read the shared `LOOM_ANTHROPIC_KEY_SSM` parameter. The API
+key uses the same staged SSM path as OpenCode Go.
 
 The runner image carries the lane runner's tools, not every tool a repo's
 check calls. A base check that fails there before the agent runs (exit 125
@@ -3461,10 +3481,11 @@ skips both. The real controls are:
   any outside collaborator's pull request (managed in the private
   infrastructure code).
 
-`bus/runners.py` TRACKED_SLOTS names slots that run here wherever any runner
-slot does, with the settings the station's plist lacks. They deploy by merge,
-beside the Mac lane they will replace, because a plist changes only through a
-reinstall that replaces every lane. docs/LANE_RUNNERS_PLAN.md holds the plan.
+`bus/runners.py` TRACKED_SLOTS holds the runner slots' settings, which the
+station's plist lacks. A tracked slot runs here only when `LOOM_RUNNER_SLOTS`
+names it, so naming one deploys it by merge, beside the Mac lane it will
+replace, because a plist changes only through a reinstall that replaces every
+lane. docs/LANE_RUNNERS_PLAN.md holds the plan.
 
 For tracked opencode-go slots only, a missing station key-path setting falls
 back to that slot's installed `com.loom.<slot>.plist` in

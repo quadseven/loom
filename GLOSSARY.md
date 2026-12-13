@@ -2,6 +2,34 @@
 
 Loom keeps an operator's goals moving by turning them into tickets and spreading the work across every subscription, key and local model the operator has, within each one's limits.
 
+Loom runs on Rex. The terms under "The system" are current. A term marked Retired names a part of the launchd factory that stopped on 2026-12-04.
+
+## The system
+
+**Loom**:
+The whole system: its stations, brains and lanes, and the code in this repo that they run.
+_Avoid_: the fleet, Rex fleet, factory
+
+**Station**:
+One Rex server that hosts brains and lanes, such as the operator's own server or a public one.
+_Avoid_: pod, Rex, host
+
+**Mastermind**:
+The operator's main Claude session; every brain reports to it.
+_Avoid_: overseer, main agent
+
+**Brain**:
+The agent that leads one area, such as the backlog brain or the security brain: it picks the area's tickets, starts lanes on them, and reports to the mastermind.
+_Avoid_: lead, area lead, watcher
+
+**Lane**:
+A worker running one engine on one ticket, from claim to pull request.
+_Avoid_: crusher, herd worker
+
+**Stone**:
+The current ticket of a goal: the one its brain works next.
+_Avoid_: next ticket, focus
+
 ## Goals and work
 
 Titles and kind labels follow docs/NAMING.md: the label carries the kind, and a title has one leading kind word at most (`Goal:`, `Epic:`, `Map:`).
@@ -40,17 +68,15 @@ _Avoid_: prompt, assignment
 
 ## Doing the work
 
-**Lane**:
-A worker that turns a brief into a pull request with one inference source, such as one subscription, API key or local model.
-_Avoid_: worker, agent, queue
+**Factory lane** (Retired):
+In the launchd factory, a worker that turned a brief into a pull request with one inference source. The current term is Lane, above.
 
 **Runner**:
 The process on the lane machine that takes a lane's briefs one at a time and opens the pull request; the agent inside it never pushes or merges.
 _Avoid_: poller, daemon
 
-**Station**:
-The process on the lane machine that turns briefed tickets into local briefs for the runners, reports each outcome back to the ticket, publishes lane status and forwards asks to the operator; the only part of the lane machine that talks to GitHub about tickets.
-_Avoid_: runner, poller, supervisor
+**Factory station** (Retired):
+In the launchd factory, the process on the lane machine that turned briefed tickets into local briefs for the runners and reported each outcome. The current term is Station, above.
 
 **Heartbeat**:
 A lane's latest report of whether it can take work right now, and why not.
@@ -82,9 +108,8 @@ _Avoid_: log, chat history
 
 ## Deciding
 
-**Brain**:
-The single orchestrator the operator talks to; it decides what to brief, reviews, ships and verifies, and does no work a lane can do.
-_Avoid_: orchestrator, foreman, dispatcher
+**Factory brain** (Retired):
+In the launchd factory, the single orchestrator the operator talked to. The current terms are Brain and Mastermind, above.
 
 **Tick lock**:
 The branch one tick holds while it works, so two ticks never run at once; the commit on it names the holder and when the hold expires, and the tick deletes it when it is done.

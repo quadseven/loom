@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
-from . import fixrounds, notify, proof, provenance, shadow, status, text as _text
+from . import fixrounds, notify, proof, provenance, shadow, status, text
 from .github_lite import GitHubError, rest_login  # noqa: F401 - re-exported: callers import them from here
 
 DEFAULT_API = "https://api.github.com"
@@ -100,6 +100,27 @@ class ShadowHeld(GitHubError, ValueError):
     def __init__(self, message: str, entry: Optional[Dict[str, Any]] = None) -> None:
         super().__init__(message, 0, "")
         self.entry = entry or {}
+
+
+def public_deny_terms() -> List[str]:
+    """The shared leak-scan deny-list every public write is checked against:
+    the bus write guard (loom#3843) and the gh-path text check
+    (bus/checktext.py, loom#3845) both read it here, so the two cannot
+    drift. LOOM_LEAK_DENY_SSM names the parameter. An unreadable or empty
+    list raises GitHubError, so a caller refuses the write rather than
+    checking against nothing; the error never carries the list."""
+    parameter = os.environ.get("LOOM_LEAK_DENY_SSM", "/infra/leak-scan/deny-list").strip()
+    region = os.environ.get("LOOM_AWS_REGION", "us-east-1").strip() or "us-east-1"
+    try:
+        raw = read_ssm(parameter, region)
+        terms = text.parse_deny_terms(raw)
+    except AwsCliUnavailable as err:
+        raise GitHubError("refusing public write: %s" % err) from err
+    except Exception as err:
+        raise GitHubError("refusing public write: could not read the leak-scan deny-list") from err
+    if not terms:
+        raise GitHubError("refusing public write: leak-scan deny-list is empty")
+    return terms
 
 
 class PrivateTrackerReference(GitHubError):
@@ -690,6 +711,7 @@ class GitHub:
         # reread repository metadata or SSM for every write.
         self._repo_private_cache: Dict[str, Optional[bool]] = {}
         self._public_deny_terms: Optional[List[str]] = None
+        self._private_tracker_terms: Optional[List[str]] = None
         # What the budget lines name: an App installation or a personal token.
         self.auth = "app" if self.app is not None else "token"
         self._app_login: Optional[str] = None
@@ -880,19 +902,53 @@ class GitHub:
 
     def _deny_terms_for_public_post(self) -> List[str]:
         if self._public_deny_terms is None:
-            parameter = os.environ.get("LOOM_LEAK_DENY_SSM", "/infra/leak-scan/deny-list").strip()
-            region = os.environ.get("LOOM_AWS_REGION", "us-east-1").strip() or "us-east-1"
-            try:
-                raw = read_ssm(parameter, region)
-                terms = _text.parse_deny_terms(raw)
-            except AwsCliUnavailable as err:
-                raise GitHubError("refusing public write: %s" % err) from err
-            except Exception as err:
-                raise GitHubError("refusing public write: could not read the leak-scan deny-list") from err
-            if not terms:
-                raise GitHubError("refusing public write: leak-scan deny-list is empty")
-            self._public_deny_terms = terms
+            self._public_deny_terms = public_deny_terms()
         return self._public_deny_terms
+
+    def _private_tracker_terms_for_public_post(self) -> List[str]:
+        """Read private tracker names from the App installation itself.
+
+        The shared leak-scan list is not a repository catalogue: adding short
+        repository names to it would make ordinary prose look like a leak.
+        The installation API is the production source for repositories the
+        writer can see. Keep these names in memory and fail closed if the
+        installation cannot provide a non-empty private repository list.
+        """
+        if self._private_tracker_terms is not None:
+            return self._private_tracker_terms
+        if self.app is None:
+            raise GitHubError(
+                "refusing public write: could not read private tracker list")
+
+        terms = set()
+        path = "/installation/repositories?per_page=100"
+        while path:
+            response = self.rest("GET", path)
+            data = response.data
+            repositories = data.get("repositories") if isinstance(data, dict) else None
+            if not isinstance(repositories, list):
+                raise GitHubError(
+                    "refusing public write: could not read private tracker list")
+            for repository in repositories:
+                if not isinstance(repository, dict) or repository.get("private") is not True:
+                    continue
+                full_name = repository.get("full_name")
+                if not isinstance(full_name, str) or full_name.count("/") != 1:
+                    raise GitHubError(
+                        "refusing public write: could not read private tracker list")
+                owner, name = full_name.lower().split("/", 1)
+                if owner and name:
+                    terms.add(owner + "/" + name)
+                    terms.add(name)
+            link = response.headers.get("Link", "")
+            next_link = re.search(r'<([^>]+)>;\s*rel="next"', link)
+            path = next_link.group(1) if next_link else ""
+
+        if not terms:
+            raise GitHubError(
+                "refusing public write: private tracker list is empty")
+        self._private_tracker_terms = sorted(terms)
+        return self._private_tracker_terms
 
     def _scrub_public_payload(self, value: Any, target_repo: str,
                               private_repos: set, deny_terms: List[str]) -> Any:
@@ -900,7 +956,7 @@ class GitHub:
             cleaned = {}
             for key, item in value.items():
                 if key == "body" and isinstance(item, str):
-                    cleaned[key] = _text.scrub_public_body(
+                    cleaned[key] = text.scrub_public_body(
                         item, target_repo, private_repos, deny_terms)
                 else:
                     cleaned[key] = self._scrub_public_payload(
@@ -926,12 +982,12 @@ class GitHub:
             raise GitHubError("refusing push: could not determine target repository visibility")
         terms = self._deny_terms_for_public_post()
         for sha, message in commits:
-            hidden = {ref.group("repo") for ref in _text._PUBLIC_ISSUE_REF.finditer(message)
+            hidden = {ref.group("repo") for ref in text._PUBLIC_ISSUE_REF.finditer(message)
                       if ref.group("repo").lower() != repo.lower()
                       and self._repo_is_private_for_post(ref.group("repo")) is not False}
-            if _text.scrub_public_body(message, repo, hidden, []) != message:
+            if text.scrub_public_body(message, repo, hidden, []) != message:
                 rule = "private repo reference or private host"
-            elif _text.scrub_public_body(message, repo, [], terms) != message:
+            elif text.scrub_public_body(message, repo, [], terms) != message:
                 rule = "deny-listed identifier"
             else:
                 continue
@@ -961,10 +1017,12 @@ class GitHub:
             raise GitHubError("refusing public write: could not determine target repository visibility")
 
         deny_terms = self._deny_terms_for_public_post()
-        self._refuse_tracker_references(self._body_texts(body, ("body", "title")), deny_terms)
-        private_repos = set()
+        tracker_terms = self._private_tracker_terms_for_public_post()
+        self._refuse_tracker_references(
+            self._body_texts(body, ("body", "title")), deny_terms)
+        private_repos = set(tracker_terms)
         for value in self._body_texts(body):
-            for ref in _text._PUBLIC_ISSUE_REF.finditer(value):
+            for ref in text._PUBLIC_ISSUE_REF.finditer(value):
                 repo = ref.group("repo")
                 if repo.lower() == target_repo.lower():
                     continue
@@ -981,7 +1039,7 @@ class GitHub:
         history, so the only safe outcome is no write at all. The error
         names the rule only, never the matched text."""
         for value in texts:
-            if _text.has_tracker_reference(value, deny_terms):
+            if text.has_tracker_reference(value, deny_terms):
                 raise PrivateTrackerReference(
                     "refusing public write: private tracker reference in the text")
 
@@ -1020,7 +1078,7 @@ class GitHub:
             raise GitHubError("refusing review reply: could not determine target repository visibility")
 
         private_repos = set()
-        for ref in _text._PUBLIC_ISSUE_REF.finditer(body):
+        for ref in text._PUBLIC_ISSUE_REF.finditer(body):
             referenced = ref.group("repo")
             if referenced.lower() == repo.lower():
                 continue
@@ -1028,7 +1086,7 @@ class GitHub:
                 private_repos.add(referenced)
         deny_terms = self._deny_terms_for_public_post()
         self._refuse_tracker_references([body], deny_terms)
-        cleaned = _text.scrub_public_body(body, repo, private_repos, deny_terms)
+        cleaned = text.scrub_public_body(body, repo, private_repos, deny_terms)
         return dict(variables, body=cleaned)
 
     @staticmethod
@@ -1044,7 +1102,7 @@ class GitHub:
         found = body
         for holder in (body, body.get("variables")):
             if isinstance(holder, dict) and isinstance(holder.get("body"), str):
-                clean = _text.scrub_mentions(holder["body"])
+                clean = text.scrub_mentions(holder["body"])
                 if clean != holder["body"]:
                     if found is body:
                         found = copy.copy(body)

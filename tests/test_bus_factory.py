@@ -2571,6 +2571,19 @@ class OrphanTicketEpic(Base):
         self.assertEqual(len([c for c in self.gh.comments[5]
                               if factory.EPIC_REPAIR_MARKER % "sha50" in c["body"]]), 1)
 
+    def test_the_epic_repair_note_edits_the_tickets_status_not_a_new_comment(self):
+        self.held([EPIC_FAIL])
+        self.go()
+        self.assertEqual(len(self.gh.comments[5]), 1)
+        self.assertTrue(status.is_status(self.gh.comments[5][0]["body"]))
+        events = [c["body"] for c in status.expand(self.gh.comments[5], [ME["login"]])]
+        self.assertTrue(any(factory.EPIC_REPAIR_MARKER % "sha50" in e for e in events))
+        # The marker stays readable in the status, so a second pass repairs
+        # nothing and posts nothing.
+        self.go()
+        self.assertEqual(self.placed, [5])
+        self.assertEqual(len(self.gh.comments[5]), 1)
+
     def test_a_ticket_with_no_epic_to_go_under_is_held_without_a_lane_round(self):
         self.held([EPIC_FAIL])
         with mock.patch.object(factory, "_say"):
@@ -4481,6 +4494,65 @@ class Tickets(Base):
         self.assertNotIn("loom:failed", names)
         self.assertNotIn(factory.HANDOFF_LABEL, names)
 
+    def default_tiers(self):
+        """Only the default auto tiers (docs-tests, app-code) may merge."""
+        env = mock.patch.dict(os.environ, {"LOOM_AUTO_MERGE_TIERS": "docs-tests,app-code"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_an_operator_tier_approved_past_ladder_pull_request_is_not_taken_back_and_asks_once(self):
+        # 2026-12-01: a security-tier pull request flip-flopped hourly between
+        # the take-back and the fix-round judge, a comment each time, though
+        # its tier needs a person and it could never land.
+        self.default_tiers()
+        self.handed_off_past_ladder()
+        self.gh.pull(70, 7, files=(".github/workflows/ci.yml",))
+        self.approved_and_green(70)
+        for _ in range(3):
+            self.go()
+        self.assertEqual(self.merged, [])
+        self.assertEqual(self.fixed, [])
+        names = [x["name"] for x in self.gh.issues[7]["labels"]]
+        self.assertIn("loom:failed", names)
+        self.assertNotIn("loom:pr", names)
+        self.assertEqual(len(self.humans), 1)
+        self.assertEqual(self.humans[0][0], 7)
+        self.assertIn("security", self.humans[0][1])
+
+    def test_a_sensitive_approved_past_ladder_pull_request_is_not_taken_back(self):
+        self.default_tiers()
+        self.handed_off_past_ladder()
+        self.gh.pull(70, 7)
+        self.gh.pulls[70]["labels"].append({"name": "class:sensitive"})
+        self.approved_and_green(70)
+        self.go()
+        self.go()
+        self.assertEqual(self.merged, [])
+        self.assertIn({"name": "loom:failed"}, self.gh.issues[7]["labels"])
+        self.assertEqual(len(self.humans), 1)
+
+    def test_an_app_code_approved_past_ladder_pull_request_still_lands_under_default_tiers(self):
+        self.default_tiers()
+        self.handed_off_past_ladder()
+        self.gh.pull(70, 7, files=("src/a.py", "tests/test_a.py"))
+        self.approved_and_green(70)
+        self.go()
+        self.assertEqual(self.merged, [(70, (REPO, 7))])
+        self.assertEqual(self.humans, [])
+
+    def test_a_ticket_taken_back_and_failed_again_on_the_same_head_is_not_taken_back_again(self):
+        self.handed_off_past_ladder()
+        self.gh.pull(70, 7)
+        self.approved_and_green(70)
+        sha = self.gh.pulls[70]["head"]["sha"]
+        self.gh.comments[7].append({"body": "- 2026-12-01T20:00:00Z Back from loom:failed: pull "
+                                    "request #70 is approved on its head %s with every check "
+                                    "green and nothing left to fix, so the factory lands it "
+                                    "through the merge rules." % sha[:12], "user": ME})
+        self.go()
+        self.assertEqual(self.merged, [])
+        self.assertIn({"name": "loom:failed"}, self.gh.issues[7]["labels"])
+
     def test_a_past_ladder_pull_request_a_person_claimed_is_left_to_them(self):
         self.handed_off_past_ladder()
         self.gh.issues[7]["labels"].append({"name": "claim:alice-example"})
@@ -6343,7 +6415,9 @@ class BranchHygiene(Base):
     (its checks still running, so it waits) unless the test says otherwise,
     so what moves is the hygiene pass."""
 
-    WAITING = (("unittest", "in_progress"), (factory.DEFAULT_REVIEW_CHECK, "in_progress"))
+    # The review check has finished on the head: hygiene never updates a
+    # head still waiting for its review (ChurnFreeHygiene).
+    WAITING = (("unittest", "in_progress"), (factory.DEFAULT_REVIEW_CHECK, "completed"))
 
     def updates(self):
         return [w[1] for w in self.gh.writes if w[1].endswith("/update-branch")]
@@ -6593,6 +6667,72 @@ class BranchHygiene(Base):
         self.go()
         self.assertEqual(self.fixed, [])
         self.assertEqual(self.merged, [])
+
+
+class ChurnFreeHygiene(Base):
+    """Hygiene updates a behind pull request only when the update unblocks
+    it. A merge commit from the base is a new head: the review bot's
+    approval on the old one is dismissed and its review runs again. A pull
+    request whose base merged other work every half hour was brought up to
+    date about twenty times in a day, each time after its review approved
+    the head, and so never had an approved head to land."""
+
+    REVIEWED = (("unittest", "in_progress"), (factory.DEFAULT_REVIEW_CHECK, "completed"))
+
+    def updates(self):
+        return [w[1] for w in self.gh.writes if w[1].endswith("/update-branch")]
+
+    def behind_pull(self, runs=REVIEWED):
+        self.gh.ticket(5, "pr")
+        self.gh.pull(50, 5, created=7200, runs=runs)
+        self.gh.behind[50] = 3
+
+    def approve(self, sha):
+        self.gh.reviews[50] = [{"id": 1, "state": "APPROVED", "commit_id": sha,
+                                "submitted_at": iso(600),
+                                "user": {"login": factory.DEFAULT_REVIEW_BOT + "[bot]",
+                                         "type": "Bot"}}]
+
+    def test_an_approved_head_is_never_updated(self):
+        self.behind_pull()
+        self.approve("sha50")
+        self.go()
+        self.assertEqual(self.updates(), [])
+
+    def test_an_approval_on_an_older_head_does_not_stop_the_update(self):
+        self.behind_pull()
+        self.approve("old")
+        self.go()
+        self.assertEqual(self.updates(), ["/repos/%s/pulls/50/update-branch" % REPO])
+
+    def test_a_head_waiting_for_its_review_is_not_updated_again(self):
+        for review in ("in_progress", "queued", None):
+            with self.subTest(review=review):
+                self.setUp()
+                runs = (("unittest", "in_progress"),)
+                if review:
+                    runs += ((factory.DEFAULT_REVIEW_CHECK, review),)
+                self.behind_pull(runs)
+                self.go()
+                self.assertEqual(self.updates(), [])
+
+    def test_a_pull_request_that_may_land_behind_is_not_updated(self):
+        # No rule requires up-to-date branches and the base changes it lacks
+        # do not touch its lines: it lands as it stands, so an update only
+        # dismisses its review.
+        self.gh.rules = [{"type": "required_status_checks",
+                          "parameters": {"strict_required_status_checks_policy": False}}]
+        self.behind_pull()
+        self.go()
+        self.assertEqual(self.updates(), [])
+
+    def test_an_overlapping_base_change_still_updates_on_a_lax_base(self):
+        self.gh.rules = [{"type": "required_status_checks",
+                          "parameters": {"strict_required_status_checks_policy": False}}]
+        self.behind_pull()
+        self.gh.compare_files[50] = [{"filename": "bus/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}]
+        self.go()
+        self.assertEqual(self.updates(), ["/repos/%s/pulls/50/update-branch" % REPO])
 
 
 class DegradedReviewHold(Base):

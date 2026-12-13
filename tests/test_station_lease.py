@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -138,6 +139,57 @@ class FencingTest(LeaseTestCase):
         self.assertFalse(self.lease("beta").acquire())
 
 
+class KeeperTest(LeaseTestCase):
+    """The keeper beats through a pass that makes no state write (loom#3624)."""
+
+    def test_it_carries_the_pass_epoch_onto_a_cell_of_its_own(self):
+        alpha = self.lease("alpha")
+        alpha.acquire()
+        keeper = station_lease.Keeper(alpha, self.cell())
+        self.assertIsNot(keeper.lease.cell, alpha.cell)
+        self.assertEqual(
+            (keeper.lease.holder, keeper.lease.ttl, keeper.lease.epoch),
+            (alpha.holder, alpha.ttl, alpha.epoch))
+
+    def test_a_beat_past_the_first_expiry_still_holds_against_a_peer(self):
+        alpha = self.lease("alpha")
+        alpha.acquire()
+        keeper = station_lease.Keeper(alpha, self.cell())
+        self.clock.now += TTL / 3 + 1        # a silent step past the beat
+        self.assertTrue(keeper.beat())
+        self.clock.now += TTL - 1            # expired again without that beat
+        self.assertFalse(self.lease("beta").acquire())
+        self.assertEqual(self.cell().read().epoch, 1)
+
+    def test_a_beat_that_finds_the_lease_taken_stops_the_keeper(self):
+        alpha = self.lease("alpha")
+        alpha.acquire()
+        keeper = station_lease.Keeper(alpha, self.cell())
+        self.clock.now += TTL + 1            # alpha missed a beat, so beta took it
+        self.assertTrue(self.lease("beta").acquire())
+        self.assertFalse(keeper.beat())
+
+    def test_a_beat_that_cannot_reach_the_store_keeps_beating(self):
+        alpha = self.lease("alpha")
+        alpha.acquire()
+        keeper = station_lease.Keeper(alpha, self.cell())
+        with mock.patch.object(keeper.lease.cell, "read",
+                               side_effect=state_store.StateError("store unreachable")):
+            self.assertTrue(keeper.beat())
+        self.assertTrue(keeper.beat())        # reachable again: the lease holds
+        self.assertEqual(self.cell().read().epoch, 1)
+
+    def test_stop_ends_the_thread_and_closes_its_cell(self):
+        alpha = self.lease("alpha")
+        alpha.acquire()
+        keeper = station_lease.Keeper(alpha, self.cell())
+        with mock.patch.object(keeper.lease.cell, "close") as close:
+            keeper.start()
+            keeper.stop()
+        self.assertFalse(keeper._thread.is_alive())
+        close.assert_called_once_with()
+
+
 class RecordingStore(state_store.StateStore):
     def __init__(self):
         self.data = {}
@@ -208,6 +260,21 @@ class RunTest(unittest.TestCase):
         self.assertTrue(station_lease.StationLease(cell, "beta", TTL).acquire())
         self.assertEqual(self.run_station(), 0)
         self.assertEqual(self.seen, [])
+
+    def test_a_no_write_pass_longer_than_the_ttl_keeps_the_lease(self):
+        # The minimum TTL is 3 seconds; a pass that makes no state write for
+        # longer than that would, without the keeper, hand the lease to a
+        # standby before it finished (loom#3624).
+        def slow_pass(this):
+            time.sleep(3.5)
+
+        with mock.patch.object(station.Station, "run_pass", slow_pass):
+            self.assertEqual(self.run_station(LOOM_STATION_LEASE_TTL="3"), 0)
+        cell = station_lease.FileCell(os.path.join(self.home, "state", "station.lease.json"))
+        record = cell.read()
+        self.assertIsNotNone(record)
+        self.assertEqual((record.holder, record.epoch), ("alpha", 1))
+        self.assertFalse(station_lease.StationLease(cell, "beta", 3).acquire())
 
     def test_a_pass_that_loses_its_lease_stops_with_a_logged_reason(self):
         def lose(this):

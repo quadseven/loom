@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -290,7 +291,7 @@ def fetch_json(url: str, token: str, what: str = "handoff", proxy: str = "", *,
     """GET one of the dashboard's bearer-token reads (the handoff packet, the
     usage snapshot) as a JSON object, through proxy when one is given. Errors
     never carry the URL, the proxy or the token. Retries on connection
-    failures and 5xx server errors."""
+    failures, a body cut off mid-read, and 5xx server errors."""
     if not dashboard_url_allowed(url):
         raise OSError("the %s URL is not https or an in-cluster service" % what)
     opener = opener_for(proxy)
@@ -303,7 +304,10 @@ def fetch_json(url: str, token: str, what: str = "handoff", proxy: str = "", *,
         except urllib.error.HTTPError as err:
             status, raw = err.code, b""
             err.close()
-        except (urllib.error.URLError, OSError):
+        # A body cut off mid-read (IncompleteRead) is an HTTPException, not an
+        # OSError: it is a dropped connection like any other, so it is retried
+        # and ends as the OSError every caller catches.
+        except (urllib.error.URLError, OSError, http.client.HTTPException):
             if attempt == len(retry_delays):
                 raise OSError("the %s read failed to connect" % what) from None
             time.sleep(retry_delays[attempt])

@@ -41,7 +41,7 @@ RECORD_POSTS = {
     "bus/lane.py": 3,
     # _write_marker: only a ticket's first build marker; later ones edit it.
     "bus/muse_build.py": 1,
-    "bus/station.py": 8,
+    "bus/station.py": 7,
     "bus/station_beat.py": 1,
     "bus/watch.py": 1,
 }
@@ -282,6 +282,26 @@ class GatewayTest(unittest.TestCase):
         section = doc.split("## Where a new comment is posted", 1)[1]
         for kind in notify.KINDS:
             self.assertIn("| `%s` |" % kind, section, kind)
+
+    def test_the_terminal_kinds_are_the_outcomes_that_may_email(self):
+        # The notification diet (loom#3856): merged, closed, blocked and
+        # needs-human outcomes only; routine and record kinds never email.
+        terminal = {notify.MERGED, notify.SHIPPED, notify.VERIFIED, notify.CLOSED,
+                    notify.ASK, notify.HELD, notify.FAILURE, notify.RUNAWAY,
+                    notify.PROOF_REFUSED}
+        self.assertEqual(set(notify.TERMINAL_KINDS), terminal)
+        for kind in terminal:
+            self.assertTrue(notify.is_terminal(kind), kind)
+        for kind in (notify.STATUS, notify.RECORD, notify.JOURNAL, notify.NOTE,
+                     notify.REPORT, notify.DIGEST, notify.EVIDENCE, notify.ANSWER,
+                     notify.SOURCE, notify.REPAIR, notify.REVIEW_REQUEST,
+                     notify.FIX_BRIEF, notify.PROOF, notify.AUDIT, notify.REOPENED):
+            self.assertFalse(notify.is_terminal(kind), kind)
+        self.assertLessEqual(set(notify.TERMINAL_KINDS), set(notify.KINDS))
+        doc = (ROOT / "docs" / "BRAIN.md").read_text(encoding="utf-8")
+        section = doc.split("## Where a new comment is posted", 1)[1]
+        self.assertIn("TERMINAL_KINDS", section)
+        self.assertIn("record_event", section)
 
 
 class FirstPullRequestTest(fixtures.Base):

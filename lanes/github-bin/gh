@@ -2,7 +2,10 @@
 # The gh every Loom process finds first on PATH (lanes/github_auth.sh,
 # loom#3083). It runs the real gh only with this process's App token and an
 # empty config directory, so gh has no stored login to fall back to, and it
-# refuses the commands that would store, switch or print a login.
+# refuses the commands that would store, switch or print a login. Every call
+# then runs through claim_guard.py beside it, which refuses a write onto a
+# pull request another agent has claimed; FLEET_CLAIM_IDENTITY
+# (lanes/github_auth.sh) names whose claims are this process's own.
 set -uo pipefail
 die() { printf 'gh (Loom): %s\n' "$*" >&2; exit 1; }
 
@@ -20,4 +23,10 @@ done
 [ -z "$(ls -A "$GH_CONFIG_DIR")" ] || die "GH_CONFIG_DIR holds a stored login; refusing to run gh"
 [ -n "${LOOM_REAL_GH:-}" ] && [ -x "$LOOM_REAL_GH" ] || die "the real gh is not installed"
 unset GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
-exec "$LOOM_REAL_GH" "$@"
+guard="$(dirname "${BASH_SOURCE[0]}")/claim_guard.py"
+# Every call goes through the guard, which finds the command wherever flags
+# stand, checks it, then execs the real gh itself (piping a stdin body on); a
+# refusal exits 1 and gh never runs. Without the guard file every call is
+# refused: a gh api write names no pr or issue word, so nothing can be let past.
+[ -f "$guard" ] || die "the claim guard ($guard) is missing; refusing gh $*"
+CLAIM_GUARD_GH="$LOOM_REAL_GH" exec python3 -I -B "$guard" exec-gh "$LOOM_REAL_GH" "$@"
