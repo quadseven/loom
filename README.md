@@ -2,7 +2,7 @@
 
 Loom is a software factory that turns a goal issue into tickets, has AI coding lanes build them, reviews and merges the pull requests, ships them, and checks the result.
 
-Last checked against the code: 2026-12-08.
+Last checked against the code: 2026-12-13.
 
 ## Status
 
@@ -91,7 +91,14 @@ Everything below belongs to the retired launchd factory.
 - `docs/NAMING.md`: kind labels and title rules
 - `docs/DASHBOARD.md`: dashboard settings
 - `docs/EVIDENCE.md`: the optional evidence endpoint
+- `docs/FABRIC_REVIEWS.md`: how the station checks that scheduled Fabric reviews produced their expected notes
 - `docs/HEALTH.md`: how a project reports live problems
+- `docs/HUMAN-LINE.md`: inventory of destructive surfaces beyond GitHub and what a lane can reach
+- `docs/LANDING.md`: automated pull request merge endpoints, gates and entry points
+- `docs/LANES_ON_K8S.md`: design for running every lane subscription on cluster runners (not built)
+- `docs/LANE_RUNNERS_PLAN.md`: plan for moving launchd lanes to ephemeral cluster runners
+- `docs/MERGE_ROTA.md`: merge-queue SLO owner table by UTC weekday and daily merge journal
+- `docs/OPERATOR_BUDGET.md`: how the station samples the operator's GitHub REST quota hourly
 - `docs/BUSINESS-MODE.md`: design for pointing Loom at a private business repo (not built)
 
 ### Roll source pins
