@@ -151,6 +151,14 @@ class TicketDetails:
         return {"comments": comments, "events": events, "pull_request": pull_request,
                 "pr_number": pr_number, "errors": errors}
 
+    def _pull_request_checks(self, base: str, sha: str) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+        if not sha:
+            return [], None
+        return self._part("checks", lambda: [
+            {"name": run.get("name"), "state": run.get("conclusion") or run.get("status")}
+            for run in ((self.gh.rest("GET", "%s/commits/%s/check-runs?per_page=100" % (base, sha)).data
+                         or {}).get("check_runs") or [])], [])
+
     def _pull_request(self, repo: str, number: int, errors: Dict[str, str],
                       pool: Optional[ThreadPoolExecutor] = None) -> Dict[str, Any]:
         if pool is None:
@@ -168,25 +176,14 @@ class TicketDetails:
             self._part, "review threads",
             lambda: threads_from(
                 self.gh.graphql(THREADS_QUERY, {"owner": owner, "name": name, "number": number}) or {}), [])
-        try:
-            pr = pr_fut.result()
-        except Exception:
-            files_fut.cancel()
-            threads_fut.cancel()
-            raise
+        pr = pr_fut.result()
         sha = str((pr.get("head") or {}).get("sha") or "")
-        checks, checks_err = self._part("checks", lambda: [
-            {"name": run.get("name"), "state": run.get("conclusion") or run.get("status")}
-            for run in ((self.gh.rest("GET", "%s/commits/%s/check-runs?per_page=100" % (base, sha)).data
-                         or {}).get("check_runs") or [])], []) if sha else ([], None)
+        checks, checks_err = self._pull_request_checks(base, sha)
         files, files_err = files_fut.result()
         threads, threads_err = threads_fut.result()
-        if files_err:
-            errors["pull request files"] = files_err
-        if checks_err:
-            errors["checks"] = checks_err
-        if threads_err:
-            errors["review threads"] = threads_err
+        for key, err in (("pull request files", files_err), ("checks", checks_err), ("review threads", threads_err)):
+            if err:
+                errors[key] = err
         state = "merged" if pr.get("merged_at") else str(pr.get("state") or "open")
         return {"number": number, "title": pr.get("title"), "html_url": pr.get("html_url"),
                 "state": state, "files": files, "checks": checks, "threads": threads}
