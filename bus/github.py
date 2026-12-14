@@ -1431,12 +1431,11 @@ class GitHub:
         except RateLimited:
             raise
         except GitHubError as err:
-            if (self.outage_aware and err.status == 0
-                    and not isinstance(err, (RateLimited, ShadowHeld))):
+            if self.outage_aware and err.status == 0 and not isinstance(err, ShadowHeld):
                 detail = "" if signed_log else ": %s" % err
                 raise GitHubOutage("%s %s: GitHub unreachable%s" % (method, path, detail),
                                    0, "", int(time.time())) from None
-            if signed_log and not isinstance(err, (RateLimited, ShadowHeld)):
+            if signed_log and not isinstance(err, ShadowHeld):
                 raise GitHubError("Actions log download failed", err.status) from None
             raise
         if track_rate:

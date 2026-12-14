@@ -16208,8 +16208,10 @@ class Station:
         for problem in problems:
             _say("ignoring a LOOM_HEALTH_URLS entry: %s" % problem)
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now))
-        health.Intake(self.gh, state, self.now, stamp, _say).run(sources)
-        _write_json(path, state)
+        try:
+            health.Intake(self.gh, state, self.now, stamp, _say).run(sources)
+        finally:
+            _write_json(path, state)
 
     # -- close audit -------------------------------------------------------
     def audit_closes(self) -> None:

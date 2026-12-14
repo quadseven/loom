@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import hashlib
 import io
+import json
 import os
 import sys
 import tempfile
@@ -297,6 +299,50 @@ class DownstreamModulesPropagationTest(unittest.TestCase):
                 self.assertEqual(stored["state"], deploy_watch.WATCHING)
                 self.assertNotIn("read_at", stored)
 
+    def test_deploy_watch_persists_earlier_entry_progress_when_later_entry_rate_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gh = mock.Mock()
+            gh.rest.side_effect = _rate_limited()
+            gh.paginate.side_effect = _rate_limited()
+            paged_messages: list[str] = []
+            watch = deploy_watch.Watch(
+                gh, [EXAMPLE_REPO], 10_000.0, ["alice-example"], tmp,
+                page=lambda msg: paged_messages.append(msg) or True, env={},
+            )
+            watch.span = 60
+            key_a = "%s#1" % EXAMPLE_REPO
+            key_b = "%s#2" % EXAMPLE_REPO
+            watch.ledger["merges"][key_a] = {
+                "repo": EXAMPLE_REPO,
+                "pr": 1,
+                "sha": "a" * 40,
+                "merged_at": 1_000.0,
+                "title": "first change",
+                "ticket": 11,
+                "ticket_body": "",
+                "state": deploy_watch.UNVERIFIED,
+                "page": "first deploy unverified",
+            }
+            watch.ledger["merges"][key_b] = {
+                "repo": EXAMPLE_REPO,
+                "pr": 2,
+                "sha": "b" * 40,
+                "merged_at": 1_000.0,
+                "title": "second change",
+                "ticket": 12,
+                "ticket_body": "",
+                "state": deploy_watch.WATCHING,
+            }
+            with mock.patch.object(watch, "discover"), \
+                    self.assertRaises(RateLimited):
+                watch.run()
+            self.assertEqual(paged_messages, ["first deploy unverified"])
+            with open(os.path.join(tmp, deploy_watch.LEDGER), encoding="utf-8") as fh:
+                saved = json.load(fh)
+            self.assertTrue(saved["merges"][key_a]["paged"])
+            self.assertEqual(saved["merges"][key_b]["state"], deploy_watch.WATCHING)
+            self.assertNotIn("read_at", saved["merges"][key_b])
+
     def test_health_intake_propagates_rate_limit_and_outage_without_advancing_last(self):
         for err_factory in (_rate_limited, _outage):
             with self.subTest(err=err_factory.__name__):
@@ -315,6 +361,66 @@ class DownstreamModulesPropagationTest(unittest.TestCase):
                         self.assertRaises(RateLimited):
                     intake.run([source])
                 self.assertEqual(state["last"], 100.0)
+
+    def test_station_health_intake_persists_earlier_source_state_without_advancing_last_on_rate_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = health.ledger_path(tmp)
+            os.makedirs(os.path.dirname(ledger), exist_ok=True)
+            with open(ledger, "w", encoding="utf-8") as fh:
+                json.dump({"last": 100.0}, fh)
+
+            source_1 = "%s#%d" % (EXAMPLE_REPO, 1)
+            source_2 = "%s#%d" % (EXAMPLE_REPO, 2)
+            health_urls = "%s=https://example.com/health-1.json %s=https://example.com/health-2.json" % (
+                source_1, source_2,
+            )
+            finding_key = "queue-worker-stalled"
+            expected_digest = hashlib.sha1(finding_key.encode("utf-8"), usedforsecurity=False).hexdigest()
+            doc_1 = {
+                "checked_at": "2026-12-13T00:00:00Z",
+                "findings": [{
+                    "key": finding_key,
+                    "title": "Queue worker stalled",
+                    "area": "queue",
+                    "affected": 5,
+                    "hours": 2,
+                    "evidence": "five jobs waited without progress",
+                    "since": "2026-12-13T00:00:00Z",
+                }],
+            }
+            doc_2 = {
+                "checked_at": "2026-12-13T00:00:00Z",
+                "findings": [],
+            }
+            gh = mock.Mock()
+            gh.paginate.side_effect = [[], _rate_limited()]
+            st = station.Station(
+                gh,
+                station.Settings(tmp, [EXAMPLE_REPO], [], [], health_urls=health_urls, health_every=60),
+                now=2_000.0,
+            )
+            ticket_url = "https://github.com/%s/issues/99" % EXAMPLE_REPO
+
+            def _fake_fetch(url: str) -> dict[str, object]:
+                return doc_1 if url.endswith("health-1.json") else doc_2
+
+            real_intake = health.Intake
+
+            def _make_intake(client, state, now, stamp, say):
+                return real_intake(
+                    client, state, now, stamp, say,
+                    read=_fake_fetch,
+                    brief=lambda *args, **kwargs: ticket_url,
+                )
+
+            with mock.patch.object(health, "Intake", side_effect=_make_intake), \
+                    self.assertRaises(RateLimited):
+                st.health_intake()
+
+            with open(ledger, encoding="utf-8") as fh:
+                saved = json.load(fh)
+            self.assertEqual(saved["last"], 100.0)
+            self.assertEqual(saved["keys"][source_1][expected_digest]["ticket"], 99)
 
     def test_brain_merge_gates_propagate_rate_limit_and_outage_not_value_error(self):
         for err_factory in (_rate_limited, _outage):

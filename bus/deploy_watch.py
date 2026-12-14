@@ -690,27 +690,29 @@ class Watch:
         entry["paged"] = bool(sent)
 
     def run(self) -> None:
-        for repo in self.repos:
-            try:
-                self.discover(repo)
-            except RateLimited:
-                raise
-            except (GitHubError, ValueError, KeyError, TypeError) as err:
-                _say("%s: could not read its merges: %s" % (repo, err))
-        for key, entry in sorted(self.ledger["merges"].items()):
-            if entry.get("repo") not in self.repos:
-                continue
-            try:
-                if entry.get("state") == WATCHING:
-                    self.judge(key, entry)
-                if entry.get("state") == REVERTING:
-                    self.revert(key, entry)
-                self.tell(key, entry)
-            except RateLimited:
-                raise
-            except (GitHubError, ValueError, KeyError, TypeError) as err:
-                _say("%s: %s" % (key, err))
         try:
-            self.save()
-        except OSError as err:
-            _say("could not keep the watch ledger: %s" % err)
+            for repo in self.repos:
+                try:
+                    self.discover(repo)
+                except RateLimited:
+                    raise
+                except (GitHubError, ValueError, KeyError, TypeError) as err:
+                    _say("%s: could not read its merges: %s" % (repo, err))
+            for key, entry in sorted(self.ledger["merges"].items()):
+                if entry.get("repo") not in self.repos:
+                    continue
+                try:
+                    if entry.get("state") == WATCHING:
+                        self.judge(key, entry)
+                    if entry.get("state") == REVERTING:
+                        self.revert(key, entry)
+                    self.tell(key, entry)
+                except RateLimited:
+                    raise
+                except (GitHubError, ValueError, KeyError, TypeError) as err:
+                    _say("%s: %s" % (key, err))
+        finally:
+            try:
+                self.save()
+            except OSError as err:
+                _say("could not keep the watch ledger: %s" % err)
