@@ -1,7 +1,10 @@
-import unittest
+import os
 import re
+import tempfile
+import unittest
 from html.parser import HTMLParser
 from pathlib import Path
+from unittest.mock import patch
 
 from dashboard import server
 from dashboard.shell import MOBILE_TABS, NAV_GROUPS, VIEWS, page
@@ -586,3 +589,45 @@ class SidebarNavigationAndBadgeTests(unittest.TestCase):
                     '<span class="visually-hidden"> (4 pending items)</span></button>',
                     body,
                 )
+
+    def test_nav_badges_cache_hits_with_file_backed_backlog_source(self):
+        helper = SharedDegradedBannerTests()
+        state = helper._state({"_version": 11})
+        with tempfile.TemporaryDirectory() as tmpdir:
+            backlog_file = Path(tmpdir) / "backlog.json"
+            backlog_file.write_text('{"needs_operator": []}', encoding="utf-8")
+            with patch.dict(os.environ, {"LOOM_BACKLOG_SOURCE": str(backlog_file)}):
+                first = server._nav_badges(state)
+                second = server._nav_badges(state)
+        self.assertIs(first, second)
+        self.assertEqual(list(state._view_cache[1].keys()), [("nav_badges", 11, 0, 0)])
+
+    def test_free_badge_count_counts_free_bucket_entries_and_handles_empty(self):
+        helper = SharedDegradedBannerTests()
+        bare = helper._state({"_version": 1})
+        bare.open_issues = {}
+        self.assertEqual(server._free_badge_count(bare, {}), 0)
+
+        bare.open_issues = {
+            "example-owner/sample": [
+                {
+                    "number": 30,
+                    "title": "Unclaimed free issue",
+                    "state": "open",
+                    "labels": [],
+                    "assignees": [],
+                    "user": {"login": "contributor"},
+                    "sub_issues_summary": {"total": 0},
+                },
+                {
+                    "number": 31,
+                    "title": "Taken issue",
+                    "state": "open",
+                    "labels": [{"name": "claim:op-one"}],
+                    "assignees": [],
+                    "user": {"login": "contributor"},
+                    "sub_issues_summary": {"total": 0},
+                },
+            ],
+        }
+        self.assertEqual(server._free_badge_count(bare, {"tickets": {}, "issue_comments": []}), 1)

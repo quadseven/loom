@@ -981,13 +981,14 @@ def _free_badge_count(state, payload):
     )
 
 
-def _compute_nav_badges(state, payload, raw):
+def _compute_nav_badges(state, payload, posted):
+    raw = _cached_backlog_raw(state)
     document = _backlog_document(raw or b"{}")
     asks, claims, repos = _needs_sources(document, state)
     needs = claims.get("needs") if isinstance(claims.get("needs"), (list, tuple)) else []
     items = claims.get("items") if isinstance(claims.get("items"), (list, tuple)) else []
     every = needs_you_view.entries(asks, needs, repos)
-    needs_you_view.mark_answers(every, claims, answers_view.posted(state), repos)
+    needs_you_view.mark_answers(every, claims, posted, repos)
     pending_needs = [entry for entry in every if not entry.get("pending")]
     groups = operators_view.person_groups(items, needs)
     operators_count = sum(len(group["waiting"]) + len(group["claimed"]) for group in groups.values())
@@ -1006,11 +1007,11 @@ def _nav_badges(state):
     if not isinstance(payload, dict):
         payload = {}
     version = payload.get("_version")
-    raw = _cached_backlog_raw(state)
+    posted = answers_view.posted(state)
     read_at = getattr(state, "open_issues_read_at", 0)
     stamp = read_at if isinstance(read_at, (int, float)) and not isinstance(read_at, bool) else 0
-    key = ("nav_badges", id(raw), len(answers_view.posted(state)), stamp)
-    return _cached_view(state, version, key, lambda: _compute_nav_badges(state, payload, raw))
+    key = ("nav_badges", version, len(posted), stamp)
+    return _cached_view(state, version, key, lambda: _compute_nav_badges(state, payload, posted))
 
 
 def _needs_sources(document, state):
