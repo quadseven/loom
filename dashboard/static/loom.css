@@ -148,7 +148,7 @@ summary:focus-visible,
 .metric { font: 600 30px/1.1 var(--font-mono); font-variant-numeric: tabular-nums; }
 .sparkline { display: flex; height: 44px; align-items: end; gap: 5px; margin: 14px 0; }
 .sparkline i { width: 12px; min-height: 3px; border-radius: 2px 2px 0 0; background: var(--accent); }
-.stale-note { padding: 8px 12px; border: 1px solid var(--accent); border-radius: 8px; color: var(--accent); }
+.stale-note { margin: 0 0 14px; padding: 8px 12px; border: 1px solid var(--accent); border-radius: 8px; color: var(--accent-on-bg); font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
 .ticket-title { color: var(--body-on-row); font-size: 14px; line-height: 1.4; }
 .machine-fact, .label, .chip { font-family: var(--font-mono); }
 .machine-fact { color: var(--muted-on-bg); font-size: 11px; font-variant-numeric: tabular-nums; }

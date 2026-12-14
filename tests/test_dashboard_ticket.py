@@ -537,6 +537,29 @@ class TicketPageTests(unittest.TestCase):
         for state_name in ("queued", "briefed", "running", "pr", "merged", "shipped", "verified"):
             self.assertIn("<b>%s</b>" % state_name, strip)
 
+    def test_ticket_page_shows_inline_notice_when_transcript_store_is_unconfigured(self):
+        class State:
+            data = {"example-owner/sample": [dict(RECORD)]}
+            transcripts = None
+            gh = FakeGitHub()
+            stale = False
+
+            def response(self):
+                return {"tickets": {}, "pull_requests": []}
+
+        class Handler:
+            path = "/t/example-owner/sample/12"
+
+            def send_page(self, body, code=200):
+                self.result = (code, body)
+
+        handler = Handler()
+        with patch("dashboard.server._transcript_store", return_value=None):
+            _dispatch_get(handler, State())
+        self.assertEqual(handler.result[0], 200)
+        self.assertIn("Transcript storage is not configured", handler.result[1])
+        self.assertNotIn("No transcript yet:", handler.result[1])
+
 
 if __name__ == "__main__":
     unittest.main()

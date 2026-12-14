@@ -1,6 +1,7 @@
 """HTML document shell shared by dashboard views."""
 
 from html import escape
+import re
 
 
 VIEWS = (
@@ -35,6 +36,13 @@ def _link(key: str, label: str, href: str, active: str, extra: str = "") -> str:
         f'<a class="nav-row {extra}" href="{escape(href, quote=True)}"'
         f'{current}>{escape(label)}</a>'
     )
+
+
+def inject_banner(document: str, notice: str) -> str:
+    """Insert a shared banner right after the opening <main ...> tag."""
+    if not notice:
+        return document
+    return re.sub(r"<main\b[^>]*>", lambda match: match.group(0) + notice, document, count=1)
 
 
 def page(title: str, active: str, body: str, *, status: str) -> str:

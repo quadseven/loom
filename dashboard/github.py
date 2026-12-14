@@ -611,7 +611,7 @@ class TicketStore:
                      "lanes": [], "pull_requests": [],
                      "brain_step": None, "brain_step_error": skipped,
                      "issue_comments": [], "review_comments": [], "hot_spots_error": skipped,
-                     "dashboard_errors": [skipped]})
+                     "dashboard_errors": list(data.get("dashboard_errors") or []) + [skipped]})
         # Every view source an earlier pass read keeps that read, with its
         # read time. Emptying them showed false zeros for as long as the
         # budget stayed low: Improving 0/0/0/0, Lanes "no loom:lanes
@@ -694,7 +694,7 @@ class TicketStore:
             self._skip_dashboard_below_floor(data)
             return
 
-        prs, errors = [], []
+        prs, errors = [], list(data.get("dashboard_errors") or [])
         homes, status_home = _dashboard_homes()
         journals, reports, metric_comments, lanes = self._read_dashboard_homes(homes, status_home, errors)
         with ThreadPoolExecutor(max_workers=READ_WORKERS) as pool:
@@ -1248,7 +1248,7 @@ class TicketStore:
             self._reset_at = reset if isinstance(reset, int) else 0
 
     def _read_repos(self, data: Dict[str, Any], errors: Dict[str, str]) -> bool:
-        """Read each repo into data/errors; return True if the budget floor stopped the pass."""
+        """Read each repo into data/errors; return True if the budget floor stopped the pass or any repo failed."""
         with ThreadPoolExecutor(max_workers=READ_WORKERS) as pool:
             results = list(pool.map(self._read_repo_result, self.repos))
         for repo, found, error in results:
@@ -1258,7 +1258,7 @@ class TicketStore:
                 data[repo] = found
                 errors.pop(repo, None)
         self._note_budget()
-        return self._below_floor()
+        return self._below_floor() or bool(errors)
 
     def _read_repo_result(self, repo):
         try:

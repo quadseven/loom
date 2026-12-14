@@ -210,6 +210,8 @@ class DashboardTest(unittest.TestCase):
     def test_a_budget_below_the_floor_is_forgotten_once_github_resets_the_window(self):
         # A pass below the floor reads nothing, so nothing updated the number:
         # the page said "stale ticket data" for a day with 4,265 requests left.
+        self.store.repos = ["example-owner/sample"]
+        self.store._snapshot["errors"] = {}
         self.store.refresh()
         self.store._last_remaining = 3
         self.store.budget_floor = 20
