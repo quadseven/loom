@@ -184,24 +184,41 @@ class AddToBodyTest(unittest.TestCase):
         self.assertNotIn(status.BODY_BEGIN, fake.issue["body"])
 
     def test_fallback_on_body_overflow_migrates_events_deduplicates_and_strips_body(self):
+        # T0 is 2030-01-01T00:00:00Z, so T0 + 60 is 2030-01-01T00:01:00Z.
+        overflow_event = "z" * 2000
+        expected_events = [
+            ("2030-01-01T00:01:00Z", overflow_event),
+            ("2030-01-01T00:00:00Z", CLAIM),
+            ("2029-12-31T23:00:00Z", "earlier"),
+        ]
         prior = [("2030-01-01T00:00:00Z", CLAIM),
                  ("2029-12-31T23:00:00Z", "earlier")]
         initial = status.with_body_events("y" * 64000, prior)
         fake = FakeTransport(body=initial)
         gh = client(fake)
         # New event is too large for the remaining body room, triggering ValueError fallback.
-        big = "z" * 2000
-        status.add(gh, REPO, 7, big, T0 + 60, [OPERATOR["login"]])
+        status.add(gh, REPO, 7, overflow_event, T0 + 60, [OPERATOR["login"]])
         self.assertEqual(len(fake.writes("POST")), 1)
         self.assertEqual(len(fake.comments), 1)
-        self.assertEqual(status.parse(fake.comments[0]["body"]), [
-            ("2030-01-01T00:01:00Z", big),
-            ("2030-01-01T00:00:00Z", CLAIM),
-            ("2029-12-31T23:00:00Z", "earlier"),
-        ])
+        self.assertEqual(status.parse(fake.comments[0]["body"]), expected_events)
         # Old body section was stripped with OwnBody so readers do not see duplicates.
         self.assertEqual(status.body_events(fake.issue["body"]), [])
         self.assertEqual(fake.issue["body"].strip(), "y" * 64000)
+
+    def test_strip_body_section_leaves_ordinary_text_unchanged(self):
+        ordinary = (
+            "Difficulty: medium\n\n"
+            "Plain prose | bare pipe | - 2030-01-01T00:00:00Z not a status section\n"
+            "--- \n"
+            "### Status\n"
+            "Keep every word untouched.\n"
+        )
+        self.assertEqual(status.strip_body(ordinary), ordinary)
+        fake = FakeTransport(body=ordinary)
+        gh = client(fake)
+        self.assertTrue(status._strip_body_section(gh, REPO, 7, {OPERATOR["login"].lower()}))
+        self.assertEqual(fake.writes("PATCH"), [])
+        self.assertEqual(fake.issue["body"], ordinary)
 
     def test_fallback_on_body_overflow_deduplicates_same_timestamp_and_text(self):
         duplicate_text = "z" * 400
@@ -329,6 +346,12 @@ class KeepSectionTest(unittest.TestCase):
         ])
 
     def test_patch_overflow_merges_into_an_existing_status_comment(self):
+        # Merged events are ordered newest-first and deduplicated by (timestamp, text).
+        expected_merged = [
+            ("2030-01-01T00:02:00Z", "newest comment event"),
+            ("2030-01-01T00:01:00Z", CLAIM),
+            ("2030-01-01T00:00:00Z", "shared event"),
+        ]
         prior = [("2030-01-01T00:01:00Z", CLAIM),
                  ("2030-01-01T00:00:00Z", "shared event")]
         fake = FakeTransport(body=status.with_body_events(TICKET, prior))
@@ -347,11 +370,7 @@ class KeepSectionTest(unittest.TestCase):
         self.assertEqual(fake.issue["body"], huge)
         self.assertEqual(fake.writes("POST"), [])
         self.assertEqual(len(fake.comments), 1)
-        self.assertEqual(status.parse(fake.comments[0]["body"]), [
-            ("2030-01-01T00:02:00Z", "newest comment event"),
-            ("2030-01-01T00:01:00Z", CLAIM),
-            ("2030-01-01T00:00:00Z", "shared event"),
-        ])
+        self.assertEqual(status.parse(fake.comments[0]["body"]), expected_merged)
 
     def test_patch_overflow_propagates_github_error_and_rate_limited(self):
         for status_code, headers, exc_type in (

@@ -1159,6 +1159,7 @@ class GitHub:
         ident, existing = found
         merged = sorted(status.merge_events(events, existing),
                         key=lambda e: e[0], reverse=True)
+        # self.rest() enforces TIMEOUT inside urllib_transport (no timeout kwarg).
         self.rest("PATCH", "/repos/%s/issues/comments/%d" % (repo, ident),
                   {"body": status.render(merged)})
 

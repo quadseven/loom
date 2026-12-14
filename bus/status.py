@@ -108,7 +108,7 @@ def _clamp_block(at: str, text: str, budget: int) -> List[str]:
         used += need
     room = budget - used - 1
     min_prefix = prefix if not out else _CONT
-    if len(out) < len(block) and room >= len(min_prefix) + len(_TRUNCATED):
+    if len(out) < len(block) and block and room >= len(min_prefix) + len(_TRUNCATED):
         out.append(block[len(out)][:room - len(_TRUNCATED)] + _TRUNCATED)
         return out
     while out:
@@ -120,6 +120,25 @@ def _clamp_block(at: str, text: str, budget: int) -> List[str]:
             out.append(last[:room - len(_TRUNCATED)] + _TRUNCATED)
             return out
     return [block[0][:max(0, budget - 1)]] if budget > 1 else []
+
+
+def _flatten_blocks(kept: List[Tuple[List[str], int]]) -> List[str]:
+    lines: List[str] = []
+    for block, _ in kept:
+        lines.extend(block)
+    return lines
+
+
+def _clamp_first_event(events: List[Tuple[str, str]],
+                       budget: int) -> Tuple[List[str], int]:
+    """Clamp the newest event into `budget` alongside any older-event notice."""
+    older = len(events) - 1
+    notice = _truncation_notice(older) if older else ""
+    notice_cost = (len(notice) + 1) if notice else 0
+    clamped = _clamp_block(events[0][0], events[0][1], budget - notice_cost)
+    if not clamped:
+        return [], 0
+    return clamped + ([notice] if notice else []), 1
 
 
 def _pack_events(events: List[Tuple[str, str]], budget: int,
@@ -139,22 +158,14 @@ def _pack_events(events: List[Tuple[str, str]], budget: int,
         used += cost
     dropped = len(events) - len(kept)
     if not dropped:
-        return [line for block, _ in kept for line in block], len(kept)
+        return _flatten_blocks(kept), len(kept)
     while kept and used + len(_truncation_notice(dropped)) + 1 > budget:
         _, cost = kept.pop()
         used -= cost
         dropped += 1
     if not kept:
-        if not clamp_first:
-            return [], 0
-        older = len(events) - 1
-        notice = _truncation_notice(older) if older else ""
-        notice_cost = (len(notice) + 1) if notice else 0
-        clamped = _clamp_block(events[0][0], events[0][1], budget - notice_cost)
-        if not clamped:
-            return [], 0
-        return clamped + ([notice] if notice else []), 1
-    lines = [line for block, _ in kept for line in block]
+        return _clamp_first_event(events, budget) if clamp_first else ([], 0)
+    lines = _flatten_blocks(kept)
     lines.append(_truncation_notice(dropped))
     return lines, len(kept)
 
