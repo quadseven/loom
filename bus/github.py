@@ -33,7 +33,7 @@ import time
 import urllib.error
 import urllib.request
 import zlib
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
@@ -60,10 +60,29 @@ APP_KEY_FILE = "LOOM_GITHUB_APP_KEY_FILE"
 Transport = Callable[[str, str, Dict[str, str], Optional[bytes]],
                      Tuple[int, Dict[str, str], bytes]]
 
+# Valid owner or repository name segment in a GitHub API path (no slashes,
+# whitespace, percent-escapes, or dot traversal).
+_REPO_SEGMENT = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _validate_repo(repo: str) -> str:
+    """Validate a GitHub 'owner/name' repository identifier, rejecting dot
+    segments, path traversal, extra slashes, or disallowed characters."""
+    if not isinstance(repo, str):
+        raise ValueError("invalid repo: %r" % (repo,))
+    parts = repo.split("/")
+    if len(parts) != 2:
+        raise ValueError("invalid repo (expected owner/name): %r" % (repo,))
+    for seg in parts:
+        if not _REPO_SEGMENT.fullmatch(seg) or seg in (".", "..") or ".." in seg:
+            raise ValueError("invalid repo: %r" % (repo,))
+    return repo
+
+
 # A PATCH to one of these that sets state=closed is an issue close; every
 # programmatic close in the factory funnels through GitHub.rest, so this is
 # the choke point the close-completeness gate watches.
-_ISSUE_PATH = re.compile(r"^/repos/[^/]+/[^/]+/issues/[0-9]+$")
+_ISSUE_PATH = re.compile(r"^/repos/([^/]+/[^/]+)/issues/([0-9]+)$")
 # The repo and issue number of an issue-comment list path.
 _COMMENTS_OF = re.compile(r"/repos/([^/]+/[^/]+)/issues/([0-9]+)/comments(?:\?|$)")
 # A POST that makes a new comment, which GitHub emails: on an issue or pull
@@ -779,10 +798,23 @@ class GitHub:
             if not path.startswith(self.api + "/"):
                 raise GitHubError("refusing to send the token outside %s: %s"
                                   % (self.api, path.split("?")[0]))
-            return path
-        if not path.startswith("/"):
-            raise GitHubError("API paths start with /: %s" % path)
-        return self.api + path
+            rel = path[len(self.api):]
+            url = path
+        else:
+            if not path.startswith("/"):
+                raise GitHubError("API paths start with /: %s" % path)
+            rel = path
+            url = self.api + path
+        raw_path = rel.split("?", 1)[0].split("#", 1)[0]
+        segments = raw_path.split("/")
+        if any(unquote(seg) in (".", "..") for seg in segments):
+            raise ValueError("path traversal segment in API path: %s" % raw_path)
+        if raw_path.startswith("/repos/"):
+            rest = segments[2:]
+            if len(rest) < 2:
+                raise ValueError("invalid /repos/ path (expected owner/name): %s" % raw_path)
+            _validate_repo("%s/%s" % (rest[0], rest[1]))
+        return url
 
     def rest(self, method: str, path: str, body: Any = None,
              etag: Optional[str] = None, ok: Tuple[int, ...] = (),
@@ -1148,12 +1180,32 @@ class GitHub:
                           "updated_at": at, status.EXPANDED: True, status.FROM_BODY: True})
         return status.resort(list(items) + extra)
 
+    def _migrate_body_events(self, repo: str, number: int, allowed: set,
+                             events: List[Tuple[str, str]]) -> None:
+        """Move live body status events to a status comment when a body PATCH
+        cannot fit them. Lets GitHubError and RateLimited propagate."""
+        _validate_repo(repo)
+        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+            raise ValueError("invalid issue number: %r" % (number,))
+        found = status.find(self, repo, number, allowed)
+        if found is None:
+            notify.post(self, repo, number, status.render(events), notify.STATUS)
+            return
+        ident, existing = found
+        merged = sorted(status.merge_events(events, existing),
+                        key=lambda e: e[0], reverse=True)
+        # self.rest() enforces TIMEOUT inside urllib_transport (no timeout kwarg).
+        self.rest("PATCH", "/repos/%s/issues/comments/%d" % (repo, ident),
+                  {"body": status.render(merged)})
+
     def _keep_status_section(self, method: str, path: str, body: Any) -> Any:
         """A PATCH that sets an issue's body keeps the status section the issue
         has now: the caller read the body some time ago, and the station may
         have added events since (loom#1341). The status writer's own PATCH
-        (status.OwnBody) is left as it is."""
-        if (method != "PATCH" or not _ISSUE_PATH.match(path) or not isinstance(body, dict)
+        (status.OwnBody) is left as it is. When the new body has no room for
+        the section, migrate the live events to a status comment instead."""
+        match = _ISSUE_PATH.match(path) if method == "PATCH" else None
+        if (not match or not isinstance(body, dict)
                 or isinstance(body, status.OwnBody) or "body" not in body):
             return body
         allowed = self._status_logins() if self.status_in_body else set()
@@ -1169,7 +1221,8 @@ class GitHub:
         try:
             kept = status.with_body_events(str(body.get("body") or ""), events)
         except ValueError:
-            return body
+            self._migrate_body_events(match.group(1), int(match.group(2)), allowed, events)
+            return dict(body, body=status.strip_body(body.get("body")))
         return dict(body, body=kept)
 
     def _rest(self, method: str, path: str, body: Any = None,

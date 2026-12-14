@@ -318,6 +318,44 @@ class TokenScopeTests(unittest.TestCase):
             reply(200, [2]))
         self.assertEqual(GitHub("t", transport=fake).paginate("/repos/a/b/labels"), [1, 2])
 
+    def test_url_rejects_traversal_and_invalid_repo_segments(self):
+        fake = Scripted(reply(200, []))
+        gh = GitHub("secret-token", transport=fake)
+        bad_paths = (
+            "/repos/../secret/issues/7",
+            "/repos/owner/../other/issues/7",
+            "/repos/owner/repo/../../secret",
+            "/repos/owner/..",
+            "/repos/./repo/issues/7",
+            "/repos/owner/.",
+            "/repos/owner/..%2f/issues/7",
+            "/repos/%2e%2e/secret/issues/7",
+            "/repos/owner/a..b/issues/7",
+            "/repos/owner/bad repo/issues/7",
+            "/repos/onlyone",
+            "/repos//repo/issues/7",
+            "https://api.github.com/repos/../secret/issues?page=2",
+        )
+        for path in bad_paths:
+            with self.subTest(path=path):
+                with self.assertRaises(ValueError):
+                    gh._url(path)
+                with self.assertRaises(ValueError):
+                    gh.rest("GET", path)
+        self.assertEqual(fake.calls, [])
+
+    def test_url_accepts_valid_owner_name_repos_and_compare_paths(self):
+        gh = GitHub("tok", transport=Scripted())
+        valid_paths = (
+            "/repos/owner/repo.py/issues/7",
+            "/repos/my-org/my_repo-2.0",
+            "/repos/owner/repo/compare/main...head",
+            "/repos/owner/repo/contents/.github/workflows",
+        )
+        for path in valid_paths:
+            with self.subTest(path=path):
+                self.assertEqual(gh._url(path), "https://api.github.com" + path)
+
 
 class TransportTests(unittest.TestCase):
     def test_the_default_transport_opens_https_only(self):
