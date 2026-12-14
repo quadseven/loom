@@ -1424,8 +1424,9 @@ class PullRequests(Base):
         self.assertIsNone(self.lock_holder)
 
     def test_a_rate_limit_takes_no_lock_even_saying_behind(self):
-        self.refused(RateLimited("merge -> 405", 405, self.BEHIND_405, 0))
-        self.assertIsNone(self.lock_holder)
+        with self.assertRaises(RateLimited):
+            self.refused(RateLimited("merge -> 405", 405, self.BEHIND_405, 0))
+        self.assertEqual([w[1] for w in self.gh.writes if w[1].endswith("/update-branch")], [])
 
     def test_a_server_error_takes_no_lock(self):
         self.refused(GitHubError("merge -> 500", 500, self.BEHIND_405))

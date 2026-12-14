@@ -215,7 +215,7 @@ from urllib.parse import quote
 
 from . import bug_refs, human_claims, no_change
 from . import already_done, answer, bench, brain, brain_hold, brief_check, change_class, claimed, closing, comment_findings, converge, criteria_gate, fixrounds, flake, history, hold_boxes, hunk_overlap, hunt_plan, labels, landing, merge_tier, merge_verdict, naming, notify, operator_hold, pr_repair, scope_fit, split, stale_claims, status, tickets, vacuous
-from .github import GitHub, GitHubError, GitHubOutage, RateLimited, ShadowHeld, rest_login
+from .github import GitHub, GitHubError, RateLimited, ShadowHeld, rest_login
 from .labels import HUMAN_LABELS, NEEDS_HUMAN, REMOTE_LANES, needs_human
 from . import ready_wait, runners
 from .tickets import FIX_MARKER, PRIORITIES, priority_of
@@ -2188,6 +2188,8 @@ class Factory:
             try:
                 data = self.gh.rest("GET", "/repos/%s/issues/%d" % (repo, number)).data
                 self._depends[key] = data if isinstance(data, dict) else None
+            except RateLimited:
+                raise
             except GitHubError as err:
                 _say("could not read %s: %s" % (key, err))
                 self._depends[key] = None
@@ -2641,6 +2643,8 @@ class Factory:
         read settles nothing."""
         try:
             threads = self._threads(repo, pr_number)
+        except RateLimited:
+            raise
         except (GitHubError, ValueError):
             return []
         found: Dict[Tuple[str, str], str] = {}
@@ -2676,6 +2680,8 @@ class Factory:
             if not branch or not isinstance(data, dict) or not data.get("content"):
                 return None
             text = base64.b64decode(str(data["content"])).decode("utf-8", "replace")
+        except RateLimited:
+            raise
         except (GitHubError, ValueError, TypeError, KeyError, AttributeError):
             return None
         return self.lint_run(rule, path, text)
@@ -3474,6 +3480,8 @@ class Factory:
         on a guess."""
         try:
             entries = operator_hold.pull_files(self.gh, repo, number)
+        except RateLimited:
+            raise
         except GitHubError as err:
             _say("%s#%d is approved but its files could not be read for the landing check (%s)"
                  % (repo, number, err))
@@ -3544,6 +3552,8 @@ class Factory:
         # Advisory linking failure cannot stop independent PR judgment.
         try:
             self._link_stack_for(repo, full)
+        except RateLimited:
+            raise
         except GitHubError as err:
             self._note_stack_failure(repo, number, issue, err)
 
@@ -3558,6 +3568,8 @@ class Factory:
                        for c in self._comments(repo, int(issue["number"]))):
                 self._status_note(repo, int(issue["number"]), note)
                 _say("%s: %s" % (note, err))
+        except RateLimited:
+            raise
         except GitHubError as report_error:
             _say("%s; stack error: %s; status unavailable: %s" % (note, err, report_error))
 
@@ -3787,6 +3799,8 @@ class Factory:
         found: the filing still goes ahead, under the issue it names."""
         try:
             return brain.placement_epic(self.gh, repo, named, room)
+        except RateLimited:
+            raise
         except (GitHubError, ValueError) as err:
             _say("%s: no epic with room beside #%d, filing under it: %s" % (repo, named, err))
             return None
@@ -3796,6 +3810,8 @@ class Factory:
         effort: its Part of line already names the epic."""
         try:
             brain.file_under_epic(self.gh, repo, epic, dict(made, body=text))
+        except RateLimited:
+            raise
         except GitHubError as err:
             _say("%s#%s: not linked to epic #%d: %s" % (repo, made.get("number"), epic, err))
 
@@ -3851,6 +3867,8 @@ class Factory:
         for run in failed:
             try:
                 log = brain._job_log(self.gh, repo, int(run["id"]))
+            except RateLimited:
+                raise
             except (GitHubError, KeyError, TypeError, ValueError):
                 return False
             found = body_leak_hits(log or [])
@@ -3888,6 +3906,8 @@ class Factory:
         for run in failed:
             try:
                 log = brain._job_log(self.gh, repo, int(run["id"]))
+            except RateLimited:
+                raise
             except (GitHubError, KeyError, TypeError, ValueError):
                 return False
             hits = body_leak_hits(log or [])
@@ -3933,6 +3953,8 @@ class Factory:
             return True
         try:
             epic = int(self.place(self.gh, repo, issue))
+        except RateLimited:
+            raise
         except (GitHubError, ValueError) as err:
             _say("%s#%d: ticket #%d could not be put under an epic (%s); held, no lane round"
                  % (repo, number, ticket, err))
@@ -4538,6 +4560,8 @@ class Factory:
         adds the review and hourly-cap rules for the tiers it may merge."""
         try:
             entries = operator_hold.pull_files(self.gh, repo, number)
+        except RateLimited:
+            raise
         except GitHubError as err:
             # No file list, no tier: it waits for the next pass, unmerged.
             _say("%s#%d waits: its changed files could not be read for the risk tier (%s)"
@@ -4784,7 +4808,7 @@ class Factory:
             names = flake.flaky_names(self.gh, repo, runs, (self.check_for(repo), self.plan_check))
             if not names or not flake.rerun_once(self.gh, repo, runs, names):
                 return False
-        except GitHubOutage:
+        except RateLimited:
             raise
         except GitHubError as err:
             _say("could not re-run infra-failed jobs on %s#%d (%s); judged as usual"
@@ -4899,6 +4923,8 @@ class Factory:
             return None
         try:
             comments = self.gh.paginate("/repos/%s/issues/%d/comments" % (repo, number))
+        except RateLimited:
+            raise
         except (GitHubError, OSError) as err:
             return ("pull request comments unreadable, so a blocking comment cannot be "
                     "ruled out (%s)" % err)
@@ -4906,6 +4932,8 @@ class Factory:
             found = comment_findings.open_findings(
                 [c for c in comments if isinstance(c, dict)], sorted(self.trusted),
                 brain.pr_commit_reader(self.gh, repo, number))
+        except RateLimited:
+            raise
         except (GitHubError, OSError) as err:
             return brain.COMMITS_UNREADABLE % err
         return comment_findings.blocker(found) if found else None
@@ -4982,6 +5010,8 @@ class Factory:
             return False
         try:
             overlap = hunk_overlap.pr_overlaps_base(self.gh, repo, number, base, head)
+        except RateLimited:
+            raise
         except GitHubError as err:
             _say("could not read the hunk overlap of %s#%d, so it is updated "
                  "first: %s" % (repo, number, err))
@@ -5001,6 +5031,8 @@ class Factory:
         try:
             return (self._rules_are_strict(repo, branch)
                     or self._classic_is_strict(repo, branch))
+        except RateLimited:
+            raise
         except GitHubError as err:
             _say("could not read the protection on %s %s, so it counts as strict: %s"
                  % (repo, base, err))
@@ -5048,6 +5080,8 @@ class Factory:
             return False
         try:
             commit = self.gh.rest("GET", "/repos/%s/commits/%s" % (repo, sha)).data or {}
+        except RateLimited:
+            raise
         except GitHubError as err:
             _say("%s#%d is not updated: its head cannot be read to rule out a hold: %s"
                  % (repo, number, err))
@@ -5148,11 +5182,15 @@ class Factory:
         try:
             try:
                 self.merge(self.gh, repo, number, ticket)
+            except RateLimited:
+                raise
             except GitHubError as err:
                 if (brain.merge_completed(err) or err.status != 405
                         or not self._dismiss_bot_change_requests(repo, number, sha)):
                     raise
                 self.merge(self.gh, repo, number, ticket)
+        except RateLimited:
+            raise
         except (ValueError, GitHubError) as err:
             if brain.merge_completed(err):
                 self.actions += 1
@@ -6669,12 +6707,16 @@ class Factory:
             counts = report[repo] = brain_hold.counts()
             try:
                 by_number = {int(i["number"]): i for i in self._tickets(repo).values()}
+            except RateLimited:
+                raise
             except GitHubError as err:
                 _say("could not read the held tickets of %s: %s" % (repo, err))
                 continue
             try:
                 for issue in brain_hold.triaged(self.gh, repo):
                     by_number.setdefault(int(issue["number"]), issue)
+            except RateLimited:
+                raise
             except GitHubError as err:
                 _say("could not read the triage issues of %s: %s" % (repo, err))
             held = [i for i in by_number.values() if brain_hold.LABEL in _labels(i)]
@@ -6683,6 +6725,8 @@ class Factory:
                 try:
                     found = brain_hold.setter(self.gh.paginate(
                         "/repos/%s/issues/%d/events" % (repo, number)), loom)
+                except RateLimited:
+                    raise
                 except GitHubError as err:
                     _say("could not read who held %s#%d: %s" % (repo, number, err))
                     found = brain_hold.Setter(brain_hold.UNKNOWN, "", 0.0)
@@ -6958,10 +7002,10 @@ class Factory:
 
     @staticmethod
     def _guarded(step: Callable[..., None], repo: str, item: Dict[str, Any], *rest: Any) -> bool:
-        """Log item failures and return False. A GitHub outage stops the pass."""
+        """Log item failures and return False. A rate limit or outage stops the pass."""
         try:
             step(repo, item, *rest)
-        except GitHubOutage:
+        except RateLimited:
             raise
         except (GitHubError, ValueError, KeyError, TypeError) as err:
             _say("%s on %s#%s failed: %s" % (getattr(step, "__name__", "step"), repo,

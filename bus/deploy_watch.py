@@ -61,7 +61,7 @@ from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Seq
 from urllib.parse import quote
 
 from . import brain, criteria_gate, merge_tier, naming, notify, operator_hold, revert, text
-from .github import GitHubError
+from .github import GitHubError, RateLimited
 
 HEALTHY = "healthy"
 FAILED = "failed"
@@ -283,6 +283,8 @@ def repo_signals(gh: Any, repo: str) -> List[Any]:
     when the file cannot be read."""
     try:
         data = gh.rest("GET", "/repos/%s/contents/%s" % (repo, SIGNAL_FILE)).data
+    except RateLimited:
+        raise
     except GitHubError as err:
         if err.status == 404:
             return []
@@ -310,6 +312,8 @@ def outcome(gh: Any, merge: Merge, signals: Sequence[Any], now: float) -> Outcom
     for signal in signals:
         try:
             got = signal.read(gh, merge, now)
+        except RateLimited:
+            raise
         except (GitHubError, ValueError, KeyError, TypeError) as err:
             got = Outcome(PENDING, "could not be read (%s)" % _clip(str(err)))
         read.append((signal.name, Outcome(got.state, _clip(got.reason))))
@@ -499,6 +503,8 @@ class Watch:
         if repo not in self._signals:
             try:
                 self._signals[repo] = repo_signals(self.gh, repo)
+            except RateLimited:
+                raise
             except (GitHubError, ValueError, UnicodeDecodeError) as err:
                 self._signals[repo] = "%s could not be read (%s)" % (SIGNAL_FILE, _clip(str(err)))
         return self._signals[repo]
@@ -641,6 +647,8 @@ class Watch:
                 self.save()
                 return
             why = self._try_merge(merge, entry)
+        except RateLimited:
+            raise
         except (GitHubError, ValueError) as err:
             # A read or write that failed is tried again next pass, until the
             # revert has had REVERT_WAIT; then the operator takes it.
@@ -671,6 +679,8 @@ class Watch:
                 notify.post(self.gh, entry["repo"], int(entry["ticket"]), message,
                             notify.FAILURE)
                 sent = True
+            except RateLimited:
+                raise
             except (GitHubError, ValueError) as err:
                 _say("%s: could not note the outcome on its ticket: %s" % (key, err))
                 sent = False
@@ -680,23 +690,29 @@ class Watch:
         entry["paged"] = bool(sent)
 
     def run(self) -> None:
-        for repo in self.repos:
-            try:
-                self.discover(repo)
-            except (GitHubError, ValueError, KeyError, TypeError) as err:
-                _say("%s: could not read its merges: %s" % (repo, err))
-        for key, entry in sorted(self.ledger["merges"].items()):
-            if entry.get("repo") not in self.repos:
-                continue
-            try:
-                if entry.get("state") == WATCHING:
-                    self.judge(key, entry)
-                if entry.get("state") == REVERTING:
-                    self.revert(key, entry)
-                self.tell(key, entry)
-            except (GitHubError, ValueError, KeyError, TypeError) as err:
-                _say("%s: %s" % (key, err))
         try:
-            self.save()
-        except OSError as err:
-            _say("could not keep the watch ledger: %s" % err)
+            for repo in self.repos:
+                try:
+                    self.discover(repo)
+                except RateLimited:
+                    raise
+                except (GitHubError, ValueError, KeyError, TypeError) as err:
+                    _say("%s: could not read its merges: %s" % (repo, err))
+            for key, entry in sorted(self.ledger["merges"].items()):
+                if entry.get("repo") not in self.repos:
+                    continue
+                try:
+                    if entry.get("state") == WATCHING:
+                        self.judge(key, entry)
+                    if entry.get("state") == REVERTING:
+                        self.revert(key, entry)
+                    self.tell(key, entry)
+                except RateLimited:
+                    raise
+                except (GitHubError, ValueError, KeyError, TypeError) as err:
+                    _say("%s: %s" % (key, err))
+        finally:
+            try:
+                self.save()
+            except OSError as err:
+                _say("could not keep the watch ledger: %s" % err)
