@@ -12,11 +12,13 @@ from __future__ import annotations
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from bus.github import GitHubError
 
 TTL = 90
+READ_WORKERS = 4
 # At most this many tickets' details are kept. Every Ticket page opened added
 # one entry (its comments and label events) and none was ever dropped, so the
 # cache grew for as long as the dashboard ran.
@@ -110,45 +112,78 @@ class TicketDetails:
                 del self._cache[min(self._cache, key=lambda k: self._cache[k][0])]
         return detail
 
-    def _part(self, errors: Dict[str, str], name: str, read: Callable[[], Any], empty: Any) -> Any:
+    @staticmethod
+    def _part(name: str, read: Callable[[], Any], empty: Any) -> Tuple[Any, Optional[str]]:
         try:
-            return read()
+            return read(), None
         except (GitHubError, OSError, ValueError, KeyError, TypeError) as exc:
-            errors[name] = "%s could not be read: %s" % (name, str(exc)[:160] or type(exc).__name__)
-            return empty
+            return empty, "%s could not be read: %s" % (name, str(exc)[:160] or type(exc).__name__)
 
     def _read(self, repo: str, number: int, pull_requests: List[Dict[str, Any]],
               footer: Optional[Callable[[str], Any]]) -> Dict[str, Any]:
         errors: Dict[str, str] = {}
         base = "/repos/%s" % repo
-        comments = self._part(errors, "comments", lambda: [
-            c for c in self.gh.paginate("%s/issues/%d/comments" % (base, number))
-            if isinstance(c, dict)], [])
-        events = self._part(errors, "label events", lambda: [
-            e for e in self.gh.paginate("%s/issues/%d/events" % (base, number))
-            if isinstance(e, dict)], [])
-        pr_number = pr_number_from(repo, number, comments, pull_requests, footer)
-        pull_request = None
-        if pr_number is not None:
-            pull_request = self._part(errors, "pull request",
-                                      lambda: self._pull_request(repo, pr_number, errors), None)
+        with ThreadPoolExecutor(max_workers=READ_WORKERS) as pool:
+            comments_fut = pool.submit(
+                self._part, "comments",
+                lambda: [c for c in self.gh.paginate("%s/issues/%d/comments" % (base, number))
+                         if isinstance(c, dict)], [])
+            events_fut = pool.submit(
+                self._part, "label events",
+                lambda: [e for e in self.gh.paginate("%s/issues/%d/events" % (base, number))
+                         if isinstance(e, dict)], [])
+            comments, comments_err = comments_fut.result()
+            if comments_err:
+                errors["comments"] = comments_err
+            pr_number = pr_number_from(repo, number, comments, pull_requests, footer)
+            pull_request = None
+            pr_errors: Dict[str, str] = {}
+            if pr_number is not None:
+                pull_request, pr_err = self._part(
+                    "pull request",
+                    lambda: self._pull_request(repo, pr_number, pr_errors, pool), None)
+                if pr_err:
+                    pr_errors["pull request"] = pr_err
+            events, events_err = events_fut.result()
+            if events_err:
+                errors["label events"] = events_err
+            errors.update(pr_errors)
         return {"comments": comments, "events": events, "pull_request": pull_request,
                 "pr_number": pr_number, "errors": errors}
 
-    def _pull_request(self, repo: str, number: int, errors: Dict[str, str]) -> Dict[str, Any]:
-        base = "/repos/%s" % repo
-        pr = self.gh.rest("GET", "%s/pulls/%d" % (base, number)).data or {}
-        sha = str((pr.get("head") or {}).get("sha") or "")
-        files = self._part(errors, "pull request files", lambda: [
-            {"name": f.get("filename"), "add": f.get("additions", 0), "del": f.get("deletions", 0)}
-            for f in self.gh.paginate("%s/pulls/%d/files" % (base, number)) if isinstance(f, dict)], [])
-        checks = self._part(errors, "checks", lambda: [
+    def _pull_request_checks(self, base: str, sha: str) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+        if not sha:
+            return [], None
+        return self._part("checks", lambda: [
             {"name": run.get("name"), "state": run.get("conclusion") or run.get("status")}
             for run in ((self.gh.rest("GET", "%s/commits/%s/check-runs?per_page=100" % (base, sha)).data
-                         or {}).get("check_runs") or [])], []) if sha else []
+                         or {}).get("check_runs") or [])], [])
+
+    def _pull_request(self, repo: str, number: int, errors: Dict[str, str],
+                      pool: Optional[ThreadPoolExecutor] = None) -> Dict[str, Any]:
+        if pool is None:
+            with ThreadPoolExecutor(max_workers=READ_WORKERS) as local_pool:
+                return self._pull_request(repo, number, errors, local_pool)
+        base = "/repos/%s" % repo
         owner, name = repo.split("/", 1)
-        threads = self._part(errors, "review threads", lambda: threads_from(
-            self.gh.graphql(THREADS_QUERY, {"owner": owner, "name": name, "number": number}) or {}), [])
+        pr_fut = pool.submit(lambda: self.gh.rest("GET", "%s/pulls/%d" % (base, number)).data or {})
+        files_fut = pool.submit(
+            self._part, "pull request files",
+            lambda: [
+                {"name": f.get("filename"), "add": f.get("additions", 0), "del": f.get("deletions", 0)}
+                for f in self.gh.paginate("%s/pulls/%d/files" % (base, number)) if isinstance(f, dict)], [])
+        threads_fut = pool.submit(
+            self._part, "review threads",
+            lambda: threads_from(
+                self.gh.graphql(THREADS_QUERY, {"owner": owner, "name": name, "number": number}) or {}), [])
+        pr = pr_fut.result()
+        sha = str((pr.get("head") or {}).get("sha") or "")
+        checks, checks_err = self._pull_request_checks(base, sha)
+        files, files_err = files_fut.result()
+        threads, threads_err = threads_fut.result()
+        for key, err in (("pull request files", files_err), ("checks", checks_err), ("review threads", threads_err)):
+            if err:
+                errors[key] = err
         state = "merged" if pr.get("merged_at") else str(pr.get("state") or "open")
         return {"number": number, "title": pr.get("title"), "html_url": pr.get("html_url"),
                 "state": state, "files": files, "checks": checks, "threads": threads}
