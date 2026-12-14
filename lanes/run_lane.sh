@@ -143,6 +143,14 @@ leak_scan() {
     python3 -B "$LEAK_SCANNER" "$@" --deny-list-ssm "$LEAK_DENY_SSM"
 }
 
+# Whether $LEAK_SCANNER accepts both --diff and --text-file in one invocation.
+# Multi-target scanners advertise "multi-target" or opt in via
+# LOOM_LEAK_SCANNER_MULTI=1; single-target scanners fall back to two calls.
+leak_scanner_supports_multi() {
+  [ "${LOOM_LEAK_SCANNER_MULTI:-}" = 1 ] && return 0
+  [ -f "$LEAK_SCANNER" ] && grep -qF -- 'multi-target' "$LEAK_SCANNER" 2>/dev/null
+}
+
 # A refused public repo scan's hits as one line a public ticket may carry:
 # each hit's rule and path:line, never its text (bus/leak_hits.py). The
 # scanner's whole output, LEAK_OUT, goes to the lane log only: the reason
@@ -395,25 +403,29 @@ fi
 # LOOM_APP_IDENTITY_CMD, when set, prints the two lines (login, email) in place
 # of `python3 -m bus app git-identity`. A failed read changes nothing here: the
 # push step still refuses a commit whose author email ends in @local.
-lane_author_email="${GIT_AUTHOR_EMAIL:-$(git config --get user.email 2>/dev/null)}"
-if [ -z "${LANE_IDENTITY:-}" ] && [ -n "${LOOM_GITHUB_APP_ID:-}" ] &&
-   { [ -z "$lane_author_email" ] || [[ "$lane_author_email" == *@local ]]; }; then
-  if [ -n "${LOOM_APP_IDENTITY_CMD:-}" ]; then
-    APP_IDENTITY="$("$LOOM_APP_IDENTITY_CMD" 2>/dev/null)" || APP_IDENTITY=""
-  else
-    APP_IDENTITY="$(cd "$LOOM_ROOT" && timeout "$NET_TIMEOUT" python3 -B -m bus app git-identity 2>/dev/null)" ||
-      APP_IDENTITY=""
+resolve_lane_author() {
+  local lane_author_email app_identity app_git_name app_git_email
+  lane_author_email="${GIT_AUTHOR_EMAIL:-$(git config --get user.email 2>/dev/null)}"
+  if [ -z "${LANE_IDENTITY:-}" ] && [ -n "${LOOM_GITHUB_APP_ID:-}" ] &&
+     { [ -z "$lane_author_email" ] || [[ "$lane_author_email" == *@local ]]; }; then
+    if [ -n "${LOOM_APP_IDENTITY_CMD:-}" ]; then
+      app_identity="$("$LOOM_APP_IDENTITY_CMD" 2>/dev/null)" || app_identity=""
+    else
+      app_identity="$(cd "$LOOM_ROOT" && timeout "$NET_TIMEOUT" python3 -B -m bus app git-identity 2>/dev/null)" ||
+        app_identity=""
+    fi
+    app_git_name="$(sed -n 1p <<< "$app_identity")"
+    app_git_email="$(sed -n 2p <<< "$app_identity")"
+    if [[ "$app_git_name" =~ ^[A-Za-z0-9-]+\[bot\]$ ]] &&
+       [[ "$app_git_email" =~ ^[0-9]+\+[A-Za-z0-9-]+\[bot\]@users\.noreply\.github\.com$ ]]; then
+      export GIT_AUTHOR_NAME="$app_git_name" GIT_COMMITTER_NAME="$app_git_name" \
+        GIT_AUTHOR_EMAIL="$app_git_email" GIT_COMMITTER_EMAIL="$app_git_email"
+    else
+      echo "lane $SLOT: could not read the App's bot identity; commits keep the host author" >&2
+    fi
   fi
-  APP_GIT_NAME="$(sed -n 1p <<< "$APP_IDENTITY")"
-  APP_GIT_EMAIL="$(sed -n 2p <<< "$APP_IDENTITY")"
-  if [[ "$APP_GIT_NAME" =~ ^[A-Za-z0-9-]+\[bot\]$ ]] &&
-     [[ "$APP_GIT_EMAIL" =~ ^[0-9]+\+[A-Za-z0-9-]+\[bot\]@users\.noreply\.github\.com$ ]]; then
-    export GIT_AUTHOR_NAME="$APP_GIT_NAME" GIT_COMMITTER_NAME="$APP_GIT_NAME" \
-      GIT_AUTHOR_EMAIL="$APP_GIT_EMAIL" GIT_COMMITTER_EMAIL="$APP_GIT_EMAIL"
-  else
-    echo "lane $SLOT: could not read the App's bot identity; commits keep the host author" >&2
-  fi
-fi
+}
+resolve_lane_author
 # A lane writes only as its GitHub App (LOOM_GITHUB_APP_*, the Loom Lanes
 # App), never as the operator (loom#1142, loom#3083): lanes opened 58 pull
 # requests as the operator in a day. It clones over https, and each run mints
@@ -539,6 +551,53 @@ limited_models_json() {
     }' "$file"
 }
 heartbeat() { write_beat "$SLOT" "$@"; }
+
+# Combine startup heartbeat and meter recording in one Python process
+# (bus/lane_ops.py pre-run). Skips the startup meter when a refresh will run
+# immediately on this same pass (a codex pass or cluster workersai pass with a
+# queued brief).
+pre_run_heartbeat_and_meter() {
+  local reason models meter_mode="skip" meter_out="$LOOM_HOME/state/usage/$SLOT.meter.json"
+  local url="" has_brief=0
+  # shellcheck disable=SC1003 # a literal backslash is one of the deleted characters
+  reason="$(printf '%s' "$1" | tr -d '"\\' | tr '[:cntrl:]' ' ')"
+  models="$(limited_models_json "$SLOT")"
+  if compgen -G "$INBOX/*.md" > /dev/null && ! pod_draining; then
+    has_brief=1
+  fi
+  if [ "$LANE" = codex ]; then
+    [ "$has_brief" -eq 1 ] || meter_mode="codex"
+  elif [ "$LANE" = openrouter ] || [ "$LANE" = workersai ]; then
+    if [ -n "${API_KEY:-}" ]; then
+      url="$(lane_setting METER_URL)"
+      if [ -z "$url" ] || [[ "$url" =~ ^https?://[A-Za-z0-9.:_-]+(/[A-Za-z0-9._~/-]*)?$ ]]; then
+        if [ "$LANE" = workersai ] && [ "${LOOM_CLUSTER_RUNNER:-}" = 1 ] && [ "$has_brief" -eq 1 ]; then
+          meter_mode="skip"
+        else
+          meter_mode="api"
+        fi
+      fi
+    fi
+  fi
+  if [ "$meter_mode" = "api" ]; then
+    printf '%s\n%s\n' "$API_KEY" "$LANE_ACCOUNT" |
+      PYTHONPATH="$LOOM_ROOT" timeout "$PROBE_TIMEOUT" python3 -B -m bus.lane_ops pre-run \
+        --slot "$SLOT" --available true --reason "$reason" --models "$models" \
+        --meter-mode api --meter-lane "$LANE" --meter-out "$meter_out" --meter-url "$url" 2>/dev/null ||
+      heartbeat true "$1"
+    return 0
+  fi
+  if [ "$meter_mode" = "codex" ]; then
+    PYTHONPATH="$LOOM_ROOT" timeout "$PROBE_TIMEOUT" python3 -B -m bus.lane_ops pre-run \
+      --slot "$SLOT" --available true --reason "$reason" --models "$models" \
+      --meter-mode codex --codex-sessions "${CODEX_HOME:-$HOME/.codex}/sessions" \
+      --meter-out "$meter_out" 2>/dev/null ||
+      heartbeat true "$1"
+    return 0
+  fi
+  PYTHONPATH="$LOOM_ROOT" python3 -B -m bus.lane_ops pre-run \
+    --slot "$SLOT" --available true --reason "$reason" --models "$models" --meter-mode skip
+}
 
 # An empty API credit holds every slot that shares it, not only the one that
 # hit it: each gets the same unavailable heartbeat until $1. The shared set
@@ -905,6 +964,89 @@ compose_pr_body_from() {
     echo "[$(date -u +%FT%TZ)] $TICKET [factory] could not check the brief for plan gaps" >> "$LOG"
   fi
   rm -rf "$dir"
+}
+
+# Batched post-agent PR publish helper (bus/lane_ops.py publish): computes
+# intent + risk, composes and repairs the PR body, rewrites public refs, checks
+# live acceptance criteria, probes whether live-cluster manifests changed, and
+# signs the body in a single Python process.
+publish_pr_prepare() {
+  local brief_src="$BRIEF" recovered="" dir validated="" rc=0
+  local -a extra=()
+  INTENT_CLASS="logic"
+  INTENT_TIER=""
+  INTENT_TEXT=""
+  PR_BODY=""
+  PR_BODY_SIGNED=""
+  PR_BODY_LIVE_CHECKED=""
+  PLAN_GAPS=""
+  LIVE_CLUSTER_STATUS=""
+  if [ ! -f "$BRIEF" ]; then
+    if [[ "$ISSUE_NUMBER" =~ ^[0-9]+$ ]] && recovered="$(mktemp "$TMPDIR/pr-brief.XXXXXX")" &&
+       timeout "$NET_TIMEOUT" gh api "repos/$REPO/issues/$ISSUE_NUMBER" 2>> "$LOG" |
+         PYTHONPATH="$REPO_ROOT" python3 -B -c '
+import json, sys
+from bus.tickets import render_brief
+issue = json.load(sys.stdin)
+if not (issue.get("body") or "").strip():
+    sys.exit("ticket body is empty")
+print(render_brief(sys.argv[1], issue, sys.argv[2]))
+' "$REPO" "$LANE" > "$recovered" 2>> "$LOG"; then
+      brief_src="$recovered"
+    else
+      echo "[$(date -u +%FT%TZ)] $TICKET [factory] brief file missing: ${BRIEF##*/}; could not rebuild from ticket" >> "$LOG"
+      brief_src="/dev/null"
+      extra+=(--no-plan-repair)
+    fi
+  fi
+  [ -n "$HAS_CONTRACT" ] && validated="$(printf '\nValidation: %s (%s).' "$(validation_summary)" "$CONTRACT_FILE")"
+  if [ -f "$WORKDIR/$TICKET.summary.md" ]; then
+    extra+=(--summary "$WORKDIR/$TICKET.summary.md")
+  elif [ -f "$TREE/$SUMMARY_FILE" ]; then
+    extra+=(--summary "$TREE/$SUMMARY_FILE")
+  fi
+  [ "$REPO_PRIVATE" = false ] || extra+=(--private)
+  [ -z "${DROPPED_FILES:-}" ] || extra+=(--dropped-files "$DROPPED_FILES")
+  [ -z "${DROPPED_SCRATCH_FILES:-}" ] || extra+=(--dropped-scratch-files "$DROPPED_SCRATCH_FILES")
+  [ -z "${DECISION_AUDIT:-}" ] || extra+=(--decision-audit "$DECISION_AUDIT")
+  if [ "${COMMITTED:-0}" -eq 1 ]; then
+    extra+=(--log "$LOG" --log-start "$LOG_START" --live-cluster-mode probe)
+  else
+    extra+=(--live-cluster-mode skip)
+  fi
+  dir="$(mktemp -d "$LOOM_HOME/run/$SLOT-publish.XXXXXX")" || {
+    [ -z "$recovered" ] || rm -f "$recovered"
+    return 1
+  }
+  NET_TIMEOUT="$NET_TIMEOUT" PYTHONPATH="$REPO_ROOT" python3 -B -m bus.lane_ops publish \
+    --tree "$TREE" --base "$BASE" --scan-range "$SCAN_RANGE" --repo "$REPO" \
+    --brief "$brief_src" --slot "$SLOT" --lane "$LANE" --model "$MODEL" \
+    --ticket "$TICKET" --out-dir "$dir" --validation-line "$validated" \
+    ${extra[@]+"${extra[@]}"} 2>> "$LOG" || rc=$?
+  [ -z "$recovered" ] || rm -f "$recovered"
+  [ ! -s "$dir/log" ] || cat "$dir/log" >> "$LOG"
+  if [ "$rc" -ne 0 ]; then
+    rm -rf "$dir"
+    return "$rc"
+  fi
+  INTENT_CLASS="$(cat "$dir/intent_class")"
+  INTENT_TIER="$(cat "$dir/intent_tier")"
+  INTENT_TEXT="$(cat "$dir/intent_text")"
+  PR_BODY="$(cat "$dir/pr_body")"
+  PR_BODY_SIGNED="$(cat "$dir/pr_body_signed")"
+  PLAN_GAPS="$(cat "$dir/plan_gaps")"
+  LIVE_CLUSTER_STATUS="$(cat "$dir/live_cluster_status")"
+  [ "${COMMITTED:-0}" -eq 1 ] && PR_BODY_LIVE_CHECKED=1
+  rm -rf "$dir"
+  return 0
+}
+
+# Commits on $1..$2 whose author email ends in @local (up to 3 short SHAs,
+# space-separated). Returns 1 if git log fails.
+check_local_authors() {
+  local authors
+  authors="$(safe_git log --format='%h %ae' "$1..$2" 2>> "$LOG")" || return 1
+  LOCAL_AUTHORS="$(awk '$2 ~ /@local$/ {print $1}' <<<"$authors" | head -3 | tr '\n' ' ')"
 }
 
 # The ticket's one plan-hold note, edited in place on every later pull
@@ -5714,8 +5856,7 @@ elif usage_capped; then
   LIMIT_WHY="$CAP_NOTE"
   heartbeat false "limit: $LIMIT_WHY; unavailable until $(utc "$CAP_UNTIL")" "$CAP_UNTIL"
 else
-  heartbeat true "$CAP_NOTE"
-  lane_meter
+  pre_run_heartbeat_and_meter "$CAP_NOTE"
 fi
 # Only the sandboxed lanes need the snapshot (codex and claude read the
 # operator's own folders), and only when there is work.
@@ -5734,6 +5875,9 @@ for BRIEF in "$INBOX"/*.md; do
   drop_run_scratch
   AGENT_GH_CALLS=""
   PR_BODY=""
+  PR_BODY_SIGNED=""
+  PR_BODY_LIVE_CHECKED=""
+  LIVE_CLUSTER_STATUS=""
   DECISION_AUDIT=""
   PLAN_GAPS=""
   DROPPED_SCRATCH_FILES=""
@@ -6544,42 +6688,62 @@ for BRIEF in "$INBOX"/*.md; do
     keep_scanner_current || true
     SCAN_RANGE="$BASE..HEAD"
     [ -n "$FIX_UPSTREAM" ] && SCAN_RANGE="$FIX_UPSTREAM...HEAD"
-    LEAK_RC=0
-    # Each commit, patch and message: a value added and then removed passes
-    # the net diff and still goes up in history.
-    LEAK_OUT="$(cd "$TREE" && leak_scan --diff "$SCAN_RANGE" --personal-data 2>&1)" || LEAK_RC=$?
-    if [ "$LEAK_RC" -eq 1 ]; then
-      park "$BRIEF" "personal data scan failed; nothing pushed: $LEAK_OUT"
-      continue
-    elif [ "$LEAK_RC" -ne 0 ]; then
-      park "$BRIEF" "personal data scan could not run; nothing pushed: $LEAK_OUT" transient
-      continue
-    fi
-    printf '%s\n' "$LEAK_OUT" >> "$LOG"
-    if [ -z "$FIX_PR" ] && [ "$COMMITTED" -eq 1 ]; then
-      INTENT_CLASS=""
-      INTENT_TEXT=""
-      prepare_intent "$BRIEF" >> "$LOG" 2>&1
-      if [ -n "$DROPPED_SCRATCH_FILES" ]; then
-        INTENT_TEXT="${INTENT_TEXT}
-- Dropped scratch files: ${DROPPED_SCRATCH_FILES//$'\n'/, }"
-      fi
-      if ! compose_pr_body; then
+    if [ -z "$FIX_PR" ] && [ "$COMMITTED" -eq 1 ] && leak_scanner_supports_multi; then
+      PUB_RC=0
+      publish_pr_prepare || PUB_RC=$?
+      if [ "$PUB_RC" -eq 11 ]; then
+        park "$BRIEF" "could not check live acceptance criteria; nothing pushed" transient; continue
+      elif [ "$PUB_RC" -ne 0 ]; then
         park "$BRIEF" "could not compose the pull request body; nothing pushed" transient; continue
       fi
       BODY_FILE="$(mktemp "$LOOM_HOME/run/$SLOT-leak-body.XXXXXX")"
       printf '%s\n%s\n' "${TITLE:-$TICKET}" "$PR_BODY" > "$BODY_FILE"
       LEAK_RC=0
-      LEAK_OUT="$(leak_scan --text-file "$BODY_FILE" --personal-data 2>&1)" || LEAK_RC=$?
+      LEAK_OUT="$(cd "$TREE" && leak_scan --diff "$SCAN_RANGE" --text-file "$BODY_FILE" --personal-data 2>&1)" || LEAK_RC=$?
       rm -f "$BODY_FILE"
       if [ "$LEAK_RC" -eq 1 ]; then
-        park "$BRIEF" "PR body personal data scan failed; nothing pushed: $LEAK_OUT"
+        park "$BRIEF" "personal data scan failed; nothing pushed: $LEAK_OUT"
         continue
       elif [ "$LEAK_RC" -ne 0 ]; then
-        park "$BRIEF" "personal data scan could not run on the PR body; nothing pushed: $LEAK_OUT" transient
+        park "$BRIEF" "personal data scan could not run; nothing pushed: $LEAK_OUT" transient
         continue
       fi
       printf '%s\n' "$LEAK_OUT" >> "$LOG"
+    else
+      LEAK_RC=0
+      # Each commit, patch and message: a value added and then removed passes
+      # the net diff and still goes up in history.
+      LEAK_OUT="$(cd "$TREE" && leak_scan --diff "$SCAN_RANGE" --personal-data 2>&1)" || LEAK_RC=$?
+      if [ "$LEAK_RC" -eq 1 ]; then
+        park "$BRIEF" "personal data scan failed; nothing pushed: $LEAK_OUT"
+        continue
+      elif [ "$LEAK_RC" -ne 0 ]; then
+        park "$BRIEF" "personal data scan could not run; nothing pushed: $LEAK_OUT" transient
+        continue
+      fi
+      printf '%s\n' "$LEAK_OUT" >> "$LOG"
+      if [ -z "$FIX_PR" ] && [ "$COMMITTED" -eq 1 ]; then
+        PUB_RC=0
+        publish_pr_prepare || PUB_RC=$?
+        if [ "$PUB_RC" -eq 11 ]; then
+          park "$BRIEF" "could not check live acceptance criteria; nothing pushed" transient; continue
+        elif [ "$PUB_RC" -ne 0 ]; then
+          park "$BRIEF" "could not compose the pull request body; nothing pushed" transient; continue
+        fi
+        BODY_FILE="$(mktemp "$LOOM_HOME/run/$SLOT-leak-body.XXXXXX")"
+        printf '%s\n%s\n' "${TITLE:-$TICKET}" "$PR_BODY" > "$BODY_FILE"
+        LEAK_RC=0
+        LEAK_OUT="$(leak_scan --text-file "$BODY_FILE" --personal-data 2>&1)" || LEAK_RC=$?
+        rm -f "$BODY_FILE"
+        if [ "$LEAK_RC" -eq 1 ]; then
+          park "$BRIEF" "PR body personal data scan failed; nothing pushed: $LEAK_OUT"
+          continue
+        elif [ "$LEAK_RC" -ne 0 ]; then
+          park "$BRIEF" "personal data scan could not run on the PR body; nothing pushed: $LEAK_OUT" transient
+          continue
+        fi
+        printf '%s\n' "$LEAK_OUT" >> "$LOG"
+      fi
     fi
   fi
   if [ "$REPO_PRIVATE" = false ]; then
@@ -6601,48 +6765,60 @@ for BRIEF in "$INBOX"/*.md; do
     # name nothing private; the scanner exempts exactly this repo for them.
     # Exit 2 is no scan (the deny-list could not be read), not a hit in the
     # lane's work: transient, so another lane may take the ticket.
-    LEAK_RC=0
-    LEAK_OUT="$(cd "$TREE" && leak_scan --diff "$SCAN_RANGE" --allow-repo-ref "$REPO" 2>&1)" || LEAK_RC=$?
-    if [ "$LEAK_RC" -eq 2 ]; then
-      park "$BRIEF" "public repo leak scan could not run; nothing pushed: $LEAK_OUT" transient
-      continue
-    elif [ "$LEAK_RC" -ne 0 ]; then
-      park "$BRIEF" "public repo leak scan failed; nothing pushed: $(leak_hits --diff "$SCAN_RANGE")"
-      continue
-    fi
-    printf '%s\n' "$LEAK_OUT" >> "$LOG"
-    if [ -z "$FIX_PR" ]; then
-      INTENT_CLASS=""
-      INTENT_TEXT=""
-      prepare_intent "$BRIEF" >> "$LOG" 2>&1
-      if [ -n "$DROPPED_FILES" ]; then
-        INTENT_TEXT="${INTENT_TEXT}
-- Dropped sandbox probe files: ${DROPPED_FILES//$'\n'/, }"
-      fi
-      if [ -n "$DROPPED_SCRATCH_FILES" ]; then
-        INTENT_TEXT="${INTENT_TEXT}
-- Dropped scratch files: ${DROPPED_SCRATCH_FILES//$'\n'/, }"
-      fi
-      if ! compose_pr_body; then
+    if [ -z "$FIX_PR" ] && leak_scanner_supports_multi; then
+      PUB_RC=0
+      publish_pr_prepare || PUB_RC=$?
+      if [ "$PUB_RC" -eq 11 ]; then
+        park "$BRIEF" "could not check live acceptance criteria; nothing pushed" transient; continue
+      elif [ "$PUB_RC" -ne 0 ]; then
         park "$BRIEF" "could not compose the pull request body; nothing pushed" transient; continue
       fi
-      PR_BODY="$(printf '%s' "$PR_BODY" | PYTHONPATH="$REPO_ROOT" python3 -B -c \
-        'import sys; from bus.pr_repair import public_refs; print("\n".join(public_refs(x, sys.argv[1]) for x in sys.stdin.read().splitlines()))' "$REPO")" || {
-        park "$BRIEF" "could not prepare public repo PR text; nothing pushed" transient; continue
-      }
       BODY_FILE="$(mktemp "$LOOM_HOME/run/$SLOT-leak-body.XXXXXX")"
-      # The body cites its own repo's tickets ("Refs OWNER/NAME#N", and NAME#N
-      # from the ticket text), which name nothing private. An OWNER/NAME
-      # --allow-repo-ref exempts exactly those two forms, as for the diff:
-      # rewriting only OWNER/NAME#N to #N left NAME#N flagged (2026-10-21).
       printf '%s\n' "$PR_BODY" > "$BODY_FILE"
-      if ! LEAK_OUT="$(leak_scan --text-file "$BODY_FILE" --allow-repo-ref "$REPO" 2>&1)"; then
-        rm -f "$BODY_FILE"
-        park "$BRIEF" "public repo PR body leak scan failed; nothing pushed: $(leak_hits --text "PR body")"
+      LEAK_RC=0
+      LEAK_OUT="$(cd "$TREE" && leak_scan --diff "$SCAN_RANGE" --text-file "$BODY_FILE" --allow-repo-ref "$REPO" 2>&1)" || LEAK_RC=$?
+      rm -f "$BODY_FILE"
+      if [ "$LEAK_RC" -eq 2 ]; then
+        park "$BRIEF" "public repo leak scan could not run; nothing pushed: $LEAK_OUT" transient
+        continue
+      elif [ "$LEAK_RC" -ne 0 ]; then
+        park "$BRIEF" "public repo leak scan failed; nothing pushed: $(leak_hits --diff "$SCAN_RANGE")"
         continue
       fi
-      rm -f "$BODY_FILE"
       printf '%s\n' "$LEAK_OUT" >> "$LOG"
+    else
+      LEAK_RC=0
+      LEAK_OUT="$(cd "$TREE" && leak_scan --diff "$SCAN_RANGE" --allow-repo-ref "$REPO" 2>&1)" || LEAK_RC=$?
+      if [ "$LEAK_RC" -eq 2 ]; then
+        park "$BRIEF" "public repo leak scan could not run; nothing pushed: $LEAK_OUT" transient
+        continue
+      elif [ "$LEAK_RC" -ne 0 ]; then
+        park "$BRIEF" "public repo leak scan failed; nothing pushed: $(leak_hits --diff "$SCAN_RANGE")"
+        continue
+      fi
+      printf '%s\n' "$LEAK_OUT" >> "$LOG"
+      if [ -z "$FIX_PR" ]; then
+        PUB_RC=0
+        publish_pr_prepare || PUB_RC=$?
+        if [ "$PUB_RC" -eq 11 ]; then
+          park "$BRIEF" "could not check live acceptance criteria; nothing pushed" transient; continue
+        elif [ "$PUB_RC" -ne 0 ]; then
+          park "$BRIEF" "could not compose the pull request body; nothing pushed" transient; continue
+        fi
+        BODY_FILE="$(mktemp "$LOOM_HOME/run/$SLOT-leak-body.XXXXXX")"
+        # The body cites its own repo's tickets ("Refs OWNER/NAME#N", and NAME#N
+        # from the ticket text), which name nothing private. An OWNER/NAME
+        # --allow-repo-ref exempts exactly those two forms, as for the diff:
+        # rewriting only OWNER/NAME#N to #N left NAME#N flagged (2026-10-21).
+        printf '%s\n' "$PR_BODY" > "$BODY_FILE"
+        if ! LEAK_OUT="$(leak_scan --text-file "$BODY_FILE" --allow-repo-ref "$REPO" 2>&1)"; then
+          rm -f "$BODY_FILE"
+          park "$BRIEF" "public repo PR body leak scan failed; nothing pushed: $(leak_hits --text "PR body")"
+          continue
+        fi
+        rm -f "$BODY_FILE"
+        printf '%s\n' "$LEAK_OUT" >> "$LOG"
+      fi
     fi
   fi
   # Node labels, SSM parameters and hosts a manifest change names must exist
@@ -6652,8 +6828,12 @@ for BRIEF in "$INBOX"/*.md; do
   # note, not a stop.
   LIVE_NOTES=""
   if [ "$COMMITTED" -eq 1 ]; then
-    live_cluster_check || continue
-    if [ -z "$FIX_PR" ]; then live_acceptance_check || continue; fi
+    if [ "${LIVE_CLUSTER_STATUS:-}" != clean ]; then
+      live_cluster_check || continue
+    fi
+    if [ -z "$FIX_PR" ] && [ -z "${PR_BODY_LIVE_CHECKED:-}" ]; then
+      live_acceptance_check || continue
+    fi
   fi
   # A PR closed or merged during the run gets nothing pushed: a push would
   # bring its deleted branch back.
@@ -6756,10 +6936,9 @@ for BRIEF in "$INBOX"/*.md; do
   # gate refuses it as an unknown writer, and the pull request then waits a
   # fix round. Refuse it here, before anything is pushed.
   if [ "$COMMITTED" -eq 1 ]; then
-    if ! LOCAL_AUTHORS="$(safe_git log --format='%h %ae' "$BASE..$BRANCH" 2>> "$LOG")"; then
+    if ! check_local_authors "$BASE" "$BRANCH"; then
       park "$BRIEF" "could not read the commit authors before the push" transient; continue
     fi
-    LOCAL_AUTHORS="$(awk '$2 ~ /@local$/ {print $1}' <<<"$LOCAL_AUTHORS" | head -3 | tr '\n' ' ')"
     if [ -n "$LOCAL_AUTHORS" ]; then
       park "$BRIEF" "nothing pushed: commit ${LOCAL_AUTHORS% } has an author email ending in @local, which has no GitHub login"; continue
     fi
@@ -6882,10 +7061,14 @@ Review threads this round left without a reply: $UNANSWERED"
   if [ -z "${PR_BODY:-}" ] && ! compose_pr_body; then
     park "$BRIEF" "could not compose the pull request body; branch $BRANCH is pushed" transient; continue
   fi
-  [ -z "$LIVE_NOTES" ] || PR_BODY="$PR_BODY"$'\n\n'"$LIVE_NOTES"
   # The signature is the last line a reader sees; the plan-hold marker is an
   # HTML comment, so it goes after it (bus/signature.py reads past it).
-  PR_BODY="$(signed "$PR_BODY")"
+  if [ -z "$LIVE_NOTES" ] && [ -n "${PR_BODY_SIGNED:-}" ]; then
+    PR_BODY="$PR_BODY_SIGNED"
+  else
+    [ -z "$LIVE_NOTES" ] || PR_BODY="$PR_BODY"$'\n\n'"$LIVE_NOTES"
+    PR_BODY="$(signed "$PR_BODY")"
+  fi
   [ -z "$PLAN_GAPS" ] || PR_BODY="$PR_BODY"$'\n\n'"$PLAN_HOLD_MARKER"
   if ! PR_URL="$(timeout "$NET_TIMEOUT" gh pr create -R "$REPO" ${PR_BASE_ARGS[@]+"${PR_BASE_ARGS[@]}"} --head "$BRANCH" --title "${TITLE:-$TICKET}" \
        --body "$PR_BODY" 2>> "$LOG")"; then

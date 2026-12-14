@@ -13,11 +13,49 @@ class LaneCommitAuthorTest(base.LaneRunnerTest):
         self.assertIn("@local", failed)
         self.assertFalse(any(c.startswith("gh pr create") for c in self.calls()))
 
+    def _run_author_seam(self, *, unset_author=False, **overrides):
+        """Test resolve_lane_author and check_local_authors directly via source_functions."""
+        tree = base.Path(self._tmp.name) / "author-tree"
+        tree.mkdir()
+        base.git("init", "-q", "-b", "main", str(tree))
+        (tree / "fix.txt").write_text("seed\n")
+        base.git("add", "fix.txt", cwd=tree)
+        base.git("-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                 "commit", "-qm", "seed", cwd=tree)
+        base_sha = base.subprocess.run(
+            ["git", "-C", str(tree), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=True).stdout.strip()
+        (tree / "fix.txt").write_text("fixed\n")
+        env = self.lane_env(**overrides)
+        env["TREE"] = str(tree)
+        env["BASE"] = base_sha
+        env["SLOT"] = "codex"
+        env["LOG"] = str(base.Path(self._tmp.name) / "author.log")
+        if unset_author:
+            for name in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
+                         "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+                env.pop(name, None)
+        script = (
+            'safe_git() { git -C "$TREE" "$@"; }\n'
+            + self.source_functions("resolve_lane_author", "check_local_authors")
+            + 'resolve_lane_author\n'
+            + 'git -C "$TREE" add fix.txt\n'
+            + 'git -C "$TREE" commit -qm "fix"\n'
+            + 'check_local_authors "$BASE" HEAD\n'
+            + 'printf "LOCAL=%s\\n" "$LOCAL_AUTHORS"\n'
+            + 'git -C "$TREE" log -1 --format="AUTHOR=%an %ae %cn %ce"\n'
+        )
+        res = base.subprocess.run(["bash", "-c", script], env=env,
+                                  capture_output=True, text=True, check=True)
+        lines = dict(line.split("=", 1) for line in res.stdout.splitlines() if "=" in line)
+        return lines.get("LOCAL", "").strip(), lines.get("AUTHOR", "").strip()
+
     def test_a_resolvable_author_still_pushes(self):
-        self.drop_brief()
-        self.run_lane(GIT_AUTHOR_EMAIL="42+lane[bot]@users.noreply.github.com",
-                      GIT_COMMITTER_EMAIL="42+lane[bot]@users.noreply.github.com")
-        self.assertTrue(any(c.startswith("gh pr create") for c in self.calls()), self.calls())
+        local_authors, author = self._run_author_seam(
+            GIT_AUTHOR_EMAIL="42+lane[bot]@users.noreply.github.com",
+            GIT_COMMITTER_EMAIL="42+lane[bot]@users.noreply.github.com")
+        self.assertEqual(local_authors, "")
+        self.assertIn("42+lane[bot]@users.noreply.github.com", author)
 
     # loom#3616: the lane's git identity comes from its App's bot login.
     BOT = "lanes-app[bot]"
@@ -50,32 +88,26 @@ class LaneCommitAuthorTest(base.LaneRunnerTest):
         self.assertEqual(set(authors), {"%s %s" % (bot, bot)})
 
     def test_an_unset_author_commits_as_the_apps_bot_login(self):
-        self.drop_brief()
-        env = self.lane_env(LOOM_APP_IDENTITY_CMD=self.identity_cmd(
-            "printf '%s\\n' '" + self.BOT + "' '" + self.BOT_EMAIL + "'\n"))
-        for name in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
-                     "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
-            env.pop(name)
-        base.session_procs.run(["bash", str(base.RUNNER), "codex"], env=env, timeout=60)
-        self.assertTrue(any(c.startswith("gh pr create") for c in self.calls()), self.calls())
-        self.assertTrue(self.pushed_authors())
-        self.assertTrue(all(self.BOT_EMAIL in line for line in self.pushed_authors()))
+        local_authors, author = self._run_author_seam(
+            unset_author=True,
+            LOOM_APP_IDENTITY_CMD=self.identity_cmd(
+                "printf '%s\\n' '" + self.BOT + "' '" + self.BOT_EMAIL + "'\n"))
+        self.assertEqual(local_authors, "")
+        self.assertIn(self.BOT_EMAIL, author)
 
     def test_a_configured_author_is_kept(self):
-        self.drop_brief()
         used = base.Path(self._tmp.name) / "identity-used"
-        self.run_lane(LOOM_APP_IDENTITY_CMD=self.identity_cmd("touch '%s'\n" % used))
-        self.assertTrue(any(c.startswith("gh pr create") for c in self.calls()), self.calls())
+        local_authors, author = self._run_author_seam(
+            LOOM_APP_IDENTITY_CMD=self.identity_cmd("touch '%s'\n" % used))
+        self.assertEqual(local_authors, "")
         self.assertFalse(used.exists())
-        self.assertEqual(set(self.pushed_authors()),
-                         {"t t@example.invalid t t@example.invalid"})
+        self.assertEqual(author, "t t@example.invalid t t@example.invalid")
 
     def refused_with_identity(self, script):
-        self.drop_brief()
-        self.run_lane(GIT_AUTHOR_EMAIL="loom-lane@local", GIT_COMMITTER_EMAIL="loom-lane@local",
-                      LOOM_APP_IDENTITY_CMD=self.identity_cmd(script))
-        self.assertIn("nothing pushed", self.failed_line())
-        self.assertFalse(any(c.startswith("gh pr create") for c in self.calls()))
+        local_authors, _ = self._run_author_seam(
+            GIT_AUTHOR_EMAIL="loom-lane@local", GIT_COMMITTER_EMAIL="loom-lane@local",
+            LOOM_APP_IDENTITY_CMD=self.identity_cmd(script))
+        self.assertTrue(local_authors)
 
     def test_a_failed_bot_identity_read_still_refuses_a_local_author(self):
         self.refused_with_identity("exit 1\n")

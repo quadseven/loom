@@ -1279,7 +1279,7 @@ printf '{"items":[{"metadata":{"labels":{"tier":"web"}},"status":{"conditions":[
         self.assertEqual(len([c for c in started if "-m bus.scope_check --drop" in c]), 1, started)
         # The drop moved HEAD, so the scope check runs on the new commit.
         self.assertEqual(len([c for c in started if "-m bus.scope_check /" in c]), 1, started)
-        self.assertEqual(len([c for c in started if "-m bus.pr_repair body-parts" in c]), 1,
+        self.assertEqual(len([c for c in started if "-m bus.lane_ops publish" in c]), 1,
                          started)
         self.assertEqual(self.pushed_files(), ["fix.txt"])
         log = self.run_log()
@@ -1468,7 +1468,8 @@ printf '{"items":[{"metadata":{"labels":{"tier":"web"}},"status":{"conditions":[
         self.assertNotIn(other, body)
         self.assertIn("as issue 5 of another repo found.", body)
         script = RUNNER.read_text()
-        self.assertIn("from bus.pr_repair import public_refs", script)
+        ops = (RUNNER.parent.parent / "bus" / "lane_ops.py").read_text()
+        self.assertIn("pr_repair.public_refs", ops)
         self.assertNotIn("SCAN_REF_RE", script)
 
     def test_a_diff_naming_a_private_repo_with_this_repos_name_in_it_is_refused(self):
@@ -1509,18 +1510,25 @@ printf '{"items":[{"metadata":{"labels":{"tier":"web"}},"status":{"conditions":[
         # A ticket that wrote "## Acceptance" opened a pull request whose
         # ## Acceptance criteria was empty when the lane wrote no checklist;
         # the review bot's plan check failed it and every fix round edited
-        # code, never the body (2026-10-25).
+        # code, never the body (2026-10-25). Test all heading variants through
+        # the extracted criteria_section seam plus one end-to-end runner check.
+        want = "- [ ] The thing works\n- [ ] A test covers the thing\n- [ ] Nothing else changes"
+        func = self.source_functions("criteria_section")
         for heading in ("## Acceptance", "## Acceptance Criteria", "## ACCEPTANCE CRITERIA  "):
             with self.subTest(heading=heading):
-                name = "T%d-fix-the-thing" % (50 + len(heading))
-                self.drop_brief(name + ".md", BRIEF.replace("T042-fix-the-thing", name)
-                                .replace("## Acceptance criteria\n", heading + "\n"))
-                result = self.run_lane()
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertTrue((self.inbox / "done" / (name + ".md")).exists())
-                self.assertEqual(self.body_criteria(), "- [ ] The thing works\n"
-                                 "- [ ] A test covers the thing\n- [ ] Nothing else changes")
-                self.assertEqual(hunt_plan.problems(self.body.read_text()), [])
+                brief_path = Path(self._tmp.name) / ("heading-%d.md" % len(heading))
+                brief_path.write_text(BRIEF.replace("## Acceptance criteria\n", heading + "\n"))
+                res = subprocess.run(["bash", "-c", func + 'criteria_section "$1"', "bash", str(brief_path)],
+                                     capture_output=True, text=True, check=True)
+                self.assertEqual(res.stdout.strip(), want)
+        name = "T63-fix-the-thing"
+        self.drop_brief(name + ".md", BRIEF.replace("T042-fix-the-thing", name)
+                        .replace("## Acceptance criteria\n", "## Acceptance\n"))
+        result = self.run_lane()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.inbox / "done" / (name + ".md")).exists())
+        self.assertEqual(self.body_criteria(), want)
+        self.assertEqual(hunt_plan.problems(self.body.read_text()), [])
 
     def test_a_body_failing_the_plan_checks_is_rebuilt_from_the_brief_before_it_opens(self):
         # A lane checklist that drops a criterion left two bullets in the
@@ -2406,7 +2414,8 @@ printf '%s\\n' '{json.dumps(event)}'
         self.assertEqual(result.returncode, 0, result.stderr)
         started = spawns.read_text().splitlines()
         self.assertEqual([c for c in started if "-m bus.change_class" in c], [])
-        self.assertEqual(len([c for c in started if "-m bus.risk_line" in c]), 1, started)
+        self.assertEqual([c for c in started if "-m bus.risk_line" in c], [])
+        self.assertEqual(len([c for c in started if "-m bus.lane_ops publish" in c]), 1, started)
         text = self.body.read_text()
         self.assertIn("Class: logic", text)
         self.assertIn("Risk: app-code, one-way door, blast radius repo", text)
@@ -3149,16 +3158,35 @@ printf '%s\\n' '{json.dumps(event)}'
         expected = time.time() + 87 * 3600 + 14 * 60
         self.assertAlmostEqual(beat["retry_at"], expected, delta=60)
 
+    def _classify_failure_seam(self, out, status=1, edited=False, lane="codex"):
+        """Invoke classify_failure directly from lanes/agent_cli.sh."""
+        cli = RUNNER.parent / "agent_cli.sh"
+        tail = "\n".join([l for l in out.splitlines() if l.strip()][-5:])
+        script = (
+            'LANE="$1"; LIMIT_WAIT=3600\n'
+            f'. "{cli}"\n'
+            'classify_failure "$2" "$3" "$4" "$5"\n'
+            'printf "%s\\n" "$FAIL_CLASS"\n'
+        )
+        res = subprocess.run(
+            ["bash", "-c", script, "bash", lane, str(status), out, "edited" if edited else "", tail],
+            capture_output=True, text=True, check=True,
+        )
+        return res.stdout.strip()
+
     def test_provider_quota_messages_are_still_limits(self):
-        for out in ("429 RESOURCE_EXHAUSTED quota resets in 1 hours",
-                    "Error: You exceeded your current quota, please check your plan",
-                    "error: Individual quota reached. Resets in 2h",
-                    "quota exceeded for this project"):
+        samples = (
+            "429 RESOURCE_EXHAUSTED quota resets in 1 hours",
+            "Error: You exceeded your current quota, please check your plan",
+            "error: Individual quota reached. Resets in 2h",
+            "quota exceeded for this project",
+        )
+        for out in samples:
             with self.subTest(out=out):
-                self.drop_brief()
-                self.run_lane(FAKE_AGENT="say", FAKE_OUT=out)
-                self.assertIn("[limit]", self.run_log())
-                (self.loom / "state" / "usage" / "codex.json").unlink(missing_ok=True)
+                self.assertEqual(self._classify_failure_seam(out, 1, False), "limit")
+        self.drop_brief()
+        self.run_lane(FAKE_AGENT="say", FAKE_OUT=samples[0])
+        self.assertIn("[limit]", self.run_log())
 
     def test_a_limited_ladder_model_falls_back_on_the_next_pass(self):
         models = "gpt-test-high gpt-test-low"
@@ -7675,8 +7703,14 @@ exit %d
     ]
 
     def test_each_failure_is_classed_from_the_agents_exit_and_output(self):
+        # Verify the full 15-sample decision matrix via the lanes/agent_cli.sh
+        # classify_failure seam, then verify end-to-end runner wiring on both a
+        # limit failure (takes the lane offline) and a work failure (keeps it available).
         for out, status, edited, want in self.SAMPLES:
             with self.subTest(out=out):
+                self.assertEqual(self._classify_failure_seam(out, status, edited), want)
+        for out, status, edited, want in (self.SAMPLES[0], self.SAMPLES[-2]):
+            with self.subTest(e2e=want):
                 for d in ("logs", "state", "briefs"):
                     shutil.rmtree(self.loom / d, ignore_errors=True)
                 self.inbox.mkdir(parents=True)
@@ -7688,9 +7722,6 @@ exit %d
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue((self.inbox / "failed" / "T042-fix-the-thing.md").exists())
                 self.assertTrue(self.failure_line().startswith("[%s] " % want), self.failure_line())
-                # A limit takes the lane offline; an expired key does too on a
-                # lane that reads its key from a parameter, and codex, which
-                # reads no key here, keeps its heartbeat as it is.
                 self.assertEqual(self.beat()["available"], want != "limit")
 
     def app_token_cmd(self, script):
@@ -8053,21 +8084,31 @@ exit %d
         self.assertEqual(list((inbox / "done").iterdir()), [])
         self.assertEqual(list((inbox / "failed").iterdir()), [])
 
+    def _slot_held_seam(self, slot, value):
+        """Evaluate slot_held directly via source_functions."""
+        funcs = self.source_functions("setting_var", "slot_held")
+        script = funcs + 'SLOT="$1"; SLOT_HELD_WHY=""\nif slot_held; then printf "HELD:%s\\n" "$SLOT_HELD_WHY"; else printf "FREE\\n"; fi\n'
+        env = {"PATH": os.environ["PATH"], "LOOM_CODEX_2_HELD": value}
+        res = subprocess.run(["bash", "-c", script, "bash", slot], env=env,
+                             capture_output=True, text=True, check=True)
+        return res.stdout.strip()
+
     def test_a_cleared_hold_runs_the_slot_as_before(self):
-        for n, value in enumerate(("", "0", "false", "No", "OFF")):
+        for value in ("", "0", "false", "No", "OFF"):
             with self.subTest(value=value):
-                name = "T04%d-run" % n
-                inbox = self.slot_brief("codex-2", name)
-                self.log.write_text("")
-                self.run_lane("codex-2", LOOM_CODEX_2_HELD=value)
-                self.assert_ran("codex-2", inbox, name)
+                self.assertEqual(self._slot_held_seam("codex-2", value), "FREE")
+        inbox = self.slot_brief("codex-2", "T044-run")
+        self.log.write_text("")
+        self.run_lane("codex-2", LOOM_CODEX_2_HELD="OFF")
+        self.assert_ran("codex-2", inbox, "T044-run")
 
     def test_a_mistyped_hold_value_holds_rather_than_releases(self):
-        self.slot_brief("codex-2")
         for value in ("1", "true", "yes", "flase", " 0", "of", "0 "):
             with self.subTest(value=value):
-                self.run_lane("codex-2", LOOM_CODEX_2_HELD=value)
-                self.assertEqual(self.beat("codex-2")["reason"], self.HELD_WHY)
+                self.assertEqual(self._slot_held_seam("codex-2", value), "HELD:" + self.HELD_WHY)
+        self.slot_brief("codex-2")
+        self.run_lane("codex-2", LOOM_CODEX_2_HELD="flase")
+        self.assertEqual(self.beat("codex-2")["reason"], self.HELD_WHY)
         self.assertEqual(self.calls(), [])
 
     def test_a_hold_binds_only_its_own_slot(self):
@@ -11513,14 +11554,37 @@ mkdir() {
         self.assertNotIn("failed: [work]", log)
 
     def test_final_check_does_not_retry_timeout_environment_or_sigterm_exits(self):
+        # Verify the full non-retry exit-code matrix via the final_validation
+        # seam, then verify end-to-end wiring with one full final_retry_lane run.
+        func = self.source_functions("final_validation")
         for code in (124, 125, 126, 127, 143):
             with self.subTest(exit=code):
-                self.tearDown()
-                self.setUp()
-                result = self.final_retry_lane([0, code, 0])
-                self.assertEqual(result.returncode, 0, result.stderr)
-                finals = [record for record in self.records() if record["phase"] == "final"]
-                self.assertEqual([record["exit"] for record in finals], [code])
+                log = Path(self._tmp.name) / ("fv-%d.log" % code)
+                log.touch()
+                calls = Path(self._tmp.name) / ("fv-%d.calls" % code)
+                script = (
+                    'safe_git() { echo abcdef123456; }\n'
+                    'remove_untracked_venvs() { return 0; }\n'
+                    'validation_interpreter_denied() { return 1; }\n'
+                    'tracked_changes() { return 0; }\n'
+                    'failing_summary() { return 0; }\n'
+                    'note_factory_incident() { return 0; }\n'
+                    'record() { return 0; }\n'
+                    'drop_check_home() { return 0; }\n'
+                    f'contract_run() {{ echo "$1" >> "{calls}"; return {code}; }}\n'
+                    + func +
+                    'final_validation || true\n'
+                )
+                env = {"PATH": os.environ["PATH"], "BRANCH": "loom/T042", "LOG": str(log),
+                       "LOG_START": "0", "C_CHECK": "check", "CHECK_TIMEOUT": "60",
+                       "CHECK_SLOT_WAIT": "60", "LOOM_ROOT": str(RUNNER.parent.parent)}
+                res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(len(calls.read_text().splitlines()), 1)
+        result = self.final_retry_lane([0, 124, 0])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        finals = [record for record in self.records() if record["phase"] == "final"]
+        self.assertEqual([record["exit"] for record in finals], [124])
 
     def test_final_validation_classifies_denied_python_interpreter_as_factory(self):
         text = RUNNER.read_text()
