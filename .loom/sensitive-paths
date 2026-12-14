@@ -5,7 +5,20 @@
 bus/brain.py
 bus/factory.py
 bus/proof.py
-lanes/mac/install.sh
+bus/merge_tier.py
+bus/change_class.py
+bus/operator_hold.py
+bus/shadow.py
+bus/criteria_gate.py
+bus/live_adapter.py
+bus/station.py
+bus/github.py
+bus/runners.py
+lanes/run_lane.sh
+lanes/mac/
+lanes/github-bin/
+lanes/evidence/
+outside/
 .github/
 # Dashboard screens merge only after the brain has looked at them in a
 # browser at phone and desktop widths (2026-10-14: a screen merged unseen
