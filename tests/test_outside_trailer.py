@@ -41,6 +41,16 @@ class OutsideTrailerTest(unittest.TestCase):
                          "Signed-off-by: A Person")
         self.assertEqual(check_message(without_email), ["signoff-format"])
 
+    def test_signoff_rejects_whitespace_only_name(self):
+        for bad_name in (" ", "  ", "\t", " \t "):
+            msg = OK.replace("Signed-off-by: A Person ", f"Signed-off-by: {bad_name} ")
+            with self.subTest(bad_name=bad_name):
+                self.assertEqual(check_message(msg), ["signoff-format"])
+
+    def test_signoff_accepts_single_character_name(self):
+        msg = OK.replace("Signed-off-by: A Person ", "Signed-off-by: A ")
+        self.assertEqual(check_message(msg), [])
+
     def test_agent_and_task_format(self):
         both = OK.replace("Agent: freehand/model-a", "Agent: x").replace("Task: TASK-003153", "Task: 1")
         self.assertEqual(check_message(both), ["agent-format", "task-format"])
