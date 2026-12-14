@@ -204,16 +204,22 @@ class MetricsTest(unittest.TestCase):
         interrupted = []
         completed = []
         timer_armed = []
+        handler_installed = []
 
         def slow_read(method, url, headers, body):
             if urlsplit(url).path == path:
                 attempted.append(True)
-                timer_armed.append(signal.getitimer(signal.ITIMER_REAL)[0] > 0)
-                try:
-                    os.kill(os.getpid(), signal.SIGALRM)
-                except metrics.Deferred:
-                    interrupted.append(True)
-                    raise
+                armed = signal.getitimer(signal.ITIMER_REAL)[0] > 0
+                handler = signal.getsignal(signal.SIGALRM)
+                installed = callable(handler)
+                timer_armed.append(armed)
+                handler_installed.append(installed)
+                if armed and installed:
+                    try:
+                        os.kill(os.getpid(), signal.SIGALRM)
+                    except metrics.Deferred:
+                        interrupted.append(True)
+                        raise
                 completed.append(True)
             return transport(method, url, headers, body)
 
@@ -238,6 +244,7 @@ class MetricsTest(unittest.TestCase):
         self.assertIn("post_metrics", steps)
         self.assertEqual(attempted, [True])
         self.assertEqual(timer_armed, [True])
+        self.assertEqual(handler_installed, [True])
         self.assertEqual(interrupted, [True])
         self.assertEqual(completed, [])
         self.assertEqual(signal.getitimer(signal.ITIMER_REAL)[0], 0.0)

@@ -4884,22 +4884,25 @@ exec /bin/rm "$@"
         self.assertIn("factory incident ", reason)
 
     def test_a_runner_rechecks_at_the_configured_interval_and_allows_provider_outages(self):
-        sleeps = Path(self._tmp.name) / "watchdog.sleeps"
+        probes = Path(self._tmp.name) / "probes"
         real_sleep = shutil.which("sleep")
         self.write_tool(self.bin / "sleep", f"""#!/usr/bin/env python3
-import os, sys
+import os, sys, time
 arg = sys.argv[1] if len(sys.argv) > 1 else ""
 if arg == "7":
-    with open({str(sleeps)!r}, "a") as out:
-        print(arg, file=out)
+    with open({str(probes)!r}, "a") as out:
+        print("sleep", arg, time.time(), file=out)
     sys.exit(0)
 os.execv({real_sleep!r}, ["sleep", *sys.argv[1:]])
 """)
         inbox, completed, checks = self.egress_run(recheck_seconds="7", wait_for_probes=2)
         self.assertGreaterEqual(len(checks), 2)
-        recorded = sleeps.read_text().splitlines()
-        self.assertGreaterEqual(len(recorded), 2)
-        self.assertTrue(all(interval == "7" for interval in recorded), recorded)
+        events = [tuple(line.split()[:2]) for line in probes.read_text().splitlines()]
+        deny_indices = [i for i, ev in enumerate(events) if ev == ("192.0.2.1", "1")]
+        self.assertGreaterEqual(len(deny_indices), 2, events)
+        self.assertIn(("sleep", "7"), events[:deny_indices[0]], events)
+        for first, second in zip(deny_indices[:-1], deny_indices[1:], strict=True):
+            self.assertIn(("sleep", "7"), events[first + 1:second], events)
         self.assertTrue(completed.exists())
         self.assertTrue((inbox / "done" / "T042-fix-the-thing.md").exists())
         self.assertEqual(self.pushed_files(), ["fix.txt"])
