@@ -396,6 +396,21 @@ class KeepSectionTest(unittest.TestCase):
                 self.assertEqual(fake.issue["body"], initial)
                 self.assertEqual(fake.writes("PATCH"), [])
 
+    def test_migrate_body_events_and_patch_reject_traversal_repo(self):
+        fake = FakeTransport()
+        gh = client(fake)
+        events = [("2030-01-01T00:00:00Z", CLAIM)]
+        for bad_repo in ("../secret", "owner/../other", "owner/..",
+                         "owner/repo/extra", "owner/..%2f", "./repo"):
+            with self.subTest(repo=bad_repo):
+                with self.assertRaises(ValueError):
+                    gh._migrate_body_events(bad_repo, 7, {OPERATOR["login"]}, events)
+        with self.assertRaises(ValueError):
+            gh.rest("PATCH", "/repos/../secret/issues/7", {"body": "x"})
+        self.assertEqual(fake.reads, 0)
+        self.assertEqual(fake.writes("POST"), [])
+        self.assertEqual(fake.writes("PATCH"), [])
+
 
 class TicketTest(unittest.TestCase):
     def test_the_brief_does_not_carry_the_status_section(self):
