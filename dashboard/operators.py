@@ -638,8 +638,8 @@ def render(source: Optional[Dict[str, Any]], now: float, env: Optional[Dict[str,
     return '<section class="operators-view">%s</section>' % "".join(parts)
 
 
-def page_html(payload: Dict[str, Any], now: float) -> str:
+def page_html(payload: Dict[str, Any], now: float, badges: Optional[Dict[str, int]] = None) -> str:
     """The whole Operators page."""
     from .shell import page
     return page("Operators", "operators", render(payload.get("operator_claims"), now),
-                status="stale" if payload.get("stale") else "live")
+                status="stale" if payload.get("stale") else "live", badges=badges)

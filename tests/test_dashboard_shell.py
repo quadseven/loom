@@ -1,10 +1,13 @@
-import unittest
+import os
 import re
+import tempfile
+import unittest
 from html.parser import HTMLParser
 from pathlib import Path
+from unittest.mock import patch
 
 from dashboard import server
-from dashboard.shell import VIEWS, page
+from dashboard.shell import MOBILE_TABS, NAV_GROUPS, VIEWS, page
 
 
 ROOT = Path(__file__).parents[1]
@@ -406,3 +409,311 @@ class SharedDegradedBannerTests(unittest.TestCase):
                 _, body = self._render_route(state, path)
                 self.assertIn(main_open + '<p class="stale-note">', body)
                 self.assertIn("Carried forward: pull requests (last read 10:05 UTC), issue comments (last read 10:05 UTC).", body)
+
+
+class SidebarNavigationAndBadgeTests(unittest.TestCase):
+    def test_grouped_navigation_places_operator_queues_first_in_desktop_and_more_sheet(self):
+        self.assertEqual([key for key, _, _ in VIEWS[:4]], ["needs-you", "review-queue", "operators", "free"])
+        self.assertEqual([name for name, _ in NAV_GROUPS], ["Action", "Work", "Station", "Capacity"])
+        self.assertIn("needs-you", MOBILE_TABS)
+
+        html = page("Floor", "floor", "<p>Body</p>", status="OK")
+        desktop = re.search(r'<aside class="desktop-nav".*?</aside>', html, re.S).group(0)
+        desktop_hrefs = re.findall(r'href="(/[^"]*)"', desktop.split("<nav>", 1)[1].split("</nav>", 1)[0])
+        self.assertEqual(desktop_hrefs[:4], ["/needs-you", "/review-queue", "/operators", "/free"])
+        self.assertEqual(len(desktop_hrefs), 21)
+        for label in ("Action", "Work", "Station", "Capacity"):
+            self.assertIn(f'role="group" aria-label="{label}"', desktop)
+
+        more_sheet = re.search(r'<section class="more-sheet".*?</section>', html, re.S).group(0)
+        more_hrefs = re.findall(r'href="(/[^"]*)"', more_sheet)
+        self.assertEqual(more_hrefs[:3], ["/review-queue", "/operators", "/free"])
+        self.assertNotIn("/needs-you", more_hrefs)
+
+    def test_badges_render_accessible_counts_and_omit_zero_or_unavailable(self):
+        html = page(
+            "Floor",
+            "floor",
+            "<p>Body</p>",
+            status="OK",
+            badges={
+                "needs-you": 1,
+                "review-queue": 3,
+                "operators": 0,
+                "free": -2,
+                "floor": True,
+                "goals": None,
+            },
+        )
+        self.assertIn(
+            'href="/needs-you">Needs you<span class="nav-badge" aria-hidden="true">1</span>'
+            '<span class="visually-hidden"> (1 pending item)</span></a>',
+            html,
+        )
+        self.assertIn(
+            'href="/review-queue">Review queue<span class="nav-badge" aria-hidden="true">3</span>'
+            '<span class="visually-hidden"> (3 pending items)</span></a>',
+            html,
+        )
+        self.assertIn('href="/operators">Operators</a>', html)
+        self.assertIn('href="/free">Free to take</a>', html)
+        self.assertIn('href="/" aria-current="page">Floor</a>', html)
+        self.assertIn('href="/goals">Goals</a>', html)
+
+    def test_mobile_tabs_show_needs_you_badge_and_more_aggregate_badge(self):
+        html = page(
+            "Floor",
+            "floor",
+            "<p>Body</p>",
+            status="OK",
+            badges={"needs-you": 2, "review-queue": 3, "operators": 1, "free": 4},
+        )
+        mobile_tabs = re.search(r'<nav class="mobile-tabs".*?</nav>', html, re.S).group(0)
+        self.assertIn(
+            'href="/needs-you">Needs you<span class="nav-badge" aria-hidden="true">2</span>'
+            '<span class="visually-hidden"> (2 pending items)</span></a>',
+            mobile_tabs,
+        )
+        self.assertIn(
+            '>More<span class="nav-badge" aria-hidden="true">8</span>'
+            '<span class="visually-hidden"> (8 pending items)</span></button>',
+            mobile_tabs,
+        )
+
+        no_hidden = page("Floor", "floor", "<p>Body</p>", status="OK", badges={"needs-you": 2})
+        mobile_no_hidden = re.search(r'<nav class="mobile-tabs".*?</nav>', no_hidden, re.S).group(0)
+        self.assertIn('>More</button>', mobile_no_hidden)
+
+    def test_desktop_nav_scroll_and_badge_contrast_rules(self):
+        raw_css = (ROOT / "dashboard/static/loom.css").read_text()
+        css = re.sub(r"/\*.*?\*/", "", raw_css, flags=re.S)
+        rules = re.findall(r"([^{}]+)\{([^{}]+)\}", css)
+
+        nav_scroll = [
+            body for selectors, body in rules
+            if ".desktop-nav > nav" in [part.strip() for part in selectors.split(",")]
+        ]
+        self.assertTrue(nav_scroll, "missing CSS rule for .desktop-nav > nav")
+        combined_nav = " ".join(nav_scroll)
+        self.assertIn("overflow-y: auto", combined_nav)
+        self.assertIn("min-height: 0", combined_nav)
+        self.assertRegex(combined_nav, r"flex:\s*1\b")
+
+        pinned = [
+            body for selectors, body in rules
+            if ".desktop-nav > .tick-status" in [part.strip() for part in selectors.split(",")]
+        ]
+        self.assertTrue(any("flex-shrink: 0" in body for body in pinned))
+
+        dark_block, light_block = _blocks(raw_css)
+        dark_vars = _vars(dark_block)
+        for name, block in (("dark", dark_block), ("light", light_block)):
+            variables = {**dark_vars, **_vars(block)}
+            ratio = _contrast(_resolve(variables["accent"], variables), _resolve(variables["surface"], variables))
+            self.assertGreaterEqual(ratio, 4.5, f"{name} badge contrast --accent on --surface is {ratio:.2f}:1")
+
+    def test_all_21_routes_render_cached_server_badges_without_github_calls(self):
+        helper = SharedDegradedBannerTests()
+        state = helper._state({
+            "_version": 7,
+            "operator_claims": {
+                "read_at": 1_900_000_000,
+                "every": 600,
+                "items": [{
+                    "repo": "example-owner/sample",
+                    "number": 10,
+                    "title": "Claimed work",
+                    "owners": [{"login": "op-one", "known": True}],
+                }],
+                "needs": [{
+                    "repo": "example-owner/sample",
+                    "number": 11,
+                    "title": "Waiting ask",
+                    "waiting_on": ["op-one"],
+                    "labels": ["needs:op-one"],
+                }],
+            },
+        })
+        state.operator_items = [
+            {
+                "repo": "example-owner/sample",
+                "number": 12,
+                "title": "Held PR",
+                "labels": ["needs-operator", "loom:pr"],
+            },
+        ]
+        state.open_issues = {
+            "example-owner/sample": [
+                {
+                    "number": 20,
+                    "title": "Free issue",
+                    "state": "open",
+                    "labels": [],
+                    "assignees": [],
+                    "user": {"login": "contributor"},
+                    "sub_issues_summary": {"total": 0},
+                },
+            ],
+        }
+        state.open_issues_read_at = 1_900_000_000
+
+        badges = server._nav_badges(state)
+        self.assertEqual(badges, {"needs-you": 2, "review-queue": 1, "operators": 2, "free": 1})
+        self.assertIs(server._nav_badges(state), badges)
+
+        for _, _, path in VIEWS:
+            with self.subTest(path=path):
+                _, body = helper._render_route(state, path)
+                self.assertIn(
+                    '>Needs you<span class="nav-badge" aria-hidden="true">2</span>'
+                    '<span class="visually-hidden"> (2 pending items)</span></a>',
+                    body,
+                )
+                self.assertIn(
+                    '>Review queue<span class="nav-badge" aria-hidden="true">1</span>'
+                    '<span class="visually-hidden"> (1 pending item)</span></a>',
+                    body,
+                )
+                self.assertIn(
+                    '>Operators<span class="nav-badge" aria-hidden="true">2</span>'
+                    '<span class="visually-hidden"> (2 pending items)</span></a>',
+                    body,
+                )
+                self.assertIn(
+                    '>Free to take<span class="nav-badge" aria-hidden="true">1</span>'
+                    '<span class="visually-hidden"> (1 pending item)</span></a>',
+                    body,
+                )
+                self.assertIn(
+                    '>More<span class="nav-badge" aria-hidden="true">4</span>'
+                    '<span class="visually-hidden"> (4 pending items)</span></button>',
+                    body,
+                )
+
+    def test_nav_badges_cache_hits_with_file_backed_backlog_source(self):
+        helper = SharedDegradedBannerTests()
+        state = helper._state({"_version": 11})
+        with tempfile.TemporaryDirectory() as tmpdir:
+            backlog_file = Path(tmpdir) / "backlog.json"
+            backlog_file.write_text('{"needs_operator": []}', encoding="utf-8")
+            with patch.dict(os.environ, {"LOOM_BACKLOG_SOURCE": str(backlog_file)}):
+                first = server._nav_badges(state)
+                second = server._nav_badges(state)
+        self.assertIs(first, second)
+        self.assertEqual(list(state._view_cache[1].keys()), [("nav_badges", 11, 0, 0)])
+
+    def test_free_badge_count_counts_free_bucket_entries_and_handles_empty(self):
+        helper = SharedDegradedBannerTests()
+        bare = helper._state({"_version": 1})
+        bare.open_issues = {}
+        self.assertEqual(server._free_badge_count(bare, {}), 0)
+
+        bare.open_issues = {
+            "example-owner/sample": [
+                {
+                    "number": 30,
+                    "title": "Unclaimed free issue",
+                    "state": "open",
+                    "labels": [],
+                    "assignees": [],
+                    "user": {"login": "contributor"},
+                    "sub_issues_summary": {"total": 0},
+                },
+                {
+                    "number": 31,
+                    "title": "Taken issue",
+                    "state": "open",
+                    "labels": [{"name": "claim:op-one"}],
+                    "assignees": [],
+                    "user": {"login": "contributor"},
+                    "sub_issues_summary": {"total": 0},
+                },
+            ],
+        }
+        self.assertEqual(server._free_badge_count(bare, {"tickets": {}, "issue_comments": []}), 1)
+
+    def test_nav_badges_exclude_markup_payloads_and_render_only_integer_counts(self):
+        helper = SharedDegradedBannerTests()
+        script_payload = "<script>alert(1)</script>"
+        img_payload = "<img src=x onerror=alert(1)>"
+        state = helper._state({
+            "_version": 21,
+            "operator_claims": {
+                "read_at": 1_900_000_000,
+                "every": 600,
+                "items": [{
+                    "repo": "example-owner/sample",
+                    "number": 41,
+                    "title": script_payload,
+                    "owners": [{"login": img_payload, "known": True}],
+                }],
+                "needs": [{
+                    "repo": "example-owner/sample",
+                    "number": 42,
+                    "title": img_payload,
+                    "waiting_on": [script_payload],
+                    "labels": [f"needs:{script_payload}"],
+                }],
+            },
+        })
+        backlog_json = (
+            '{"needs_operator": [{"repo": "example-owner/sample", "number": 43, '
+            '"title": "<script>alert(1)</script>", "labels": ["needs-operator"]}]}'
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            backlog_file = Path(tmpdir) / "backlog.json"
+            backlog_file.write_text(backlog_json, encoding="utf-8")
+            with patch.dict(os.environ, {"LOOM_BACKLOG_SOURCE": str(backlog_file)}):
+                badges = server._nav_badges(state)
+                _, body = helper._render_route(state, "/")
+        for key, value in badges.items():
+            self.assertIsInstance(value, int, f"badge {key} must be int")
+            self.assertNotIsInstance(value, bool, f"badge {key} must not be bool")
+            self.assertGreaterEqual(value, 0, f"badge {key} must be non-negative")
+        self.assertEqual(badges["needs-you"], 2)
+        self.assertEqual(badges["operators"], 2)
+        self.assertNotIn(script_payload, body)
+        self.assertNotIn(img_payload, body)
+        rendered_badges = re.findall(r'<span class="nav-badge" aria-hidden="true">([^<]*)</span>', body)
+        self.assertTrue(rendered_badges)
+        for text in rendered_badges:
+            self.assertRegex(text, r"^\d+$")
+
+    def test_nav_badges_ignores_malformed_claims_posted_and_control_char_source(self):
+        helper = SharedDegradedBannerTests()
+        state = helper._state({
+            "_version": 22,
+            "operator_claims": {
+                "items": [
+                    "<script>alert(1)</script>",
+                    42,
+                    None,
+                    {
+                        "repo": "example-owner/sample",
+                        "number": 51,
+                        "title": "Valid claim",
+                        "owners": [{"login": "op-one", "known": True}],
+                    },
+                ],
+                "needs": [
+                    "<img src=x onerror=alert(1)>",
+                    ["nested"],
+                    {
+                        "repo": "example-owner/sample",
+                        "number": 52,
+                        "title": "Valid need",
+                        "waiting_on": ["op-one"],
+                        "labels": ["needs:op-one"],
+                    },
+                ],
+            },
+        })
+        with patch.object(server.answers_view, "posted", return_value="malformed-posted"):
+            with patch.dict(os.environ, {"LOOM_BACKLOG_SOURCE": "bad\nbacklog.json"}):
+                self.assertIsNone(server._cached_backlog_raw(state))
+                badges = server._nav_badges(state)
+        self.assertEqual(badges, {"needs-you": 1, "review-queue": 0, "operators": 2, "free": 0})
+        for invalid_source in ("bad\rbacklog.json", "bad\x1bbacklog.json", "http://[invalid"):
+            with patch.dict(os.environ, {"LOOM_BACKLOG_SOURCE": invalid_source}):
+                self.assertIsNone(server._cached_backlog_raw(state))
+

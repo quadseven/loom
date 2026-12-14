@@ -466,7 +466,7 @@ def _floor(state):
         needs_html = '<p class="muted">not looked: %s</p>' % esc(str(context.get("needs_you_reason") or "needs-operator source unavailable"))
     parts.append(operators_view.floor_html(payload.get("operator_claims")))
     parts.append('<section class="card"><span class="label">Needs you</span>%s</section></aside></div>' % needs_html)
-    return page("Floor", "floor", "".join(parts), status="snapshot")
+    return page("Floor", "floor", "".join(parts), status="snapshot", badges=_nav_badges(state))
 
 
 def _short_ref(goal):
@@ -641,7 +641,7 @@ def _goals(state):
         "".join(cards) or ('<p class="empty-state">%s.</p>' % html.escape(missing)
                            if response.get("goal_context_error") else
                            '<p class="empty-state">No goals with ticket data.</p>'))
-    return page("Goals", "goals", body, status="snapshot")
+    return page("Goals", "goals", body, status="snapshot", badges=_nav_badges(state))
 
 
 class _RejectRedirects(HTTPRedirectHandler):
@@ -922,7 +922,7 @@ def _backlog_page(document, parsed, state):
     ranked.sort(key=lambda epic: (_score(epic) is None, -(_score(epic) or 0.0)))
     out = [_outside_section(_outside_any_epic(_all_tickets(state), all_epics, repo_filter)),
            _ranked_section(ranked, form), _empty_epics(empty), _render_inspectors(document)]
-    return page("Backlog", "backlog", "".join(out), status="Read only")
+    return page("Backlog", "backlog", "".join(out), status="Read only", badges=_nav_badges(state))
 
 
 def _ranked_section(ranked, form):
@@ -956,14 +956,90 @@ def _empty_epics(empty):
             html.escape(_repo_number(epic))) for epic in empty))
 
 
+def _cached_backlog_raw(state):
+    """In-memory backlog bytes only; never makes a network request for badges."""
+    source = os.environ.get("LOOM_BACKLOG_SOURCE", "").strip()
+    if not source or any(ord(ch) < 32 or ord(ch) == 127 for ch in source):
+        return None
+    try:
+        scheme = urlsplit(source).scheme
+    except ValueError:
+        return None
+    if scheme in ("http", "https"):
+        cached = getattr(state, "backlog_cached", None)
+        return cached(source) if callable(cached) else None
+    return _backlog_raw(state)
+
+
+def _dict_entries(value):
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [entry for entry in value if isinstance(entry, dict)]
+
+
+def _free_badge_count(state, payload):
+    open_issues = getattr(state, "open_issues", None)
+    if not isinstance(open_issues, dict) or not open_issues:
+        return 0
+    from bus import free as free_lib
+    from . import free_view
+    tickets = payload.get("tickets") if isinstance(payload.get("tickets"), dict) else {}
+    found = free_view.build(open_issues, tickets, "", payload.get("issue_comments") or [])
+    return sum(
+        1 for entries in found.values() for entry in entries
+        if entry.get("bucket") == free_lib.FREE
+    )
+
+
+def _compute_nav_badges(state, payload, posted):
+    raw = _cached_backlog_raw(state)
+    document = _backlog_document(raw or b"{}")
+    asks, claims, repos = _needs_sources(document, state)
+    asks = _dict_entries(asks)
+    needs = _dict_entries(claims.get("needs"))
+    items = _dict_entries(claims.get("items"))
+    posted_map = posted if isinstance(posted, dict) else {}
+    every = needs_you_view.entries(asks, needs, repos)
+    needs_you_view.mark_answers(every, claims, posted_map, repos)
+    pending_needs = [entry for entry in every if isinstance(entry, dict) and not entry.get("pending")]
+    groups = operators_view.person_groups(items, needs)
+    operators_count = sum(len(group["waiting"]) + len(group["claimed"]) for group in groups.values())
+    return {
+        "needs-you": max(0, int(len(pending_needs))),
+        "review-queue": max(0, int(len(review_queue.candidates(pending_needs)))),
+        "operators": max(0, int(operators_count)),
+        "free": max(0, int(_free_badge_count(state, payload))),
+    }
+
+
+def _nav_badges(state):
+    """Cached per-snapshot pending queue counts from in-memory state only."""
+    response = getattr(state, "response", None)
+    payload = response() if callable(response) else {}
+    if not isinstance(payload, dict):
+        payload = {}
+    version = payload.get("_version")
+    raw_posted = answers_view.posted(state)
+    posted = raw_posted if isinstance(raw_posted, dict) else {}
+    read_at = getattr(state, "open_issues_read_at", 0)
+    stamp = read_at if isinstance(read_at, (int, float)) and not isinstance(read_at, bool) else 0
+    key = ("nav_badges", version, len(posted), stamp)
+    return _cached_view(state, version, key, lambda: _compute_nav_badges(state, payload, posted))
+
+
 def _needs_sources(document, state):
     """(asks, claims, repos) the Needs-you page reads: needs-operator and
     needs:human asks from Hunt's document and the store, and the Operators
     pass's needs:<login> and answered items."""
-    asks = list(document.get("needs_operator") or []) + list(getattr(state, "operator_items", []))
+    raw_items = getattr(state, "operator_items", None)
+    items = list(raw_items) if isinstance(raw_items, (list, tuple)) else []
+    asks = list(document.get("needs_operator") or []) + items
     response = getattr(state, "response", None)
-    claims = (response() if callable(response) else {}).get("operator_claims") or {}
-    repos = list(getattr(state, "repos", None) or [])
+    payload = response() if callable(response) else {}
+    raw_claims = payload.get("operator_claims") if isinstance(payload, dict) else None
+    claims = raw_claims if isinstance(raw_claims, dict) else {}
+    raw_repos = getattr(state, "repos", None)
+    repos = list(raw_repos) if isinstance(raw_repos, (list, tuple)) else []
     return asks, claims, repos
 
 
@@ -1007,7 +1083,7 @@ def _needs_you(document, state, *, source_missing=False, who=""):
     out.append('<footer>needs:human counts by repo: %s</footer>' % html.escape(
         ", ".join("%s: %s" % (repo, count) for repo, count in counts.items()) or "none"))
     return page("Needs you", "needs-you", "".join(out),
-                status="Read only" if mode == "off" else "Answers on")
+                status="Read only" if mode == "off" else "Answers on", badges=_nav_badges(state))
 
 
 def _review_queue(state):
@@ -1036,7 +1112,8 @@ def _review_queue(state):
         content += ('<p role="status">%d asks are not classified yet. '
                     '<a href="/needs-you">Read their asks in Needs you</a>.</p>') % unknown
     content += review_queue.render(entries, details, mode)
-    return page("Review queue", "review-queue", content, status="Answers on" if mode != "off" else "Read only")
+    return page("Review queue", "review-queue", content,
+                status="Answers on" if mode != "off" else "Read only", badges=_nav_badges(state))
 
 
 def _needs_entry(state, repo, number):
@@ -1137,7 +1214,7 @@ def _ticket_page(state, parsed):
     body = tickets_table.render(rows, parse_qs(parsed.query), goal_titles=titles,
                                 entered=payload.get("state_entered") or {}, now=time.time(),
                                 ticket_href=_ticket_href, short_ref=_short_ref)
-    return page("Tickets", "tickets", body, status="snapshot")
+    return page("Tickets", "tickets", body, status="snapshot", badges=_nav_badges(state))
 
 
 def _tree(state):
@@ -1145,7 +1222,7 @@ def _tree(state):
     body = tree_view.render(_all_tickets(state), payload.get("goal_context") or {},
                             entered=payload.get("state_entered") or {}, now=time.time(),
                             ticket_href=_ticket_href, short_ref=_short_ref)
-    return page("Tree", "tree", body, status="snapshot")
+    return page("Tree", "tree", body, status="snapshot", badges=_nav_badges(state))
 
 
 def _tickets(state, parsed):
@@ -1443,6 +1520,32 @@ def _handler_for(state):
     return Handler
 
 
+def _dispatch_simple_get(handler, state, path):
+    simple = {
+        "/results": _dispatch_results,
+        "/usage": _dispatch_usage,
+        "/tiers": _dispatch_tiers,
+        "/roster": _dispatch_roster,
+        "/fleet": _dispatch_fleet,
+        "/chain": _dispatch_chain,
+    }
+    target = simple.get(path)
+    if target is not None:
+        target(handler, state)
+        return True
+    if path == "/workers":
+        handler.send_page(page("Workers and bots", "workers", workers_view.page_html(
+            getattr(state, "workers", None), time.time()), status="live", badges=_nav_badges(state)))
+        return True
+    if path == "/review-queue":
+        handler.send_page(_review_queue(state))
+        return True
+    if path == "/operators":
+        handler.send_page(operators_view.page_html(state.response(), time.time(), badges=_nav_badges(state)))
+        return True
+    return False
+
+
 def _dispatch_get(handler, state):
     parsed = urlsplit(handler.path)
     path = parsed.path
@@ -1456,33 +1559,16 @@ def _dispatch_get(handler, state):
         return _dispatch_static(handler, path)
     if path in ("/improving", "/lanes"):
         return _send_dashboard_view(handler, state, path)
-    if path == "/results":
-        return _dispatch_results(handler, state)
     if path == "/free":
         return _dispatch_free(handler, state, parsed)
-    if path == "/usage":
-        return _dispatch_usage(handler, state)
-    if path == "/tiers":
-        return _dispatch_tiers(handler, state)
     if path in ("/brain", "/brains", "/hot-spots"):
         return _dispatch_brain_hot_spots(handler, state, path)
-    if path == "/roster":
-        return _dispatch_roster(handler, state)
-    if path == "/fleet":
-        return _dispatch_fleet(handler, state)
-    if path == "/workers":
-        return handler.send_page(page("Workers and bots", "workers", workers_view.page_html(
-            getattr(state, "workers", None), time.time()), status="live"))
-    if path == "/chain":
-        return _dispatch_chain(handler, state)
     if path in ("/", "/goals", "/tickets", "/tree"):
         return _dispatch_view(handler, state, path, parsed)
     if re.fullmatch(r"/t/[^/]+/[^/]+/[0-9]+", path):
         return _dispatch_ticket_page(handler, state, path, parsed)
-    if path == "/review-queue":
-        return handler.send_page(_review_queue(state))
-    if path == "/operators":
-        return handler.send_page(operators_view.page_html(state.response(), time.time()))
+    if _dispatch_simple_get(handler, state, path):
+        return None
     return _dispatch_basic(handler, state, path)
 
 
@@ -1537,7 +1623,11 @@ def _dispatch_backlog(handler, state, path, parsed):
         return handler.send_bytes(503, b"backlog source unavailable", "text/plain; charset=utf-8") if raw is None else handler.send_bytes(200, raw, "application/json")
     if path == "/backlog":
         if raw is None:
-            return handler.send_page(page("Backlog", "backlog", "<p>Backlog source unavailable.</p>", status="Unavailable"), 503)
+            return handler.send_page(
+                page("Backlog", "backlog", "<p>Backlog source unavailable.</p>", status="Unavailable",
+                     badges=_nav_badges(state)),
+                503,
+            )
         version = state.response().get("_version")
         key = ("backlog", id(raw), parsed.query, int(time.monotonic() // 60))
         return handler.send_page(_cached_view(state, version, key,
@@ -1625,7 +1715,8 @@ def _dispatch_ticket_page(handler, state, path, parsed):
     body = ticket_view.render(record, runs, run, (full or {}).get("events", []),
                               detail=_ticket_detail_data(state, repo, number),
                               transcript_available=store is not None)
-    return handler.send_page(page("Ticket %s#%d" % (repo, number), "tickets", body, status="Live"))
+    return handler.send_page(page("Ticket %s#%d" % (repo, number), "tickets", body, status="Live",
+                                  badges=_nav_badges(state)))
 
 
 def _ticket_detail_data(state, repo, number):
@@ -1709,7 +1800,7 @@ def _dispatch_usage(handler, state):
     data = usage_store.build(rows, now, prs=payload.get("pull_requests") or [], models=models,
                              lane_rows=_merge_lane_rows(payload.get("lanes", [])))
     return handler.send_page(page("Usage", "usage", usage_store.render(data),
-                                  status="stale" if payload.get("stale") else "live"))
+                                  status="stale" if payload.get("stale") else "live", badges=_nav_badges(state)))
 
 
 def _tiers_usage(state, now):
@@ -1759,7 +1850,7 @@ def _dispatch_tiers(handler, state):
     listed = store.snapshot(now.timestamp()) if store is not None else None
     body = tiers.render(tiers.build(sources, now, bench=listed))
     return handler.send_page(page("Tiers and allowances", "tiers", body,
-                                  status="stale" if payload.get("stale") else "live"))
+                                  status="stale" if payload.get("stale") else "live", badges=_nav_badges(state)))
 
 
 def _dispatch_brain_hot_spots(handler, state, path):
@@ -1792,7 +1883,8 @@ def _dispatch_brain_hot_spots(handler, state, path):
             bot = os.environ.get("LOOM_REVIEW_BOT", "").strip() or hot_spots.DEFAULT_REVIEW_BOT
             data = hot_spots.build_hot_spots(payload, waits_error, datetime.now(timezone.utc), bot)
             body, title, active = hot_spots.render_hot_spots(data), "Hot spots", "hot-spots"
-        return page(title, active, body, status="stale" if payload.get("stale") else "live")
+        return page(title, active, body, status="stale" if payload.get("stale") else "live",
+                    badges=_nav_badges(state))
 
     return handler.send_page(_cached_view(state, version, key, render))
 
@@ -1809,7 +1901,7 @@ def _dispatch_roster(handler, state):
         data = roster.build_roster(payload.get("improving", {}).get("journals", []),
                                    payload.get("workhorse"), datetime.now(timezone.utc))
         return page("Roster", "roster", roster.render_roster(data),
-                    status="stale" if payload.get("stale") else "live")
+                    status="stale" if payload.get("stale") else "live", badges=_nav_badges(state))
 
     return handler.send_page(_cached_view(state, version, key, render))
 
@@ -1826,7 +1918,7 @@ def _dispatch_fleet(handler, state):
         lane_rows = _merge_lane_rows(payload.get("lanes") or [])
         data = fleet.build_fleet(payload, lane_rows, chain_seen, datetime.now(timezone.utc))
         return page("Fleet timeline", "fleet", fleet.render_fleet(data),
-                    status="stale" if payload.get("stale") else "live")
+                    status="stale" if payload.get("stale") else "live", badges=_nav_badges(state))
 
     return handler.send_page(_cached_view(state, version, key, render))
 
@@ -1838,7 +1930,7 @@ def _dispatch_chain(handler, state):
     lane_rows = _merge_lane_rows(payload.get("lanes") or [])
     data = chain_view.build_chain(payload, getattr(state, "chain", None), time.time(), lane_rows=lane_rows)
     return handler.send_page(page("Command chain", "chain", chain_view.render_chain(data),
-                                  status="stale" if payload.get("stale") else "live"))
+                                  status="stale" if payload.get("stale") else "live", badges=_nav_badges(state)))
 
 
 def _dispatch_results(handler, state):
@@ -1849,7 +1941,8 @@ def _dispatch_results(handler, state):
 
     def render():
         body = results.render_results(results.build_results(payload, datetime.now(timezone.utc)))
-        return page("Results", "results", body, status="stale" if payload.get("stale") else "live")
+        return page("Results", "results", body, status="stale" if payload.get("stale") else "live",
+                    badges=_nav_badges(state))
 
     return handler.send_page(_cached_view(state, version, key, render))
 
@@ -1867,7 +1960,7 @@ def _dispatch_free(handler, state, parsed):
                                 operator, payload.get("issue_comments") or [])
         stamp = datetime.fromtimestamp(read_at, timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if read_at else None
         body = free_view.render(found, operator, stamp, getattr(state, "open_issues_error", ""))
-        return page("Free to take", "free", body, status="Read only")
+        return page("Free to take", "free", body, status="Read only", badges=_nav_badges(state))
 
     return handler.send_page(_cached_view(state, version, key, render))
 
@@ -1897,7 +1990,7 @@ def _send_dashboard_view(handler, state, path):
         else:
             body = views.render_lanes(_lane_view_data(payload, tickets, state=state))
             title, active = "Lanes and models", "lanes"
-        return page(title, active, body, status=status)
+        return page(title, active, body, status=status, badges=_nav_badges(state))
 
     return handler.send_page(_cached_view(state, version, key, render))
 
