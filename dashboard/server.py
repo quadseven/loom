@@ -959,12 +959,22 @@ def _empty_epics(empty):
 def _cached_backlog_raw(state):
     """In-memory backlog bytes only; never makes a network request for badges."""
     source = os.environ.get("LOOM_BACKLOG_SOURCE", "").strip()
-    if not source:
+    if not source or any(ord(ch) < 32 or ord(ch) == 127 for ch in source):
         return None
-    if urlsplit(source).scheme in ("http", "https"):
+    try:
+        scheme = urlsplit(source).scheme
+    except ValueError:
+        return None
+    if scheme in ("http", "https"):
         cached = getattr(state, "backlog_cached", None)
         return cached(source) if callable(cached) else None
     return _backlog_raw(state)
+
+
+def _dict_entries(value):
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [entry for entry in value if isinstance(entry, dict)]
 
 
 def _free_badge_count(state, payload):
@@ -985,18 +995,20 @@ def _compute_nav_badges(state, payload, posted):
     raw = _cached_backlog_raw(state)
     document = _backlog_document(raw or b"{}")
     asks, claims, repos = _needs_sources(document, state)
-    needs = claims.get("needs") if isinstance(claims.get("needs"), (list, tuple)) else []
-    items = claims.get("items") if isinstance(claims.get("items"), (list, tuple)) else []
+    asks = _dict_entries(asks)
+    needs = _dict_entries(claims.get("needs"))
+    items = _dict_entries(claims.get("items"))
+    posted_map = posted if isinstance(posted, dict) else {}
     every = needs_you_view.entries(asks, needs, repos)
-    needs_you_view.mark_answers(every, claims, posted, repos)
-    pending_needs = [entry for entry in every if not entry.get("pending")]
+    needs_you_view.mark_answers(every, claims, posted_map, repos)
+    pending_needs = [entry for entry in every if isinstance(entry, dict) and not entry.get("pending")]
     groups = operators_view.person_groups(items, needs)
     operators_count = sum(len(group["waiting"]) + len(group["claimed"]) for group in groups.values())
     return {
-        "needs-you": len(pending_needs),
-        "review-queue": len(review_queue.candidates(pending_needs)),
-        "operators": operators_count,
-        "free": _free_badge_count(state, payload),
+        "needs-you": max(0, int(len(pending_needs))),
+        "review-queue": max(0, int(len(review_queue.candidates(pending_needs)))),
+        "operators": max(0, int(operators_count)),
+        "free": max(0, int(_free_badge_count(state, payload))),
     }
 
 
@@ -1007,7 +1019,8 @@ def _nav_badges(state):
     if not isinstance(payload, dict):
         payload = {}
     version = payload.get("_version")
-    posted = answers_view.posted(state)
+    raw_posted = answers_view.posted(state)
+    posted = raw_posted if isinstance(raw_posted, dict) else {}
     read_at = getattr(state, "open_issues_read_at", 0)
     stamp = read_at if isinstance(read_at, (int, float)) and not isinstance(read_at, bool) else 0
     key = ("nav_badges", version, len(posted), stamp)

@@ -631,3 +631,89 @@ class SidebarNavigationAndBadgeTests(unittest.TestCase):
             ],
         }
         self.assertEqual(server._free_badge_count(bare, {"tickets": {}, "issue_comments": []}), 1)
+
+    def test_nav_badges_exclude_markup_payloads_and_render_only_integer_counts(self):
+        helper = SharedDegradedBannerTests()
+        script_payload = "<script>alert(1)</script>"
+        img_payload = "<img src=x onerror=alert(1)>"
+        state = helper._state({
+            "_version": 21,
+            "operator_claims": {
+                "read_at": 1_900_000_000,
+                "every": 600,
+                "items": [{
+                    "repo": "example-owner/sample",
+                    "number": 41,
+                    "title": script_payload,
+                    "owners": [{"login": img_payload, "known": True}],
+                }],
+                "needs": [{
+                    "repo": "example-owner/sample",
+                    "number": 42,
+                    "title": img_payload,
+                    "waiting_on": [script_payload],
+                    "labels": [f"needs:{script_payload}"],
+                }],
+            },
+        })
+        backlog_json = (
+            '{"needs_operator": [{"repo": "example-owner/sample", "number": 43, '
+            '"title": "<script>alert(1)</script>", "labels": ["needs-operator"]}]}'
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            backlog_file = Path(tmpdir) / "backlog.json"
+            backlog_file.write_text(backlog_json, encoding="utf-8")
+            with patch.dict(os.environ, {"LOOM_BACKLOG_SOURCE": str(backlog_file)}):
+                badges = server._nav_badges(state)
+                _, body = helper._render_route(state, "/")
+        for key, value in badges.items():
+            self.assertIsInstance(value, int, f"badge {key} must be int")
+            self.assertNotIsInstance(value, bool, f"badge {key} must not be bool")
+            self.assertGreaterEqual(value, 0, f"badge {key} must be non-negative")
+        self.assertEqual(badges["needs-you"], 2)
+        self.assertEqual(badges["operators"], 2)
+        self.assertNotIn(script_payload, body)
+        self.assertNotIn(img_payload, body)
+        rendered_badges = re.findall(r'<span class="nav-badge" aria-hidden="true">([^<]*)</span>', body)
+        self.assertTrue(rendered_badges)
+        for text in rendered_badges:
+            self.assertRegex(text, r"^\d+$")
+
+    def test_nav_badges_ignores_malformed_claims_posted_and_control_char_source(self):
+        helper = SharedDegradedBannerTests()
+        state = helper._state({
+            "_version": 22,
+            "operator_claims": {
+                "items": [
+                    "<script>alert(1)</script>",
+                    42,
+                    None,
+                    {
+                        "repo": "example-owner/sample",
+                        "number": 51,
+                        "title": "Valid claim",
+                        "owners": [{"login": "op-one", "known": True}],
+                    },
+                ],
+                "needs": [
+                    "<img src=x onerror=alert(1)>",
+                    ["nested"],
+                    {
+                        "repo": "example-owner/sample",
+                        "number": 52,
+                        "title": "Valid need",
+                        "waiting_on": ["op-one"],
+                        "labels": ["needs:op-one"],
+                    },
+                ],
+            },
+        })
+        with patch.object(server.answers_view, "posted", return_value="malformed-posted"):
+            with patch.dict(os.environ, {"LOOM_BACKLOG_SOURCE": "bad\nbacklog.json"}):
+                self.assertIsNone(server._cached_backlog_raw(state))
+                badges = server._nav_badges(state)
+        self.assertEqual(badges, {"needs-you": 1, "review-queue": 0, "operators": 2, "free": 0})
+        for invalid_source in ("bad\rbacklog.json", "bad\x1bbacklog.json", "http://[invalid"):
+            with patch.dict(os.environ, {"LOOM_BACKLOG_SOURCE": invalid_source}):
+                self.assertIsNone(server._cached_backlog_raw(state))
+
