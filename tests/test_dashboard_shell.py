@@ -281,3 +281,128 @@ class KeyboardAccessibilityTests(unittest.TestCase):
         seg_top = re.search(r"scroll-padding-top:\s*(\d+)px", rules["html:has(.ticket-segments)"])
         self.assertIsNotNone(seg_top)
         self.assertGreaterEqual(int(seg_top.group(1)), 120)
+
+
+class SharedDegradedBannerTests(unittest.TestCase):
+    def _state(self, payload_overrides):
+        base = {
+            "tickets": {"example-owner/sample": []},
+            "errors": {},
+            "repeated_failures": [],
+            "stale": False,
+            "auth": "none",
+            "ticket_refreshed_at": 1_900_000_000,
+            "next_refresh_at": 1_900_003_600,
+            "stale_reason": "",
+            "improving": {"journals": [], "metrics_comments": []},
+            "improving_built": None,
+            "lanes": [],
+            "pull_requests": [],
+            "footer_models": {},
+            "footer_runs": {},
+            "newest_lane_models": {},
+            "scoreboard": {},
+            "fix_round_refs": {},
+            "all_tickets": [],
+            "models_resolved": True,
+            "_version": 1,
+            "latest_runs": {},
+            "state_entered": {},
+            "wait_rows": [],
+            "wait_cause_rows": [],
+            "wait_bottleneck": None,
+            "floor_context": {},
+            "goal_context": {},
+            "goal_context_error": "",
+            "operator_items": [],
+            "dashboard_errors": [],
+            "brain_step": None,
+            "brain_step_error": "",
+            "issue_comments": [],
+            "review_comments": [],
+            "hot_spots_error": "",
+            "source_read_at": {},
+            "sources_carried": [],
+            "operator_claims": {},
+            "usage": [],
+        }
+        base.update(payload_overrides)
+
+        class State:
+            repos = ["example-owner/sample"]
+            data = base["tickets"]
+            errors = base["errors"]
+            stale = base["stale"]
+            ready = True
+            operator_items = []
+            human_counts = {}
+            operator_error = ""
+            waits = {}
+            waits_error = ""
+            open_issues = {}
+            open_issues_error = ""
+            open_issues_read_at = 0
+            _station_state_bg = True
+
+            def response(self):
+                return dict(base)
+
+        return State()
+
+    def _render_route(self, state, path):
+        sent = {}
+        handler_cls = server._handler_for(state)
+        handler = handler_cls.__new__(handler_cls)
+        handler.path = path
+        handler.headers = {}
+        handler.send_bytes = lambda code, body, content_type, extra_headers=None: sent.update(
+            code=code, body=body.decode("utf-8"), content_type=content_type
+        )
+        server._dispatch_get(handler, state)
+        return sent["code"], sent["body"]
+
+    def test_all_21_views_render_shared_banner_on_per_repo_error(self):
+        state = self._state({
+            "stale": True,
+            "errors": {"example-owner/broken": "502 bad gateway"},
+            "stale_reason": "GitHub could not refresh ticket data",
+        })
+        main_open = '<main class="page-content" id="main-content" tabindex="-1">'
+        self.assertEqual(len(VIEWS), 21)
+        for _, _, path in VIEWS:
+            with self.subTest(path=path):
+                _, body = self._render_route(state, path)
+                self.assertIn(main_open + '<p class="stale-note">', body)
+                self.assertIn("example-owner/broken (502 bad gateway)", body)
+                self.assertIn("refreshes at", body)
+
+    def test_all_21_views_render_escaped_dashboard_errors_without_duplicate_footer(self):
+        state = self._state({
+            "stale": False,
+            "dashboard_errors": ["repeated failure invariants: <script>alert(1)</script>"],
+        })
+        main_open = '<main class="page-content" id="main-content" tabindex="-1">'
+        for _, _, path in VIEWS:
+            with self.subTest(path=path):
+                _, body = self._render_route(state, path)
+                self.assertIn(main_open + '<p class="stale-note">', body)
+                self.assertIn("repeated failure invariants: &lt;script&gt;alert(1)&lt;/script&gt;", body)
+                self.assertNotIn("<script>alert(1)</script>", body)
+                if path in ("/improving", "/lanes"):
+                    self.assertNotIn("Some dashboard sources could not be read:", body)
+
+    def test_all_21_views_render_carried_sources_with_read_timestamps(self):
+        # 2030-01-31 10:05 UTC
+        stamp = 1_896_084_300
+        state = self._state({
+            "stale": True,
+            "stale_reason": "GitHub's request budget ran low",
+            "sources_carried": ["pull_requests", "comments"],
+            "source_read_at": {"pull_requests": stamp, "comments": stamp},
+        })
+        main_open = '<main class="page-content" id="main-content" tabindex="-1">'
+        for _, _, path in VIEWS:
+            with self.subTest(path=path):
+                _, body = self._render_route(state, path)
+                self.assertIn(main_open + '<p class="stale-note">', body)
+                self.assertIn("Carried forward: pull requests (last read 10:05 UTC), issue comments (last read 10:05 UTC).", body)

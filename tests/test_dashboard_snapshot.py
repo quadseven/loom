@@ -530,6 +530,34 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(titles, {})
         self.assertEqual(parents, {})
 
+    def test_one_repo_error_marks_snapshot_stale_above_budget_floor(self):
+        with patch.dict(os.environ, {}, clear=True):
+            store = TicketStore(REPOS, gh=SlowGitHub(failing=REPOS[1]), budget_floor=500)
+            store._waits_refreshed_at = float("inf")
+            store._last_remaining = 4000
+            store.refresh()
+            payload = store.response()
+        self.assertFalse(store._below_floor())
+        self.assertTrue(store.stale)
+        self.assertTrue(payload["stale"])
+        self.assertEqual(payload["errors"], {REPOS[1]: "ticket read failed"})
+        self.assertEqual(payload["stale_reason"], "GitHub could not refresh ticket data")
+
+    def test_repeated_failures_error_survives_read_dashboard(self):
+        gh = HomeGitHub()
+        with patch.dict(os.environ, {"LOOM_STATUS_REPO": REPOS[0]}, clear=True):
+            store = TicketStore(REPOS, gh=gh, budget_floor=500)
+            store._waits_refreshed_at = float("inf")
+            with patch.object(store, "_read_repeated_failures",
+                              side_effect=GitHubError("invariant read failed")):
+                store.refresh()
+            payload = store.response()
+        self.assertTrue(
+            any("repeated failure invariants: invariant read failed" in item
+                for item in payload["dashboard_errors"]),
+            payload["dashboard_errors"],
+        )
+
 
 class Overlap:
     """Synchronizes concurrent requests and records peak concurrency."""

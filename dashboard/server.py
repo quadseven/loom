@@ -34,7 +34,7 @@ from bus.naming import strip_kind
 from bus.transcripts import BODY_MAX as TRANSCRIPT_BODY_MAX, COVERAGE_PATH
 
 from .github import TicketStore
-from .shell import page
+from .shell import inject_banner, page
 from . import transcripts as transcript_store
 from . import usage as usage_store
 from . import brain_memory
@@ -126,21 +126,90 @@ def _next_refresh_text(next_refresh):
     return "at " + clock
 
 
+_CARRIED_LABELS = {
+    "improving": "improving",
+    "lanes": "lanes",
+    "pull_requests": "pull requests",
+    "brain_step": "brain step",
+    "comments": "issue comments",
+}
+
+
+def _is_degraded(state, payload):
+    """True when the snapshot is stale or has partial source errors or carried sources."""
+    if getattr(state, "stale", False) or payload.get("stale"):
+        return True
+    return bool(payload.get("errors") or payload.get("dashboard_errors") or payload.get("sources_carried"))
+
+
+def _ticket_errors_text(payload):
+    errors = payload.get("errors")
+    if not isinstance(errors, dict) or not errors:
+        return ""
+    items = ["%s (%s)" % (repo, reason) for repo, reason in errors.items()]
+    return "Failed repos: %s." % html.escape("; ".join(items))
+
+
+def _dashboard_errors_text(payload):
+    raw = payload.get("dashboard_errors") or []
+    seen = []
+    for item in raw:
+        text = str(item).strip()
+        if text and text not in seen:
+            seen.append(text)
+    if not seen:
+        return ""
+    return "Source errors: %s." % html.escape("; ".join(seen))
+
+
+def _carried_sources_text(payload):
+    carried = payload.get("sources_carried") or []
+    if not carried:
+        return ""
+    read_at = payload.get("source_read_at")
+    stamps = read_at if isinstance(read_at, dict) else {}
+    parts = []
+    for source in carried:
+        label = _CARRIED_LABELS.get(source, str(source).replace("_", " "))
+        stamp = stamps.get(source)
+        if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+            clock = datetime.fromtimestamp(stamp, timezone.utc).strftime("%H:%M UTC")
+            parts.append("%s (last read %s)" % (label, clock))
+        else:
+            parts.append(label)
+    return "Carried forward: %s." % html.escape(", ".join(parts))
+
+
 def _stale_notice(payload, now=None):
-    refreshed = payload.get("ticket_refreshed_at")
-    age = ("is %d minutes old" % max(0, int(((time.time() if now is None else now) - refreshed) // 60))
-           if refreshed else "has not been read yet")
-    reason = html.escape(payload.get("stale_reason") or "GitHub could not refresh ticket data", quote=False)
+    errors_text = _ticket_errors_text(payload)
+    dashboard_text = _dashboard_errors_text(payload)
+    carried_text = _carried_sources_text(payload)
     # next_refresh_at is a numeric epoch timestamp formatted as HH:MM ET and
     # HTML-escaped for the page banner; it is never written to GITHUB_ENV.
-    when = _next_refresh_text(payload.get("next_refresh_at"))
-    return ('<p class="stale-note">Ticket data %s: %s; it refreshes %s.</p>'
-            % (age, reason, html.escape(when)))
+    when = html.escape(_next_refresh_text(payload.get("next_refresh_at")))
+    has_ticket_stale = (bool(payload.get("stale")) or bool(errors_text)
+                        or (not dashboard_text and not carried_text))
+    parts = []
+    if has_ticket_stale:
+        refreshed = payload.get("ticket_refreshed_at")
+        age = ("is %d minutes old" % max(0, int(((time.time() if now is None else now) - refreshed) // 60))
+               if refreshed else "has not been read yet")
+        reason = html.escape(payload.get("stale_reason") or "GitHub could not refresh ticket data", quote=False)
+        parts.append("Ticket data %s: %s; it refreshes %s." % (age, reason, when))
+    if errors_text:
+        parts.append(errors_text)
+    if dashboard_text:
+        parts.append(dashboard_text)
+    if carried_text:
+        parts.append(carried_text)
+    if not has_ticket_stale:
+        parts.append("Next refresh %s." % when)
+    return '<p class="stale-note">%s</p>' % " ".join(parts)
 
 
 def _inject_stale_notice(document, notice):
     """Insert the stale-state banner right after the opening <main ...> tag."""
-    return re.sub(r"<main\b[^>]*>", lambda match: match.group(0) + notice, document, count=1)
+    return inject_banner(document, notice)
 
 
 def _attempt_flag(attempt):
@@ -942,7 +1011,8 @@ def _needs_you(document, state, *, source_missing=False, who=""):
 
 
 def _review_queue(state):
-    document = _backlog_document(_backlog_raw(state) or b"{}")
+    raw = _backlog_raw(state)
+    document = _backlog_document(raw or b"{}")
     asks, claims, repos = _needs_sources(document, state)
     mode = answers_view.mode(state)
     entries, _ = needs_you_view.render(asks, claims, "", repos, answers_view.posted(state), mode)
@@ -957,6 +1027,8 @@ def _review_queue(state):
             details["%s#%d" % (entry["repo"], entry["number"])] = reader.get(entry)
     content = ('<p class="page-lede">Review held changes, read their evidence, and choose the next step. '
                'Approval still runs every merge check.</p>' + _answer_bar(mode))
+    if raw is None:
+        content += '<p class="card" role="status">Backlog source unavailable: Hunt\'s items are not shown.</p>'
     if below_floor:
         content += '<p role="status">GitHub reads are waiting for the request budget to recover.</p>'
     unknown = sum(1 for result in details.values() if result.get("errors") and "review_ask" not in result)
@@ -1298,6 +1370,16 @@ def _is_compressible(content_type: str) -> bool:
     return any(content_type.startswith(prefix) for prefix in _COMPRESSIBLE_TYPES)
 
 
+def _finalize_page(state, body):
+    """Wrap fragment HTML if needed and inject the shared degraded-source banner."""
+    document = body if body.lstrip().lower().startswith("<!doctype html>") else (
+        "<!doctype html><meta charset=utf-8><title>Loom</title>" + body)
+    payload = state.response() if hasattr(state, "response") else {}
+    if _is_degraded(state, payload):
+        return _inject_stale_notice(document, _stale_notice(payload))
+    return document
+
+
 def _handler_for(state):
     """Keep GET dispatch small; route groups are handled by module helpers."""
     class Handler(BaseHTTPRequestHandler):
@@ -1333,12 +1415,7 @@ def _handler_for(state):
             self.send_bytes(code, body, "application/json; charset=utf-8")
 
         def send_page(self, body, code=200):
-            document = body if body.lstrip().lower().startswith("<!doctype html>") else (
-                "<!doctype html><meta charset=utf-8><title>Loom</title>" + body)
-            if state.stale:
-                payload = state.response()
-                notice = _stale_notice(payload)
-                document = _inject_stale_notice(document, notice)
+            document = _finalize_page(state, body)
             self.send_bytes(code, document.encode("utf-8"), "text/html; charset=utf-8")
 
         def send_text(self, code, value):
@@ -1546,7 +1623,8 @@ def _dispatch_ticket_page(handler, state, path, parsed):
     run = next((item for item in runs if str(item["id"]) == selected or str(item["attempt"]) == selected), runs[-1] if runs else None)
     full = store.get(run["id"]) if store and run else None
     body = ticket_view.render(record, runs, run, (full or {}).get("events", []),
-                              detail=_ticket_detail_data(state, repo, number))
+                              detail=_ticket_detail_data(state, repo, number),
+                              transcript_available=store is not None)
     return handler.send_page(page("Ticket %s#%d" % (repo, number), "tickets", body, status="Live"))
 
 
@@ -1819,8 +1897,6 @@ def _send_dashboard_view(handler, state, path):
         else:
             body = views.render_lanes(_lane_view_data(payload, tickets, state=state))
             title, active = "Lanes and models", "lanes"
-        if payload.get("dashboard_errors"):
-            body += '<p class="empty-state">Some dashboard sources could not be read: %s</p>' % html.escape("; ".join(payload["dashboard_errors"]))
         return page(title, active, body, status=status)
 
     return handler.send_page(_cached_view(state, version, key, render))

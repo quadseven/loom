@@ -529,7 +529,7 @@ def _status_row(selected, status, live: bool, waiting: bool) -> str:
 
 
 def _transcript_pane(runs, selected, events, review_threads, running, status=None, waiting=False,
-                     live_run=None):
+                     live_run=None, transcript_available=True):
     parts = ['<section class="ticket-pane transcript-pane" data-pane="transcript">']
     if len(runs) > 1:
         parts.append('<div class="attempts">%s</div>' % "".join(_chip(run, selected) for run in runs))
@@ -538,7 +538,9 @@ def _transcript_pane(runs, selected, events, review_threads, running, status=Non
     live = _is_live(running, status)
     parts.append('<div class="run-events" data-attempt="%s" data-running="%s">' % (
         _esc((selected or {}).get("attempt") or ""), "true" if live else "false"))
-    if selected is None and not live_run:
+    if not transcript_available:
+        parts.append('<p class="empty-state">Transcript storage is not configured: run transcripts are unavailable.</p>')
+    elif selected is None and not live_run:
         parts.append('<p class="empty-state">No transcript yet: no attempt has finished and been stored for this ticket.</p>')
     elif not events:
         parts.append('<p class="empty-state">Transcript missing: no events were stored for this attempt.</p>')
@@ -636,7 +638,8 @@ def _detail_status(detail) -> Optional[Dict[str, str]]:
     return attempt_status(detail.get("comments") or [])
 
 
-def render(record, runs, selected, events, pull_requests=(), review_threads=(), detail=None):
+def render(record, runs, selected, events, pull_requests=(), review_threads=(), detail=None,
+           transcript_available=True):
     """The Ticket page body. `selected` is the chosen run (a run dict, or its
     id or attempt number); `detail` is what ticket_data read from GitHub."""
     if not isinstance(selected, dict):
@@ -657,7 +660,8 @@ def render(record, runs, selected, events, pull_requests=(), review_threads=(), 
     # claim: it says what it waits for too. A claimed, unfinished run shows the
     # lane, model, claim time and current step instead of "No run yet".
     parts.append(_transcript_pane(runs, selected, events, threads if last else [], running, status,
-                                  record.get("state") == "briefed", live_run))
+                                  record.get("state") == "briefed", live_run,
+                                  transcript_available=transcript_available))
     parts.append(_pr_pane(record, runs, detail))
     parts.append('</div>')
     return ''.join(parts)
