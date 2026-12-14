@@ -46,13 +46,33 @@ class OpencodePortTest(unittest.TestCase):
 
     @unittest.skipUnless(sandbox_caps.LOCALHOST, sandbox_caps.NO_LOCALHOST)
     def test_the_picker_prints_a_free_port_in_the_dynamic_range(self):
-        result = self.bash("free_loopback_port")
+        with socket.socket() as held:
+            for held_port in range(65535, 49151, -1):
+                try:
+                    held.bind(("127.0.0.1", held_port))
+                    break
+                except OSError:
+                    continue
+            pin = self.tmp / "pin"
+            pin.mkdir()
+            (pin / "sitecustomize.py").write_text(
+                "import secrets\n"
+                "_real = secrets.randbelow\n"
+                "_first = True\n"
+                "def _randbelow(n):\n"
+                "    global _first\n"
+                "    if _first:\n"
+                "        _first = False\n"
+                "        return %d\n"
+                "    return _real(n)\n"
+                "secrets.randbelow = _randbelow\n" % (held_port - 49152)
+            )
+            result = self.bash("free_loopback_port", PYTHONPATH=str(pin))
         self.assertEqual(result.returncode, 0, result.stderr)
         port = int(result.stdout)
         self.assertGreaterEqual(port, 49152)
         self.assertLessEqual(port, 65535)
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", port))
+        self.assertNotEqual(port, held_port)
 
     def test_a_failed_picker_names_the_fault(self):
         self.tool("python3", "echo 'boom: no socket module' >&2; exit 1\n")
