@@ -1,7 +1,7 @@
 """The org chart page (/org): the operator, the mastermind, every lead conf,
 every live worker and every engine from the home page's snapshot.
 
-Reads only from the snapshot the dashboard already holds — no new external
+Reads only from the snapshot the dashboard already holds - no new external
 reads. Each idle or blocked node shows one reason from the fixed set
 (paced, Spark budget full, waiting on the operator, waiting on review,
 nothing ready, down) with the specific account, ticket or PR named. A worker

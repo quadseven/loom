@@ -255,7 +255,7 @@ class TestBuildNodes(unittest.TestCase):
         self.assertTrue(worker.get("stuck"))
 
     def test_no_external_reads(self):
-        """All data comes from the snapshot payload — no GitHub reads."""
+        """All data comes from the snapshot payload - no GitHub reads."""
         with mock.patch.dict(os.environ, {"LOOM_BRIEF_AUTHORS": "alice"}):
             payload = _payload(lanes=[{"lane": "lane-a", "lead": {"login": "bob"}}])
             state = _make_state()
