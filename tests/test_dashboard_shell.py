@@ -371,7 +371,7 @@ class SharedDegradedBannerTests(unittest.TestCase):
             "stale_reason": "GitHub could not refresh ticket data",
         })
         main_open = '<main class="page-content" id="main-content" tabindex="-1">'
-        self.assertEqual(len(VIEWS), 21)
+        self.assertEqual(len(VIEWS), 22)
         for _, _, path in VIEWS:
             with self.subTest(path=path):
                 _, body = self._render_route(state, path)
@@ -421,7 +421,7 @@ class SidebarNavigationAndBadgeTests(unittest.TestCase):
         desktop = re.search(r'<aside class="desktop-nav".*?</aside>', html, re.S).group(0)
         desktop_hrefs = re.findall(r'href="(/[^"]*)"', desktop.split("<nav>", 1)[1].split("</nav>", 1)[0])
         self.assertEqual(desktop_hrefs[:4], ["/needs-you", "/review-queue", "/operators", "/free"])
-        self.assertEqual(len(desktop_hrefs), 21)
+        self.assertEqual(len(desktop_hrefs), 22)
         for label in ("Action", "Work", "Station", "Capacity"):
             self.assertIn(f'role="group" aria-label="{label}"', desktop)
 

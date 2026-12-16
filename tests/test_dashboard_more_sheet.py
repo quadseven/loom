@@ -343,7 +343,7 @@ class MoreSheetFocusTrapTests(unittest.TestCase):
         self.assertIn('data-more-open', html)
         self.assertIn('data-more-close', html)
         expected_more_links = len(VIEWS) - len(MOBILE_TABS)
-        self.assertEqual(expected_more_links, 17)
+        self.assertEqual(expected_more_links, 18)
 
     def test_loom_js_contains_focus_trap_and_inert_helpers(self):
         script = LOOM_JS.read_text(encoding="utf-8")

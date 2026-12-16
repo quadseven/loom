@@ -27,6 +27,7 @@ NAV_GROUPS = (
         ("brains", "Brains", "/brains"),
         ("roster", "Roster", "/roster"),
         ("hot-spots", "Hot spots", "/hot-spots"),
+        ("org", "Org chart", "/org"),
     )),
     ("Capacity", (
         ("results", "Results", "/results"),
