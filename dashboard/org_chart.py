@@ -78,11 +78,6 @@ def _ticket_href(repo: str, number: int) -> str:
     return "/t/%s/%d" % (quote(str(repo), safe="/"), int(number))
 
 
-def _issue_href(repo: str, number: int) -> str:
-    from urllib.parse import quote
-    return "/t/%s/%d" % (quote(str(repo), safe="/"), int(number))
-
-
 def _extract_operator(env: Optional[Dict[str, str]] = None,
                       floor_context: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """The operator from LOOM_BRIEF_AUTHORS, or the floor context's operator."""
@@ -165,34 +160,41 @@ def _extract_engines(lanes: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return engines
 
 
-def _classify_reason(node: Dict[str, Any],
-                     wait_rows: Iterable[Dict[str, Any]],
-                     wait_cause_rows: Iterable[Dict[str, Any]],
-                     usage_rows: Iterable[Dict[str, Any]]) -> Tuple[Optional[str], Optional[str]]:
-    """Classify why a node is idle or blocked. Returns (reason, detail) or
-    (None, None) when the node is active."""
+def _node_reason(node: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    """The node's own reason, if it names one that is not a neutral state."""
     reason = node.get("reason")
     if reason and reason not in ("available", "no reason", ""):
         return (reason, node.get("detail", ""))
+    return (None, None)
 
-    # Check wait rows for this node's name/login.
-    name = node.get("login") or node.get("name") or node.get("lane", "")
+
+def _reason_from_wait_rows(name: str,
+                           wait_rows: Iterable[Dict[str, Any]]) -> Tuple[Optional[str], Optional[str]]:
+    """Look up a wait reason for a node name in the wait rows."""
     for row in wait_rows or []:
         if not isinstance(row, dict):
             continue
         if row.get("lane") == name or row.get("login") == name or row.get("name") == name:
             cause = row.get("cause") or row.get("reason") or "waiting"
             return (_map_reason(cause), str(row.get("ticket") or row.get("pr") or ""))
+    return (None, None)
 
-    # Check wait cause rows.
+
+def _reason_from_wait_cause_rows(name: str,
+                                 wait_cause_rows: Iterable[Dict[str, Any]]) -> Tuple[Optional[str], Optional[str]]:
+    """Look up a wait reason for a node name in the wait cause rows."""
     for row in wait_cause_rows or []:
         if not isinstance(row, dict):
             continue
         if row.get("lane") == name or row.get("login") == name or row.get("name") == name:
             return (_map_reason(row.get("cause") or "waiting"),
                     str(row.get("ticket") or row.get("pr") or ""))
+    return (None, None)
 
-    # Check usage for Spark budget full.
+
+def _reason_from_usage(name: str,
+                       usage_rows: Iterable[Dict[str, Any]]) -> Tuple[Optional[str], Optional[str]]:
+    """Check usage rows for a Spark budget full condition on a node."""
     for row in usage_rows or []:
         if not isinstance(row, dict):
             continue
@@ -200,8 +202,29 @@ def _classify_reason(node: Dict[str, Any],
             used = row.get("used_pct")
             if used is not None and float(used) >= 100:
                 return ("Spark budget full", str(row.get("ticket") or ""))
-
     return (None, None)
+
+
+def _classify_reason(node: Dict[str, Any],
+                     wait_rows: Iterable[Dict[str, Any]],
+                     wait_cause_rows: Iterable[Dict[str, Any]],
+                     usage_rows: Iterable[Dict[str, Any]]) -> Tuple[Optional[str], Optional[str]]:
+    """Classify why a node is idle or blocked. Returns (reason, detail) or
+    (None, None) when the node is active."""
+    reason, detail = _node_reason(node)
+    if reason:
+        return (reason, detail)
+
+    name = node.get("login") or node.get("name") or node.get("lane", "")
+    reason, detail = _reason_from_wait_rows(name, wait_rows)
+    if reason:
+        return (reason, detail)
+
+    reason, detail = _reason_from_wait_cause_rows(name, wait_cause_rows)
+    if reason:
+        return (reason, detail)
+
+    return _reason_from_usage(name, usage_rows)
 
 
 def _map_reason(cause: str) -> str:
@@ -242,6 +265,81 @@ def _is_stuck(node: Dict[str, Any], now: float,
     return False
 
 
+def _add_classified_node(nodes: List[Dict[str, Any]],
+                         node: Optional[Dict[str, Any]],
+                         wait_rows: Iterable[Dict[str, Any]],
+                         wait_cause_rows: Iterable[Dict[str, Any]],
+                         usage_rows: Iterable[Dict[str, Any]]) -> None:
+    """Classify a node's reason and append it to the node list."""
+    if node is None:
+        return
+    reason, detail = _classify_reason(node, wait_rows, wait_cause_rows, usage_rows)
+    if reason:
+        node["reason"] = reason
+        node["detail"] = detail
+    nodes.append(node)
+
+
+def _add_operator_node(nodes: List[Dict[str, Any]],
+                       env: Dict[str, str],
+                       floor_context: Dict[str, Any],
+                       wait_rows: Iterable[Dict[str, Any]],
+                       wait_cause_rows: Iterable[Dict[str, Any]],
+                         usage_rows: Iterable[Dict[str, Any]]) -> None:
+    """Add the operator node from LOOM_BRIEF_AUTHORS or the floor context."""
+    operator = _extract_operator(env, floor_context)
+    _add_classified_node(nodes, operator, wait_rows, wait_cause_rows, usage_rows)
+
+
+def _add_mastermind_node(nodes: List[Dict[str, Any]],
+                         floor_context: Dict[str, Any],
+                         goal_context: Dict[str, Any],
+                         wait_rows: Iterable[Dict[str, Any]],
+                         wait_cause_rows: Iterable[Dict[str, Any]],
+                         usage_rows: Iterable[Dict[str, Any]]) -> None:
+    """Add the mastermind node from the floor or goal context."""
+    mastermind = _extract_mastermind(floor_context, goal_context)
+    _add_classified_node(nodes, mastermind, wait_rows, wait_cause_rows, usage_rows)
+
+
+def _add_lead_nodes(nodes: List[Dict[str, Any]],
+                    lanes: Iterable[Dict[str, Any]],
+                    wait_rows: Iterable[Dict[str, Any]],
+                    wait_cause_rows: Iterable[Dict[str, Any]],
+                    usage_rows: Iterable[Dict[str, Any]]) -> None:
+    """Add lead conf nodes from lane data."""
+    for lead in _extract_leads(lanes):
+        _add_classified_node(nodes, lead, wait_rows, wait_cause_rows, usage_rows)
+
+
+def _add_worker_nodes(nodes: List[Dict[str, Any]],
+                      state: Any,
+                      wait_rows: Iterable[Dict[str, Any]],
+                      wait_cause_rows: Iterable[Dict[str, Any]],
+                      usage_rows: Iterable[Dict[str, Any]]) -> None:
+    """Add live worker nodes from the state's workers feed."""
+    for worker in _extract_workers(state):
+        _add_classified_node(nodes, worker, wait_rows, wait_cause_rows, usage_rows)
+
+
+def _add_engine_nodes(nodes: List[Dict[str, Any]],
+                      lanes: Iterable[Dict[str, Any]],
+                      wait_rows: Iterable[Dict[str, Any]],
+                      wait_cause_rows: Iterable[Dict[str, Any]],
+                      usage_rows: Iterable[Dict[str, Any]]) -> None:
+    """Add engine nodes from lane data."""
+    for engine in _extract_engines(lanes):
+        _add_classified_node(nodes, engine, wait_rows, wait_cause_rows, usage_rows)
+
+
+def _mark_stuck_nodes(nodes: List[Dict[str, Any]], now: float) -> None:
+    """Mark workers with no state change past stall time and leads past their
+    pass cadence as stuck."""
+    for node in nodes:
+        if _is_stuck(node, now):
+            node["stuck"] = True
+
+
 def build_nodes(payload: Dict[str, Any], state: Any,
                 env: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
     """Build the org chart's node list from the snapshot payload."""
@@ -255,53 +353,14 @@ def build_nodes(payload: Dict[str, Any], state: Any,
 
     nodes: List[Dict[str, Any]] = []
 
-    # Operator.
-    operator = _extract_operator(env, floor_context)
-    if operator:
-        reason, detail = _classify_reason(operator, wait_rows, wait_cause_rows, usage_rows)
-        if reason:
-            operator["reason"] = reason
-            operator["detail"] = detail
-        nodes.append(operator)
+    _add_operator_node(nodes, env, floor_context, wait_rows, wait_cause_rows, usage_rows)
+    _add_mastermind_node(nodes, floor_context, goal_context, wait_rows, wait_cause_rows, usage_rows)
+    _add_lead_nodes(nodes, lanes, wait_rows, wait_cause_rows, usage_rows)
+    _add_worker_nodes(nodes, state, wait_rows, wait_cause_rows, usage_rows)
+    _add_engine_nodes(nodes, lanes, wait_rows, wait_cause_rows, usage_rows)
 
-    # Mastermind.
-    mastermind = _extract_mastermind(floor_context, goal_context)
-    if mastermind:
-        reason, detail = _classify_reason(mastermind, wait_rows, wait_cause_rows, usage_rows)
-        if reason:
-            mastermind["reason"] = reason
-            mastermind["detail"] = detail
-        nodes.append(mastermind)
-
-    # Lead confs from lanes.
-    for lead in _extract_leads(lanes):
-        reason, detail = _classify_reason(lead, wait_rows, wait_cause_rows, usage_rows)
-        if reason:
-            lead["reason"] = reason
-            lead["detail"] = detail
-        nodes.append(lead)
-
-    # Live workers.
-    for worker in _extract_workers(state):
-        reason, detail = _classify_reason(worker, wait_rows, wait_cause_rows, usage_rows)
-        if reason:
-            worker["reason"] = reason
-            worker["detail"] = detail
-        nodes.append(worker)
-
-    # Engines from lanes.
-    for engine in _extract_engines(lanes):
-        reason, detail = _classify_reason(engine, wait_rows, wait_cause_rows, usage_rows)
-        if reason:
-            engine["reason"] = reason
-            engine["detail"] = detail
-        nodes.append(engine)
-
-    # Mark stuck nodes.
     now = datetime.now(timezone.utc).timestamp()
-    for node in nodes:
-        if _is_stuck(node, now):
-            node["stuck"] = True
+    _mark_stuck_nodes(nodes, now)
 
     return nodes
 
