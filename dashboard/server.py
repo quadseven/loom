@@ -55,7 +55,7 @@ from bus.github import GitHubError
 STATES = ("queued", "briefed", "running", "pr", "merged", "shipped", "verified", "failed")
 from . import views
 from . import workers_view
-from . import brain_view, chain_view, fleet, floor_lanes, hot_spots
+from . import brain_view, chain_view, fleet, floor_lanes, hot_spots, org_chart
 LOG = logging.getLogger(__name__)
 
 
@@ -391,6 +391,9 @@ def _floor(state):
     else:
         needs_html = '<p class="muted">not looked: %s</p>' % esc(str(context.get("needs_you_reason") or "needs-operator source unavailable"))
     parts.append(operators_view.floor_html(payload.get("operator_claims")))
+    parts.append('<section class="card"><span class="label">Org chart</span>'
+                 '<p class="machine-fact">Operator, mastermind, leads, workers and engines from the snapshot.</p>'
+                 '<a href="/org">see the org chart &rarr;</a></section>')
     parts.append('<section class="card"><span class="label">Needs you</span>%s</section></aside></div>' % needs_html)
     return page("Floor", "floor", "".join(parts), status="snapshot")
 
@@ -1401,6 +1404,8 @@ def _dispatch_get(handler, state):
         return handler.send_page(_review_queue(state))
     if path == "/operators":
         return handler.send_page(operators_view.page_html(state.response(), time.time()))
+    if path == "/org":
+        return handler.send_page(org_chart.page_html(state.response(), state, time.time()))
     return _dispatch_basic(handler, state, path)
 
 

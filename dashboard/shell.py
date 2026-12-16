@@ -22,6 +22,7 @@ VIEWS = (
     ("usage", "Usage", "/usage"),
     ("tiers", "Tiers and allowances", "/tiers"),
     ("operators", "Operators", "/operators"),
+    ("org", "Org chart", "/org"),
     ("needs-you", "Needs you", "/needs-you"),
     ("review-queue", "Review queue", "/review-queue"),
     ("free", "Free to take", "/free"),
