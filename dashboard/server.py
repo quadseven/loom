@@ -465,7 +465,8 @@ def _floor(state):
     else:
         needs_html = '<p class="muted">not looked: %s</p>' % esc(str(context.get("needs_you_reason") or "needs-operator source unavailable"))
     parts.append(operators_view.floor_html(payload.get("operator_claims")))
-    parts.append('<section class="card"><span class="label">Org chart</span><p><a href="/org">see the org chart &rarr;</a></p>%s</section></aside></div>' % needs_html)
+    parts.append('<section class="card"><span class="label">Needs you</span>%s</section>' % needs_html)
+    parts.append('<section class="card"><span class="label">Org chart</span><p><a href="/org">see the org chart &rarr;</a></p></section></aside></div>')
     return page("Floor", "floor", "".join(parts), status="snapshot", badges=_nav_badges(state))
 
 
