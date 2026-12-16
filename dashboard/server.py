@@ -55,7 +55,7 @@ from bus.github import GitHubError
 STATES = ("queued", "briefed", "running", "pr", "merged", "shipped", "verified", "failed")
 from . import views
 from . import workers_view
-from . import brain_view, chain_view, fleet, floor_lanes, hot_spots
+from . import brain_view, chain_view, fleet, floor_lanes, hot_spots, org_chart
 LOG = logging.getLogger(__name__)
 
 
@@ -465,7 +465,7 @@ def _floor(state):
     else:
         needs_html = '<p class="muted">not looked: %s</p>' % esc(str(context.get("needs_you_reason") or "needs-operator source unavailable"))
     parts.append(operators_view.floor_html(payload.get("operator_claims")))
-    parts.append('<section class="card"><span class="label">Needs you</span>%s</section></aside></div>' % needs_html)
+    parts.append('<section class="card"><span class="label">Org chart</span><p><a href="/org">see the org chart &rarr;</a></p>%s</section></aside></div>' % needs_html)
     return page("Floor", "floor", "".join(parts), status="snapshot", badges=_nav_badges(state))
 
 
@@ -1565,6 +1565,8 @@ def _dispatch_get(handler, state):
         return _dispatch_brain_hot_spots(handler, state, path)
     if path in ("/", "/goals", "/tickets", "/tree"):
         return _dispatch_view(handler, state, path, parsed)
+    if path == "/org":
+        return _send_dashboard_view(handler, state, "org")
     if re.fullmatch(r"/t/[^/]+/[^/]+/[0-9]+", path):
         return _dispatch_ticket_page(handler, state, path, parsed)
     if _dispatch_simple_get(handler, state, path):
@@ -1973,7 +1975,10 @@ def _send_dashboard_view(handler, state, path):
     def render():
         tickets = [row for rows in payload["tickets"].values() if rows for row in rows]
         status = "stale" if payload["stale"] else "live"
-        if path == "/improving":
+        if path == "/org":
+            body = org_chart.page_html(payload, state)
+            title, active = "Org Chart", "org"
+        elif path == "/improving":
             # The background refresh builds this page's data (loom#2248): a
             # request renders what it holds and makes no read or join of its
             # own. Before the first read there is nothing to render, so the
