@@ -174,6 +174,8 @@ class LateWriteTokenRun(base.LaneRunnerTest):
     """A whole lane run whose setup outlasts its token files the incident
     with a token minted after setup, not the one minted when it started."""
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_setup_incident_is_filed_with_a_token_minted_after_setup(self):
         counter = Path(self._tmp.name) / "mint-count"

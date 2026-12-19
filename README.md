@@ -37,7 +37,7 @@ The optional evidence service can read the captures from the same `LOOM_HOME`.
 
 ## How to test
 
-- Required `unittest` check: `python3 -B .github/unittest_parallel.py`. CI runs it on macOS with Python 3.13, and any skip fails it.
+- Required `unittest` check: `python3 -B .github/unittest_parallel.py`. CI runs it on macOS with Python 3.13 over only the tests marked `sandbox_caps.macos_only` (the Linux job runs the rest), and any skip fails it; `--all-modules` runs every test on a Mac.
 - Lane pre-PR check and `unittest-linux`: `python3 -B .github/unittest_parallel.py --allow-skips`.
 - One module: `python3 -B .github/unittest_parallel.py --allow-skips --only tests.test_merge_tier`.
 - Leak scan: `check.leak-scan.yml`, on every pull request, from the public `quadseven/infra-public` repo. Workflow hygiene: `check.workflow-hygiene.yml`, on `.github/**`.
