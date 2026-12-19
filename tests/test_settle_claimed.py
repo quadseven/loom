@@ -151,6 +151,8 @@ class FakeGitHub:
             if method == "PATCH":
                 self.issues[n].update(data)
             return reply(200, self.issues[n])
+        if sub == "events" and method == "GET":
+            return reply(200, [])
         if sub == "comments" and method == "POST":
             self.comments[n].append({"body": data["body"],
                                      "user": {"login": "example-login"}})
