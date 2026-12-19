@@ -679,9 +679,10 @@ ANSWER_NOTE = (
 
 # Every review thread a fix brief lists needs an answer (2026-10-31: about two
 # thirds of open threads on lane pull requests were findings no round
-# answered, so the merge gate held them). The runner posts each entry after
-# the push and names any listed thread left without one (lanes/run_lane.sh
-# unanswered_threads).
+# answered, so the merge gate held them). The runner posts the entries as one
+# findings-table comment per review head and round after the push
+# (lanes/run_lane.sh post_replies, loom#3857) and names any listed thread
+# left without one (lanes/run_lane.sh unanswered_threads).
 REPLIES_NOTE = (
     "Answer every review thread listed below: write .loom/replies.json as a JSON "
     "array with one {\"thread\": \"THREAD_ID\", \"reply\": \"TEXT\", \"resolve\": true} "
@@ -690,8 +691,9 @@ REPLIES_NOTE = (
     "and where; the runner resolves it only when this round's commits change the "
     "thread's file. When you do not fix it, set resolve false and give a concrete reason "
     "that points at the code. A thread answered in `.loom-answers/` needs no entry "
-    "here. The runner posts the entries after the push and reports every listed "
-    "thread left without an answer.")
+    "here. The runner posts these answers as one findings-table comment on the "
+    "pull request, edited in place, and reports every listed thread left without "
+    "an answer.")
 
 # Where a run that timed out or hit a limit after editing left its edits (lanes/run_lane.sh
 # preserve_timedout), as the failure reason names it.

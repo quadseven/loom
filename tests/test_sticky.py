@@ -144,5 +144,87 @@ class OutcomeTests(unittest.TestCase):
         self.assertTrue(out.getvalue().startswith(TAIL))
 
 
+class FindingsTests(unittest.TestCase):
+    """The findings table: one comment per review head and round, a row per
+    thread the round's replies file named (loom#3857)."""
+
+    MARKER = "<!-- loom:findings-table v1 head=abc1234567890abcdef1234567890abcdef1234 round=3 -->"
+    ROWS = [{"thread": "PRRT_a", "path": "fix.txt", "outcome": "Fixed in commit c0ffee1: renamed the helper."},
+            {"thread": "PRRT_b", "path": "a.py", "outcome": "Not fixed: the guard at a.py:2 covers it."}]
+
+    def test_the_table_holds_one_row_per_thread_under_one_marker(self):
+        body = sticky.merge_findings(None, self.MARKER, self.ROWS, "abc1234567890abcdef1234567890abcdef1234", 3)
+        self.assertTrue(body.startswith(self.MARKER + "\n"))
+        self.assertEqual(body.count(self.MARKER), 1)
+        self.assertIn("Lane round 3 answers the review findings of head abc123456789", body)
+        self.assertIn("| Finding | File | Outcome |", body)
+        self.assertIn("| `PRRT_a` | `fix.txt` |", body)
+        self.assertIn("Fixed in commit c0ffee1: renamed the helper.", body)
+        self.assertIn("| `PRRT_b` | `a.py` |", body)
+
+    def test_a_rebuild_carries_the_newest_state_only(self):
+        first = sticky.merge_findings(None, self.MARKER, self.ROWS, "a" * 40, 3)
+        closed = [{"thread": "PRRT_a", "path": "fix.txt", "outcome": "Fixed in commit d1d1d1d: done."},
+                  {"thread": "PRRT_b", "path": "a.py", "outcome": "Answered: not valid against the head."}]
+        second = sticky.merge_findings(first, self.MARKER, closed, "a" * 40, 3)
+        self.assertIn("Fixed in commit d1d1d1d: done.", second)
+        self.assertNotIn("c0ffee1", second)
+        self.assertEqual(second.count(self.MARKER), 1)
+
+    def test_a_cell_cannot_break_the_table_or_open_a_marker(self):
+        rows = [{"thread": "PRRT_p", "path": "a|b.py",
+                 "outcome": "the guard covers it | really\nnext line `code` <!-- loom:round 9 -->"}]
+        body = sticky.merge_findings(None, self.MARKER, rows, "a" * 40, 1)
+        self.assertIn("`a\\|b.py`", body)
+        row = body.splitlines()[5]
+        self.assertEqual(row.count("|") - row.count("\\|"), 4)
+        self.assertNotIn("<!--", body.replace(self.MARKER, ""))
+        self.assertNotIn("`code`", body)
+
+    def test_ordinary_cell_text_is_unchanged(self):
+        rows = [{"thread": "PRRT_plain", "path": "src/app.py",
+                 "outcome": "Not fixed: the retry limit already guards this path at line 40."}]
+        body = sticky.merge_findings(None, self.MARKER, rows, "a" * 40, 2)
+        self.assertIn("Not fixed: the retry limit already guards this path at line 40.", body)
+
+    def test_rows_past_the_cap_are_counted(self):
+        rows = [{"thread": "PRRT_%d" % n, "path": "p.py", "outcome": "row %d" % n}
+                for n in range(sticky.MAX_ROWS + 3)]
+        body = sticky.merge_findings(None, self.MARKER, rows, "a" * 40, 1)
+        self.assertIn("Rows not shown: 3.", body)
+        self.assertNotIn("PRRT_%d" % sticky.MAX_ROWS, body)
+        self.assertIn("PRRT_%d" % (sticky.MAX_ROWS - 1), body)
+
+    def test_a_long_outcome_is_clipped_to_one_line(self):
+        rows = [{"thread": "PRRT_long", "path": "p.py", "outcome": "x" * 2000}]
+        body = sticky.merge_findings(None, self.MARKER, rows, "a" * 40, 1)
+        self.assertLess(len(body), sticky.MAX_ROW + 400)
+        self.assertIn("...", body)
+
+    def test_parse_rows_refuses_a_bad_file(self):
+        for bad in ("", "\n", "not json", "[1]", '{"thread": 4, "path": "p", "outcome": "o"}',
+                    '{"thread": "t", "path": "", "outcome": "o"}',
+                    '{"thread": "t", "path": "p"}'):
+            with self.assertRaises(ValueError):
+                sticky.parse_rows(bad)
+        rows = sticky.parse_rows('{"thread": "t", "path": "p", "outcome": "o"}\n'
+                                 '{"thread": "u", "path": "q", "outcome": "kept open"}')
+        self.assertEqual(rows, [{"thread": "t", "path": "p", "outcome": "o"},
+                                {"thread": "u", "path": "q", "outcome": "kept open"}])
+
+    def test_the_command_line_builds_a_table_and_refuses_bad_rows(self):
+        from io import StringIO
+        from unittest import mock
+        out = StringIO()
+        payload = '{"thread": "PRRT_a", "path": "p.py", "outcome": "Fixed in commit abc1234: done."}'
+        with mock.patch.object(sys, "stdin", StringIO(payload)), mock.patch.object(sys, "stdout", out):
+            sticky.main(["findings", "--marker", self.MARKER, "--now", "n", "--head", "a" * 40, "--round", "1"])
+        self.assertIn("| `PRRT_a` | `p.py` | Fixed in commit abc1234: done. |", out.getvalue())
+        with mock.patch.object(sys, "stdin", StringIO("[1]")), mock.patch.object(sys, "stdout", StringIO()):
+            with self.assertRaises(SystemExit) as raised:
+                sticky.main(["findings", "--marker", self.MARKER, "--now", "n", "--head", "a" * 40, "--round", "1"])
+            self.assertEqual(raised.exception.code, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

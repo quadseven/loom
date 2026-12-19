@@ -33,6 +33,7 @@ from tests import sandbox_caps, session_procs  # noqa: E402
 from tests.local_http import LocalHTTPServer  # noqa: E402
 
 ROUND_MARKER = "<!-- loom:lane-round v1 -->"
+FINDINGS_MARKER_PREFIX = "<!-- loom:findings-table v1 head="
 RUNNER = Path(__file__).resolve().parent.parent / "lanes" / "run_lane.sh"
 INSTALL_LOCK = Path(__file__).resolve().parent.parent / "lanes" / "mac" / "lock.sh"
 # The sandbox helpers contract_run and sandbox_profile call, for the tests
@@ -912,6 +913,10 @@ print('leak guard: clean (shape patterns only)')
     def tail_bodies(self):
         """The failed-run log tail comments the fake gh holds."""
         return [b for b in self.all_comment_bodies() if b.startswith(self.LOG_TAIL_MARKER)]
+
+    def findings_tables(self):
+        """The findings-table comment bodies the fake gh holds, oldest first."""
+        return [b for b in self.sticky_bodies() if b.startswith(FINDINGS_MARKER_PREFIX)]
 
     def calls(self):
         extra = []
@@ -2716,8 +2721,12 @@ printf '%s\\n' '{json.dumps(event)}'
         replies = '[{"thread":"PRRT_1","reply":"Renamed in a.py.","resolve":true}]'
         result = self.run_lane(FAKE_GH_EXISTING="7", FAKE_REPLIES=replies)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.sticky_bodies(), [])
-        self.assertTrue(any("addPullRequestReviewThreadReply" in call for call in self.calls()))
+        # The round comment stays local under operator review; the findings
+        # table still posts, because the operator's reviewer reads it there.
+        self.assertEqual([b for b in self.sticky_bodies() if b.startswith(ROUND_MARKER)], [])
+        [table] = self.findings_tables()
+        self.assertIn("| `PRRT_1` | `fix.txt` | Fixed in commit ", table)
+        self.assertTrue(any("resolveReviewThread" in c and "PRRT_1" in c for c in self.calls()))
         log = (self.loom / "logs" / "codex" / (name + ".log")).read_text()
         self.assertIn("pushed 1 commit for: Check: lint", log)
 
@@ -2735,18 +2744,25 @@ printf '%s\\n' '{json.dumps(event)}'
         replies = '[{"thread":"PRRT_fake","reply":"Mail pat.synthetic@corp.invalid.","resolve":true}]'
         self.run_lane(FAKE_GH_EXISTING="7", FAKE_REPLIES=replies)
         self.assertFalse(any("addPullRequestReviewThreadReply" in c for c in self.calls()))
+        # The refused reply leaves no row, so no findings table posts either.
+        self.assertEqual(self.findings_tables(), [])
 
-    def test_fix_runner_posts_and_resolves_agent_thread_replies_after_push(self):
+    def test_fix_runner_posts_one_findings_table_and_resolves_after_push(self):
+        # loom#3857: several findings on one head make one author comment, a
+        # finding-to-fix table, never one inline reply per thread.
         self.fix_brief()
         replies = ('[{"thread":"PRRT_fake","reply":"Addressed","resolve":true},'
                    '{"thread":"PRRT_keep_open","reply":"Still investigating","resolve":false}]')
         result = self.run_lane(FAKE_GH_EXISTING="7", FAKE_REPLIES=replies)
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.calls()
-        self.assertTrue(any("addPullRequestReviewThreadReply" in c and "PRRT_fake" in c for c in calls))
-        self.assertTrue(any("addPullRequestReviewThreadReply" in c and "PRRT_keep_open" in c for c in calls))
+        self.assertFalse(any("addPullRequestReviewThreadReply" in c for c in calls))
         self.assertTrue(any("resolveReviewThread" in c and "PRRT_fake" in c for c in calls))
         self.assertFalse(any("resolveReviewThread" in c and "PRRT_keep_open" in c for c in calls))
+        [table] = self.findings_tables()
+        self.assertIn("| `PRRT_fake` | `fix.txt` | Fixed in commit ", table)
+        self.assertIn("Addressed", table)
+        self.assertIn("| `PRRT_keep_open` | `fix.txt` | Still investigating", table)
         files = subprocess.run(["git", "--git-dir", str(self.remote), "ls-tree", "-r", "--name-only", "HEAD"],
                                capture_output=True, text=True, check=True).stdout.split()
         self.assertNotIn(".loom/replies.json", files)
@@ -2761,8 +2777,11 @@ printf '%s\\n' '{json.dumps(event)}'
         self.assertEqual(result.returncode, 0, result.stderr)
         log = (self.loom / "logs" / "codex" / (name + ".log")).read_text()
         self.assertIn("%s: review threads left without a reply: PRRT_1" % name, log)
-        [note] = self.sticky_bodies()
+        [note] = [b for b in self.sticky_bodies() if b.startswith(ROUND_MARKER)]
         self.assertIn("Review threads this round left without a reply: PRRT_1", note)
+        [table] = self.findings_tables()
+        self.assertIn("| `PRRT_other` | `fix.txt` | Fixed in commit ", table)
+        self.assertNotIn("PRRT_1", table)
 
     def test_a_listed_thread_with_a_reply_entry_is_posted_resolved_and_not_flagged(self):
         name, _ = self.fix_brief()
@@ -2770,11 +2789,16 @@ printf '%s\\n' '{json.dumps(event)}'
                                FAKE_REPLIES='[{"thread":"PRRT_1","reply":"Renamed in a.py.","resolve":true}]')
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.calls()
-        self.assertTrue(any("addPullRequestReviewThreadReply" in c and "PRRT_1" in c for c in calls))
+        self.assertFalse(any("addPullRequestReviewThreadReply" in c for c in calls))
         self.assertTrue(any("resolveReviewThread" in c and "PRRT_1" in c for c in calls))
         log = (self.loom / "logs" / "codex" / (name + ".log")).read_text()
         self.assertNotIn("left without a reply", log)
-        [note] = self.sticky_bodies()
+        [table] = self.findings_tables()
+        # The table names the commit of this round that touched the thread's
+        # file: the head the round pushed.
+        after = self.remote_head(self.FIX_BRANCH)
+        self.assertIn("| `PRRT_1` | `fix.txt` | Fixed in commit %s: Renamed in a.py." % after[:7], table)
+        [note] = [b for b in self.sticky_bodies() if b.startswith(ROUND_MARKER)]
         self.assertNotIn("left without a reply", note)
 
     def test_a_listed_thread_answered_in_loom_answers_is_not_flagged(self):
@@ -2787,8 +2811,8 @@ printf '%s\\n' '{json.dumps(event)}'
         log = (self.loom / "logs" / "codex" / (name + ".log")).read_text()
         self.assertNotIn("left without a reply", log)
 
-    def test_fix_runner_never_replies_to_or_resolves_a_thread_on_another_pull_request(self):
-        self.fix_brief()
+    def test_fix_runner_never_answers_or_resolves_a_thread_on_another_pull_request(self):
+        name, _ = self.fix_brief()
         replies = ('[{"thread":"PRRT_elsewhere","reply":"Addressed","resolve":true},'
                    '{"thread":"PRRT_fake","reply":"Addressed","resolve":true}]')
         result = self.run_lane(FAKE_GH_EXISTING="7", FAKE_REPLIES=replies,
@@ -2798,6 +2822,10 @@ printf '%s\\n' '{json.dumps(event)}'
         self.assertFalse(any(("addPullRequestReviewThreadReply" in c or "resolveReviewThread" in c)
                              and "PRRT_elsewhere" in c for c in calls))
         self.assertTrue(any("resolveReviewThread" in c and "PRRT_fake" in c for c in calls))
+        [table] = self.findings_tables()
+        self.assertNotIn("PRRT_elsewhere", table)
+        log = (self.loom / "logs" / "codex" / (name + ".log")).read_text()
+        self.assertIn("review thread PRRT_elsewhere is not on", log)
 
     def test_fix_runner_leaves_open_a_thread_whose_file_the_round_did_not_change(self):
         self.fix_brief()
@@ -2806,18 +2834,74 @@ printf '%s\\n' '{json.dumps(event)}'
                                FAKE_THREAD_PATH="other.py")
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.calls()
-        self.assertTrue(any("addPullRequestReviewThreadReply" in c for c in calls))
-        self.assertFalse(any("resolveReviewThread" in c for c in calls))
-
-    def test_a_resent_reply_is_not_posted_twice(self):
-        self.fix_brief()
-        replies = '[{"thread":"PRRT_fake","reply":"Addressed","resolve":true}]'
-        result = self.run_lane(FAKE_GH_EXISTING="7", FAKE_REPLIES=replies,
-                               FAKE_THREAD_REPLY="Addressed")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        calls = self.calls()
         self.assertFalse(any("addPullRequestReviewThreadReply" in c for c in calls))
-        self.assertTrue(any("resolveReviewThread" in c for c in calls))
+        self.assertFalse(any("resolveReviewThread" in c for c in calls))
+        [table] = self.findings_tables()
+        self.assertIn("Addressed (its file did not change, so the thread stays open)", table)
+
+    def test_the_same_head_and_round_edits_its_findings_table_in_place(self):
+        # The cap (loom#3857): one author status comment per review head and
+        # round, edited as findings close, never a second one. Under operator
+        # review no round comment numbers the rounds, so both runs land on the
+        # same head and round.
+        name, _ = self.fix_brief()
+        brief = (self.inbox / (name + ".md")).read_text()
+        brief = brief.replace("Fix-PR: 7\n", "Fix-PR: 7\nOperator-Review: yes\n")
+        self.drop_brief(name + ".md", brief)
+        first = self.run_lane(FAKE_GH_EXISTING="7", FAKE_AGENT="replies-only",
+                              FAKE_REPLIES='[{"thread":"PRRT_fake","reply":"Still looking.","resolve":false}]')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        [table] = self.findings_tables()
+        self.assertIn("Still looking.", table)
+        self.drop_brief(name + ".md", brief)
+        second = self.run_lane(FAKE_GH_EXISTING="7", FAKE_AGENT="replies-only",
+                               FAKE_REPLIES='[{"thread":"PRRT_fake","reply":"Answered: the head already guards it.","resolve":false}]')
+        self.assertEqual(second.returncode, 0, second.stderr)
+        [table] = self.findings_tables()
+        self.assertIn("Answered: the head already guards it.", table)
+        self.assertNotIn("Still looking.", table)
+        writes = [c for c in self.calls() if c.startswith("gh api -X ")]
+        self.assertEqual([c.split()[3] for c in writes], ["POST", "PATCH"])
+
+    def test_a_second_round_on_one_head_posts_its_own_findings_table(self):
+        # A second round on the same head is a second review round: it gets
+        # its own table, numbered after the round comment's rounds.
+        name, before = self.fix_brief()
+        brief = (self.inbox / (name + ".md")).read_text()
+        first = self.run_lane(FAKE_GH_EXISTING="7", FAKE_AGENT="replies-only",
+                              FAKE_REPLIES='[{"thread":"PRRT_fake","reply":"First round answer.","resolve":false}]')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.drop_brief(name + ".md", brief)
+        second = self.run_lane(FAKE_GH_EXISTING="7", FAKE_AGENT="replies-only",
+                               FAKE_REPLIES='[{"thread":"PRRT_fake","reply":"Second round answer.","resolve":false}]')
+        self.assertEqual(second.returncode, 0, second.stderr)
+        tables = self.findings_tables()
+        self.assertEqual(len(tables), 2)
+        self.assertIn("head=%s round=1 -->" % before, tables[0])
+        self.assertIn("head=%s round=2 -->" % before, tables[1])
+        self.assertIn("First round answer.", tables[0])
+        self.assertIn("Second round answer.", tables[1])
+
+    def test_a_new_head_posts_its_own_findings_table(self):
+        # A pushed round moves the head; the next round's table is a new
+        # comment for the new head, and the old table keeps the old one.
+        name, before = self.fix_brief()
+        brief = (self.inbox / (name + ".md")).read_text()
+        first = self.run_lane(FAKE_GH_EXISTING="7",
+                              FAKE_REPLIES='[{"thread":"PRRT_fake","reply":"Addressed","resolve":true}]')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        after = self.remote_head(self.FIX_BRANCH)
+        self.assertNotEqual(after, before)
+        self.drop_brief(name + ".md", brief)
+        second = self.run_lane(FAKE_GH_EXISTING="7", FAKE_AGENT="replies-only",
+                               FAKE_REPLIES='[{"thread":"PRRT_fake","reply":"Answered: stale thread.","resolve":false}]')
+        self.assertEqual(second.returncode, 0, second.stderr)
+        tables = self.findings_tables()
+        self.assertEqual(len(tables), 2)
+        self.assertIn("head=%s round=1 -->" % before, tables[0])
+        self.assertIn("head=%s round=2 -->" % after, tables[1])
+        self.assertIn("Fixed in commit %s" % after[:7], tables[0])
+        self.assertIn("Answered: stale thread.", tables[1])
 
     def test_fix_runner_skips_a_reply_the_text_check_refuses(self):
         self.fix_brief()
@@ -2827,6 +2911,7 @@ printf '%s\\n' '{json.dumps(event)}'
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(any("addPullRequestReviewThreadReply" in c or "resolveReviewThread" in c
                              for c in self.calls()))
+        self.assertEqual(self.findings_tables(), [])
 
     def test_fix_runner_ignores_invalid_replies_file(self):
         self.fix_brief()
@@ -2834,6 +2919,7 @@ printf '%s\\n' '{json.dumps(event)}'
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(any("addPullRequestReviewThreadReply" in c or "resolveReviewThread" in c
                              for c in self.calls()))
+        self.assertEqual(self.findings_tables(), [])
 
     def test_a_fix_round_with_no_commit_on_the_head_its_checks_failed_on_is_a_failed_round(self):
         # 2026-10-26: four rounds of one ticket answered a thread or repaired
@@ -2850,6 +2936,7 @@ printf '%s\\n' '{json.dumps(event)}'
                       "still fail on %s, the head CI failed them on: lint; nothing pushed"
                       % before[:12], log)
         self.assertFalse(any("addPullRequestReviewThreadReply" in c for c in self.calls()))
+        self.assertEqual(self.findings_tables(), [])
         self.assertEqual(self.remote_head(self.FIX_BRANCH), before)
 
     def test_a_round_that_only_answers_the_review_checks_findings_is_still_done(self):
@@ -2861,7 +2948,8 @@ printf '%s\\n' '{json.dumps(event)}'
                                FAKE_REPLIES='[{"thread":"PRRT_fake","reply":"Not applicable.","resolve":true}]')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.inbox / "done" / (name + ".md")).exists())
-        self.assertTrue(any("addPullRequestReviewThreadReply" in c for c in self.calls()))
+        [table] = self.findings_tables()
+        self.assertIn("| `PRRT_fake` | `fix.txt` |", table)
         self.assertEqual(self.remote_head(self.FIX_BRANCH), before)
 
     def test_a_fix_round_log_says_when_no_contract_check_maps_to_the_failing_checks(self):
@@ -2874,16 +2962,18 @@ printf '%s\\n' '{json.dumps(event)}'
                       "repo has no .loom/validation.conf, so CI is the first to run them on the "
                       "new head" % name, log)
 
-    def test_reply_only_fix_posts_replies_without_a_commit_or_push(self):
+    def test_reply_only_fix_posts_its_table_without_a_commit_or_push(self):
         name, before = self.fix_brief()
         result = self.run_lane(FAKE_GH_EXISTING="7", FAKE_AGENT="replies-only",
                                FAKE_REPLIES='[{"thread":"PRRT_fake","reply":"Not applicable: false positive.","resolve":true}]')
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.calls()
-        self.assertTrue(any("addPullRequestReviewThreadReply" in c for c in calls))
-        # No commit touched the thread's file, so the reply alone resolves nothing.
+        self.assertFalse(any("addPullRequestReviewThreadReply" in c for c in calls))
+        # No commit touched the thread's file, so the answer alone resolves nothing.
         self.assertFalse(any("resolveReviewThread" in c for c in calls))
         self.assertFalse(any(c.startswith("git push") for c in calls))
+        [table] = self.findings_tables()
+        self.assertIn("Not applicable: false positive. (its file did not change, so the thread stays open)", table)
         self.assertTrue((self.inbox / "done" / (name + ".md")).exists())
         self.assertEqual(self.remote_head(self.FIX_BRANCH), before)
 

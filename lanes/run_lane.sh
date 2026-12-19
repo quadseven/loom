@@ -1259,24 +1259,45 @@ round_changed() {
   grep -Fxq -- "$1" <<< "$changed"
 }
 
-# The reply text reaches gh as a -f field value (a GraphQL variable), never
-# spliced into the query or a shell command line, so it cannot inject anything.
-# The agent names the thread ids, so each one is checked first: a thread on
-# any pull request but this round's own ($REPO#$FIX_PR) is skipped, and so is
-# a reply bus/text.py refuses. Resolving a thread is a merge gate input; an
-# agent must never answer or resolve one on another pull request, and a reply
-# alone resolves nothing: the round's commits have to change the thread's file.
-# A reply the thread already holds is not posted again, so a re-sent round
-# never duplicates one. A reason with no commit goes in .loom-answers instead.
+# The next lane round number: the highest round the lane-rounds comment
+# shows, plus 1, else 1. post_replies reads it before the round comment
+# posts for this round, so the findings table and the round comment number
+# the same round.
+lane_round_next() {
+  local listing id body n
+  listing="$(MARKER="$ROUND_MARKER" timeout "$NET_TIMEOUT" gh api --paginate \
+        "repos/$REPO/issues/$FIX_PR/comments" \
+        --jq '.[] | select(.body | startswith(env.MARKER)) | .id' 2>> "$LOG")" || { printf '1\n'; return 0; }
+  id="$(printf '%s\n' "$listing" | head -1 | tr -cd '0-9')"
+  [ -n "$id" ] || { printf '1\n'; return 0; }
+  body="$(timeout "$NET_TIMEOUT" gh api "repos/$REPO/issues/comments/$id" --jq .body 2>> "$LOG")" || { printf '1\n'; return 0; }
+  n="$(printf '%s\n' "$body" | sed -n 's/^<!-- loom:round \([0-9]\{1,6\}\) -->$/\1/p' | sort -n | tail -1)"
+  printf '%s\n' "$(( ${n:-0} + 1 ))"
+}
+
+# The reply text reaches the findings table through bus.sticky and the
+# write-time text check, never spliced into a query or a shell command line,
+# so it cannot inject anything. The agent names the thread ids, so each one
+# is checked first: a thread on any pull request but this round's own
+# ($REPO#$FIX_PR) is skipped, and so is a reply bus/text.py refuses. Resolving
+# a thread is a merge gate input; an agent must never resolve one on another
+# pull request, and an answer alone resolves nothing: the round's commits
+# have to change the thread's file. The round's answers post as one
+# findings-table comment per review head and round (loom#3857), found by its
+# head-and-round marker and edited in place, instead of one inline reply per
+# thread. A reason with no commit goes in .loom-answers instead.
 post_replies() {
-  local entry thread body plain resolve node owner text_file
+  local entry thread body resolve node owner text_file path sha outcome
+  local rows=0 rows_file n marker
   [ -n "$REPLIES_FILE" ] && [ -f "$REPLIES_FILE" ] || return 0
+  rows_file="$(mktemp "${TMPDIR:-/tmp}/loom-rows.XXXXXX")" || return 0
+  : > "$rows_file"
   while IFS= read -r entry; do
     thread="$(jq -r '.thread' <<< "$entry")"
     body="$(jq -r '.reply' <<< "$entry")"
     resolve="$(jq -r '.resolve' <<< "$entry")"
     node="$(timeout "$NET_TIMEOUT" gh api graphql \
-         -f 'query=query($threadId:ID!){node(id:$threadId){... on PullRequestReviewThread{path pullRequest{number repository{nameWithOwner}} comments(last:100){nodes{body}}}}}' \
+         -f 'query=query($threadId:ID!){node(id:$threadId){... on PullRequestReviewThread{path pullRequest{number repository{nameWithOwner}}}}}' \
          -f "threadId=$thread" 2>> "$LOG")" || node=""
     owner="$(jq -r '.data.node.pullRequest | "\(.repository.nameWithOwner)#\(.number)"' <<< "$node" 2>> "$LOG")" || owner=""
     if [ "$owner" != "$REPO#$FIX_PR" ]; then
@@ -1291,19 +1312,20 @@ post_replies() {
       continue
     fi
     rm -f "$text_file"
-    plain="$body"
-    body="$(signed "$body")"
-    # A reply posted before lanes signed holds the plain text: it counts too.
-    if jq -e --arg body "$body" --arg plain "$plain" 'any(.data.node.comments.nodes[]?; .body == $body or .body == $plain)' <<< "$node" > /dev/null 2>> "$LOG"; then
-      echo "review thread $thread already holds this reply; it was not posted again" >> "$LOG"
-    elif ! timeout "$NET_TIMEOUT" gh api graphql \
-         -f 'query=mutation($threadId:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$threadId,body:$body}){comment{id}}}' \
-         -f "threadId=$thread" -f "body=$body" >> "$LOG" 2>&1; then
-      echo "reply to review thread $thread failed" >> "$LOG"
-      continue
+    path="$(jq -r '.data.node.path // ""' <<< "$node" 2>> "$LOG")"
+    outcome="$body"
+    if [ "$resolve" = true ] && round_changed "$path"; then
+      sha="$(safe_git log --format=%h -1 "$BASE..HEAD" -- "$path" 2>> "$LOG" | head -1)"
+      [ -n "$sha" ] || sha="$(safe_git rev-parse --short HEAD 2>> "$LOG")"
+      outcome="Fixed in commit ${sha:-this round}: $body"
+    elif [ "$resolve" = true ]; then
+      outcome="$body (its file did not change, so the thread stays open)"
     fi
+    jq -n -c --arg thread "$thread" --arg path "$path" --arg outcome "$outcome" \
+      '{thread: $thread, path: $path, outcome: $outcome}' >> "$rows_file"
+    rows=$((rows + 1))
     [ "$resolve" = true ] || continue
-    if ! round_changed "$(jq -r '.data.node.path // ""' <<< "$node" 2>> "$LOG")"; then
+    if ! round_changed "$path"; then
       echo "review thread $thread stays open: this round's commits do not change its file" >> "$LOG"
       continue
     fi
@@ -1313,7 +1335,15 @@ post_replies() {
       echo "resolving review thread $thread failed" >> "$LOG"
     fi
   done < <(jq -c '.[]' "$REPLIES_FILE")
-  rm -f "$REPLIES_FILE"
+  if [ "$rows" -gt 0 ]; then
+    n="$(lane_round_next)"
+    marker="$(printf '<!-- loom:findings-table v1 head=%s round=%s -->' "$BASE" "$n")"
+    if ! upsert_sticky_comment "$REPO" "$FIX_PR" "$marker" findings \
+          --head "$BASE" --round "$n" < "$rows_file"; then
+      echo "[$(date -u +%FT%TZ)] $TICKET: the findings table on #$FIX_PR failed" >> "$LOG"
+    fi
+  fi
+  rm -f "$rows_file" "$REPLIES_FILE"
 }
 
 # The review threads a fix brief lists (the "### Thread PRRT_..." lines of its

@@ -12,6 +12,8 @@ comments with gh; nothing here touches the network.
     python3 -m bus.sticky repeat  --marker M --now T --old FILE --headline H
                                   --items-label L --item I < detail
     python3 -m bus.sticky tail    --marker M --now T --headline H < log-tail
+    python3 -m bus.sticky findings --marker M --now T --old FILE
+                                   --head SHA --round N < rows.json
 
 Each prints the new body on stdout. FILE holds the current comment body and
 may be missing or empty, which starts a new comment.
@@ -19,9 +21,10 @@ may be missing or empty, which starts a new comment.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 # GitHub refuses a comment over 65536 characters; stay well under it.
 MAX_BODY = 60000
@@ -34,6 +37,11 @@ MAX_DETAIL = 1500
 # test fixture tables and other tasks' output on tickets).
 MAX_OUTCOME = 300
 OUTCOME_FOOTER = "The full run log stays on the lane host."
+# The findings table: rows shown before the rest are counted, and the longest
+# outcome cell. One round's replies file names a round's threads, so the
+# table stays far under the comment size bound.
+MAX_ROWS = 30
+MAX_ROW = 240
 
 ROUND_RE = re.compile(r"^<!-- loom:round ([0-9]+) -->$", re.M)
 REPEAT_RE = re.compile(r"^(?P<headline>.*?): (?P<count>[0-9]+) times since (?P<first>\S+), "
@@ -131,6 +139,73 @@ def merge_outcome(old: Optional[str], marker: str, headline: str, text: str, now
     return "\n".join([marker, "%s, as of %s." % (headline, now), "", line, "", OUTCOME_FOOTER]) + "\n"
 
 
+def _cell(text: str, limit: int = MAX_ROW, code: bool = False) -> str:
+    """One table cell from run or agent text: one line, no pipe that breaks
+    the table, and (plain cells) no marker, tag, link or emphasis that
+    renders. A code cell holds only a backtick-free, one-line fragment: a
+    code span decodes no entity or markdown escape, so its pipe is the only
+    character that needs one."""
+    text = " ".join(str(text).split()).replace("`", "'")
+    if code:
+        text = text.replace("|", "\\|")
+    else:
+        text = text.replace("@", "@ ")
+        # The cell can carry agent text: no link, image, tag or emphasis renders.
+        text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        text = re.sub(r"([\\\[\]()!*_|#~])", r"\\\1", text)
+    if len(text) > limit:
+        text = text[:limit].rstrip() + " ..."
+    return text
+
+
+def parse_rows(text: str) -> List[Dict[str, str]]:
+    """The rows a findings-table comment carries, one JSON object per line
+    (the runner's rows file, loom#3857), each {thread, path, outcome} with
+    all three non-empty strings. Anything else is refused, so a bad rows
+    file never posts a half-read table."""
+    rows: List[Dict[str, str]] = []
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError as err:
+            raise ValueError("row %d is not JSON: %s" % (number, err)) from err
+        if (not isinstance(item, dict)
+                or not all(isinstance(item.get(k), str) and item.get(k)
+                           for k in ("thread", "path", "outcome"))):
+            raise ValueError("invalid findings row at line %d" % number)
+        rows.append({k: item[k] for k in ("thread", "path", "outcome")})
+    if not rows:
+        raise ValueError("the rows file is empty")
+    return rows
+
+
+def merge_findings(old: Optional[str], marker: str, rows: Sequence[Dict[str, str]],
+                   head: str, round_number: int) -> str:
+    """The findings-table comment for one review head and fix round: a
+    finding-to-fix table, one row per thread the round's replies file named.
+    It replaces the per-thread replies a round used to post (loom#3857). The
+    table is rebuilt from `rows` every time, so the runner's re-post of the
+    same head and round (the comment is found by its marker) reads the newest
+    state of every finding. Rows past MAX_ROWS are counted. The old body is
+    not read; it is a parameter so every mode has the same shape."""
+    shown = list(rows[:MAX_ROWS])
+    lines = [marker,
+             "Lane round %d answers the review findings of head %s: one row per thread "
+             "its replies file names. This comment is edited in place; the round's "
+             "threads resolve as their files change." % (round_number, head[:12]), "",
+             "| Finding | File | Outcome |", "| --- | --- | --- |"]
+    for row in shown:
+        lines.append("| `%s` | `%s` | %s |" % (_cell(row["thread"], 120, code=True),
+                                               _cell(row["path"], 200, code=True),
+                                               _cell(row["outcome"])))
+    if len(rows) > len(shown):
+        lines.append("")
+        lines.append("Rows not shown: %d." % (len(rows) - len(shown)))
+    return "\n".join(lines) + "\n"
+
+
 def _read(path: Optional[str]) -> str:
     if not path:
         return ""
@@ -144,7 +219,7 @@ def _read(path: Optional[str]) -> str:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="bus.sticky")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("rounds", "repeat", "outcome"):
+    for name in ("rounds", "repeat", "outcome", "findings"):
         p = sub.add_parser(name)
         p.add_argument("--marker", required=True)
         p.add_argument("--now", required=True)
@@ -156,6 +231,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if name == "repeat":
             p.add_argument("--items-label", required=True)
             p.add_argument("--item", default="")
+        if name == "findings":
+            p.add_argument("--head", required=True)
+            p.add_argument("--round", required=True, type=int)
     args = parser.parse_args(argv)
     text = sys.stdin.read()
     old = _read(args.old)
@@ -164,6 +242,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif args.command == "outcome":
         out = merge_outcome(old, args.marker, args.headline, text, args.now,
                             MAX_ENTRY if args.operator_ask else MAX_OUTCOME)
+    elif args.command == "findings":
+        try:
+            rows = parse_rows(text)
+        except ValueError as err:
+            parser.exit(2, "bus.sticky: %s\n" % err)
+        out = merge_findings(old, args.marker, rows, args.head, args.round)
     else:
         out = merge_repeat(old, args.marker, args.headline, args.items_label,
                            args.item, text, args.now)
