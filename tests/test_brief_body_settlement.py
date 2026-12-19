@@ -71,10 +71,11 @@ class BodySettlementTests(unittest.TestCase):
                                            'actor': {'login': 'worker[bot]', 'type': 'Bot'}})
         self.assertEqual(self.check().key, 'source-124')
 
-    def test_legacy_ask_never_causes_an_event_read_or_a_body_waiver(self):
+    def test_a_legacy_ask_reads_for_removal_but_without_one_does_not_waive_evidence(self):
         self.notes[0]['body'] = '<!-- loom:stale-brief comment-99 -->'
+        self.fake.routes[self.path] = []
         self.assertEqual(self.check().key, 'source-124')
-        self.assertFalse(any('/events' in p for p in self.fake.reads))
+        self.assertTrue(any('/events' in path for path in self.fake.reads))
 
     def test_station_brain_note_does_not_waive_stale_evidence(self):
         import tempfile
@@ -90,4 +91,5 @@ class BodySettlementTests(unittest.TestCase):
                       if path.endswith('/comments')]
             self.assertEqual(len(bodies), 1)
             self.notes = [comment(bodies[0], login='loom-station[bot]', bot=True)]
+            self.fake.routes[self.path] = []
             self.assertEqual(self.check().key, 'source-124')
