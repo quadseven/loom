@@ -58,7 +58,8 @@ CITED_SECTIONS = ("Offer, positioning and pricing", "Channels and messaging",
                   "Facts used in the message", "Assumptions to test")
 SECTION_CONTENT = {
     "Sources": SOURCES_TABLE,
-    "Owner decision": "Awaiting owner decision.",
+    # The owner fills this section in after review; the brain files it blank.
+    "Owner decision": "",
     "Summary": "A concise summary describes the available evidence.",
     "Findings": "The available market evidence changed in 2025 [S1].",
     "Budget": "The initial budget is $500 (estimate).",
@@ -104,6 +105,13 @@ class BusinessRepoProseCheck(unittest.TestCase):
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
         )
 
+    def assert_passes(self, text, kind="research"):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_doc(root, kind, text)
+            result = self.run_check(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def assert_rule(self, text, rule, kind="research"):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -120,6 +128,20 @@ class BusinessRepoProseCheck(unittest.TestCase):
                 self.write_doc(root, kind, fixture_document(kind))
             result = self.run_check(root)
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_memo_owner_decision_may_be_blank(self):
+        text = fixture_document("memo")
+        self.assertIn("## Owner decision\n\n", text)
+        self.assert_passes(text, "memo")
+
+    def test_memo_owner_decision_may_be_filled_by_owner(self):
+        text = fixture_document("memo").replace(
+            "## Owner decision\n\n", "## Owner decision\n\nThe owner chose option A.\n")
+        self.assert_passes(text, "memo")
+
+    def test_memo_without_owner_decision_section_is_rejected(self):
+        text = fixture_document("memo").replace("## Owner decision\n\n", "")
+        self.assert_rule(text, "section_missing", kind="memo")
 
     def test_front_matter_schema_rejects_missing_field(self):
         text = fixture_document().replace("title: A sample business document\n", "")
