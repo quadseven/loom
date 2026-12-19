@@ -277,6 +277,8 @@ class RewriteAgentTest(unittest.TestCase):
         self.assertIn("token-intact=yes injected=absent",
                       Path(str(self.lane_log) + ".env").read_text())
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_prompt_reaches_the_agent_on_stdin_and_only_the_final_text_is_printed(self):
         prompt = 'Rewrite this.\nAnswer {"action": "brief"} with "quotes" kept.\n'
@@ -287,6 +289,8 @@ class RewriteAgentTest(unittest.TestCase):
         argv = self.agent()["argv"]
         self.assertEqual(argv, f"run -m {MODEL} --print-logs --log-level ERROR --format json")
         self.assertNotIn("Rewrite this", argv)
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_the_key_reaches_only_the_agent_environment(self):
@@ -309,6 +313,8 @@ class RewriteAgentTest(unittest.TestCase):
         # A scratch home under the loom home, removed after the run.
         self.assertTrue(seen["home"].startswith(str(self.loom / "run" / "rewrite.")))
         self.assertEqual(list((self.loom / "run").iterdir()), [])
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_the_opencode_permission_config_denies_every_tool(self):
@@ -374,6 +380,8 @@ class RewriteAgentTest(unittest.TestCase):
         self.assertEqual(result.stdout, '{"action":"skip","reason":"fake"}\n')
         self.assertIn("codex", self.lane_log.read_text())
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_failing_agent_exits_non_zero_and_prints_nothing(self):
         for mode in ("fail", "error", "notext"):
@@ -389,6 +397,8 @@ class RewriteAgentTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")
         self.assertNotIn(KEY, result.stderr)
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_module_the_agent_leaves_is_never_imported(self):
@@ -438,6 +448,8 @@ class RewriteAgentTest(unittest.TestCase):
         self.assertIn(MODEL, result.stderr)
         self.assertIn(second, result.stderr)
         self.assertIn("no text", result.stderr)
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_opencode_2_runs_against_its_own_server(self):

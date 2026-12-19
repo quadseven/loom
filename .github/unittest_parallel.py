@@ -37,14 +37,17 @@ def ids(suite):
         if isinstance(test, unittest.TestSuite):
             yield from ids(test)
         else:
-            yield test.id()
+            # A test or its class marked sandbox_caps.macos_only (loom_macos_only).
+            method = getattr(test, test._testMethodName, None)
+            marked = any(getattr(obj, "loom_macos_only", False) for obj in (type(test), method))
+            yield test.id(), marked
 found = {}
 for module in sys.argv[1:]:
     try:
         names = list(ids(unittest.defaultTestLoader.loadTestsFromName(module)))
     except Exception:
         names = None
-    if names is not None and any(name.startswith("unittest.") for name in names):
+    if names is not None and any(name.startswith("unittest.") for name, _ in names):
         names = None
     found[module] = names
 print(json.dumps(found))
@@ -180,13 +183,15 @@ def local_push_check(test_dir: Path) -> str | None:
     return None
 
 
-def work_items(modules: list[str], test_dir: Path, shard_size: int) -> list[tuple[str, list[str]]]:
+def work_items(modules: list[str], test_dir: Path, shard_size: int,
+               macos: bool = False) -> list[tuple[str, list[str]]]:
     """Split each module with more than shard_size tests into round-robin shards.
 
     One module bounded the step's wall time: test_run_lane holds over 200
     tests, each building its own temporary repo in setUp, so its tests can run
     in separate processes. Every other module runs whole by name, as before.
-    Each item is (header, unittest arguments)."""
+    With macos, only the tests marked sandbox_caps.macos_only are selected, by
+    id, and a module with none is left out. Each item is (header, unittest arguments)."""
     listed = subprocess.run([sys.executable, "-B", "-c", LIST_IDS, *modules],
                             cwd=test_dir.parent, env=child_env(test_dir),
                             text=True, capture_output=True)
@@ -196,10 +201,22 @@ def work_items(modules: list[str], test_dir: Path, shard_size: int) -> list[tupl
         found = {}
     items = []
     for module in modules:
-        ids = found.get(module)
-        if not ids or len(ids) <= shard_size:
+        listed = found.get(module)
+        if not listed:
             items.append((module, [module]))
             continue
+        if macos:
+            ids = [name for name, marked in listed if marked]
+            if not ids:
+                continue
+            if len(ids) <= shard_size:
+                items.append((module, ids))
+                continue
+        else:
+            ids = [name for name, _ in listed]
+            if len(ids) <= shard_size:
+                items.append((module, [module]))
+                continue
         count = math.ceil(len(ids) / shard_size)
         for index in range(count):
             items.append(("%s [%d/%d]" % (module, index + 1, count), ids[index::count]))
@@ -232,6 +249,9 @@ def main() -> int:
     # One module, file or test id (repeatable), run through the same isolated
     # environment as the full suite.
     parser.add_argument("--only", action="append", default=[], metavar="MODULE_OR_TEST")
+    # On macOS the runner runs only the tests marked sandbox_caps.macos_only, since the
+    # Linux job runs the rest (skips allowed there). This flag runs every test on macOS.
+    parser.add_argument("--all-modules", action="store_true")
     args = parser.parse_args()
     test_dir = args.tests_dir.resolve()
     # Fail closed before any discovery or fixture: tests build real repositories
@@ -259,7 +279,12 @@ def main() -> int:
             return 2
         modules, test_ids = selected
         extra_items = [(test_id, [test_id]) for test_id in test_ids]
-    items = (work_items(modules, test_dir, max(1, args.shard_size)) if modules else []) + extra_items
+    macos = sys.platform == "darwin" and not args.all_modules and not args.only
+    items = (work_items(modules, test_dir, max(1, args.shard_size), macos=macos)
+             if modules else []) + extra_items
+    if macos:
+        print("macOS selection: %d items run the tests marked sandbox_caps.macos_only; "
+              "the rest run on Linux (--all-modules runs every test here)" % len(items))
     failed = False
     total = 0
     worker_cap = os.environ.get("LOOM_CHECK_WORKERS")
