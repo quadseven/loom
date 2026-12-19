@@ -1127,8 +1127,9 @@ def roll_pin_off(f: Facts) -> List[Breach]:
                    ("Goal homes whose body names a roll: %s" % _refs(f.roll_goals),
                     why + "; their merged module changes wait for a brain to bump the pins",
                     "Give each ship document a loom-roll-pins block and add an entry for its "
-                    "goal home to LOOM_ROLL_SHIP_DOCS in the station environment "
-                    "(README.md, Roll source pins)"),
+                    "goal home to LOOM_ROLL_SHIP_DOCS in the station environment, or, when the "
+                    "operator bumps its pins by hand, list the goal home in LOOM_ROLL_PIN_EXEMPT "
+                    "(docs/ROLL_PINS.md)"),
                    f.now, rolling=True)]
 
 
