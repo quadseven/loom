@@ -154,6 +154,81 @@ class SwitchTest(unittest.TestCase):
         self.assertFalse(shadow.active("example-owner/a", env))
 
 
+class MergeListTest(unittest.TestCase):
+    """LOOM_SHADOW_MERGE_REPOS: the repos whose pull request merges are
+    sent while they stay in shadow for everything else. The list fails
+    closed like the switch: unset, empty or malformed admits nothing."""
+
+    def test_an_unset_or_empty_merge_list_admits_nothing(self):
+        self.assertEqual(shadow.merge_repos({}), frozenset())
+        self.assertEqual(shadow.merge_repos({"LOOM_SHADOW_MERGE_REPOS": ""}), frozenset())
+        self.assertEqual(shadow.merge_repos({"LOOM_SHADOW_MERGE_REPOS": "  "}), frozenset())
+
+    def test_a_star_or_malformed_merge_list_admits_nothing(self):
+        for listed in ("*", "example-owner/a *", "example-owner/a not-a-repo"):
+            with self.subTest(listed=listed):
+                self.assertEqual(
+                    shadow.merge_repos({"LOOM_SHADOW_MERGE_REPOS": listed}), frozenset())
+
+    def test_the_merge_list_reads_like_the_shadow_repo_list(self):
+        env = {"LOOM_SHADOW_MERGE_REPOS": "example-owner/a, Example-Owner/B"}
+        self.assertEqual(shadow.merge_repos(env),
+                         frozenset({"example-owner/a", "example-owner/b"}))
+
+    def test_a_merge_list_that_cannot_be_read_admits_nothing(self):
+        class Broken(dict):
+            def get(self, *a, **k):
+                raise OSError("unreadable")
+        self.assertEqual(shadow.merge_repos(Broken()), frozenset())
+        found = shadow.classify("PUT", "/repos/%s/pulls/8/merge" % REPO,
+                                {"merge_method": "squash"})
+        self.assertFalse(shadow.merge_passes(found, Broken()))
+
+    def test_only_a_pull_request_merge_for_a_listed_repo_passes(self):
+        env = {"LOOM_SHADOW_MERGE_REPOS": REPO}
+        merge = shadow.classify("PUT", "/repos/%s/pulls/8/merge" % REPO,
+                                {"merge_method": "squash", "sha": "a" * 40})
+        self.assertTrue(shadow.merge_passes(merge, env))
+        self.assertTrue(shadow.merge_passes(
+            merge, {"LOOM_SHADOW_MERGE_REPOS": REPO.upper()}))
+        self.assertFalse(shadow.merge_passes(merge, {}))
+        self.assertFalse(shadow.merge_passes(
+            merge, {"LOOM_SHADOW_MERGE_REPOS": "example-owner/other"}))
+
+    def test_the_merge_async_spelling_passes_with_the_merge(self):
+        # classify() folds merge-async into the pull request merge shape,
+        # so the admission covers it; with no list named it stays held.
+        merge = shadow.classify("PUT", "/repos/%s/pulls/8/merge-async" % REPO,
+                                {"sha": "a" * 40})
+        env = {"LOOM_SHADOW_MERGE_REPOS": REPO}
+        self.assertTrue(shadow.merge_passes(merge, env))
+        self.assertFalse(shadow.merge_passes(merge, {}))
+
+    def test_with_shadow_off_the_predicate_admits_nothing(self):
+        # The carve-out is a shadow exemption: with the switch off there is
+        # nothing to exempt, and the predicate must not claim a pass.
+        merge = shadow.classify("PUT", "/repos/%s/pulls/8/merge" % REPO,
+                                {"merge_method": "squash"})
+        env = {"LOOM_SHADOW": "0", "LOOM_SHADOW_MERGE_REPOS": REPO}
+        self.assertFalse(shadow.merge_passes(merge, env))
+
+    def test_no_other_merge_shape_passes_for_a_listed_repo(self):
+        env = {"LOOM_SHADOW_MERGE_REPOS": REPO}
+        shapes = [
+            ("POST", "/repos/%s/merges" % REPO, {"base": "main", "head": "x"}),
+            ("PATCH", "/repos/%s/git/refs/heads/topic-x" % REPO, {"sha": "b" * 40}),
+            ("PUT", "/repos/%s/contents/docs/x.md" % REPO,
+             {"message": "m", "content": "YQ==", "branch": "topic-x"}),
+            ("POST", "/graphql", {"query": "mutation { mergePullRequest(input:"
+                                           "{pullRequestId:\"x\"}) { clientMutationId } }"}),
+        ]
+        for method, path, body in shapes:
+            with self.subTest(method=method, path=path):
+                found = shadow.classify(method, path, body)
+                self.assertIsNotNone(found)
+                self.assertFalse(shadow.merge_passes(found, env))
+
+
 class ChokePointTest(ShadowCase):
     """bus/github.py: every Python write to GitHub passes GitHub._rest, so
     each held shape is refused there whoever sends it."""
@@ -338,6 +413,78 @@ class ChokePointTest(ShadowCase):
                 gh.rest("PUT", "/repos/%s/pulls/8/merge" % REPO, {})
         self.assertIn("held anyway", err.getvalue())
         self.assertEqual(fake.sent, [])
+
+
+class MergeCarveOutTest(ShadowCase):
+    """LOOM_SHADOW_MERGE_REPOS names a repo: its pull request merges are
+    sent while it stays in shadow for everything else. The repo is not
+    graduated; only the one merge shape passes, and only for a caller
+    whose environment names the repo."""
+
+    ENV = {"LOOM_SHADOW": "1", "LOOM_SHADOW_MERGE_REPOS": REPO}
+
+    def gh(self, **kw):
+        fake = Recorder({"/repos/%s/issues/9" % REPO: issue(9, ("loom:ticket", "loom:merged"))},
+                        **kw)
+        return GitHub("t", transport=fake), fake
+
+    def test_a_listed_repo_pull_request_merge_is_sent_and_recorded_as_acted(self):
+        gh, fake = self.gh()
+        gh.rest("PUT", "/repos/%s/pulls/8/merge" % REPO,
+                {"merge_method": "squash", "sha": "a" * 40})
+        self.assertEqual(fake.sent, [("PUT", "/repos/%s/pulls/8/merge" % REPO,
+                                      {"merge_method": "squash", "sha": "a" * 40})])
+        self.assertEqual(self.entries(), [])
+        acted = shadow.read_acted(10)
+        self.assertEqual([(e["action"], e["repo"], e["number"]) for e in acted],
+                         [(shadow.MERGE, REPO, 8)])
+
+    def test_the_guard_lets_the_same_merge_through_and_holds_a_close(self):
+        self.assertIsNone(shadow.guard(
+            "PUT", "/repos/%s/pulls/8/merge" % REPO, {"merge_method": "squash"}, None))
+        self.assertEqual(self.entries(), [])
+        entry = shadow.guard("PATCH", "/repos/%s/issues/9" % REPO,
+                             {"state": "closed"}, issue(9, ("loom:ticket",)))
+        self.assertIsNotNone(entry)
+        self.assertEqual([e["action"] for e in self.entries()], [shadow.CLOSE])
+
+    def test_everything_else_on_a_listed_repo_is_still_held(self):
+        held = [
+            ("PATCH", "/repos/%s/issues/9" % REPO, {"state": "closed"}, shadow.CLOSE),
+            ("PATCH", "/repos/%s/issues/9" % REPO, {"state": "open"}, shadow.REOPEN),
+            ("POST", "/repos/%s/issues/9/labels" % REPO, {"labels": ["ready-to-land"]},
+             shadow.LABEL),
+            ("POST", "/repos/%s/pulls/8/reviews" % REPO, {"event": "APPROVE"}, shadow.APPROVE),
+            ("DELETE", "/repos/%s/git/refs/heads/loom/9-work" % REPO, None,
+             shadow.DELETE_BRANCH),
+            ("POST", "/repos/%s/merges" % REPO, {"base": "main", "head": "x"}, shadow.MERGE),
+            ("PATCH", "/repos/%s/git/refs/heads/topic-x" % REPO, {"sha": "b" * 40},
+             shadow.MERGE),
+            ("PUT", "/repos/%s/contents/docs/x.md" % REPO,
+             {"message": "m", "content": "YQ==", "branch": "topic-x"}, shadow.MERGE),
+        ]
+        for method, path, body, action in held:
+            with self.subTest(method=method, path=path):
+                gh, fake = self.gh()
+                with self.assertRaises(ShadowHeld) as caught:
+                    gh.rest(method, path, body)
+                self.assertEqual(caught.exception.entry["action"], action)
+                self.assertEqual(fake.sent, [])
+
+    def test_a_merge_for_an_unlisted_repo_is_still_held(self):
+        with mock.patch.dict(os.environ, {"LOOM_SHADOW_MERGE_REPOS": "example-owner/other"}):
+            gh, fake = self.gh()
+            with self.assertRaises(ShadowHeld):
+                gh.rest("PUT", "/repos/%s/pulls/8/merge" % REPO, {"merge_method": "squash"})
+            self.assertEqual(fake.sent, [])
+        self.assertEqual([e["action"] for e in self.entries()], [shadow.MERGE])
+
+    def test_with_no_merge_list_the_same_merge_is_held(self):
+        with mock.patch.dict(os.environ, {"LOOM_SHADOW_MERGE_REPOS": ""}):
+            gh, fake = self.gh()
+            with self.assertRaises(ShadowHeld):
+                gh.rest("PUT", "/repos/%s/pulls/8/merge" % REPO, {"merge_method": "squash"})
+            self.assertEqual(fake.sent, [])
 
 
 class LedgerFailureTest(ShadowCase):

@@ -2533,6 +2533,20 @@ mode sentence from `python3 -m bus.shadow prompt`, the same scope the gates
 read, so it names the repos still in shadow and lets the brain merge through
 `bus.brain merge` in every other repo (loom#1960).
 
+One merge shape is narrower than graduation. `LOOM_SHADOW_MERGE_REPOS`
+lists repos whose pull request merges the bus client sends while the
+repo stays in shadow for everything else: the REST merge of one pull
+request (classify() folds the merge-async spelling into the same shape,
+and it passes with it), and nothing else the gate holds (the branch-merge API, a ref
+or contents write, and a GraphQL merge all stay recorded; a GraphQL
+request names no repo, so it cannot be scoped to the list). The list
+fails closed like the switch: unset, empty or malformed admits nothing.
+The admitted merge is recorded in `acted.jsonl` like any other
+irreversible request the gate lets through. `bus.brain merge` and the
+tick prompt read the shadow scope alone, so they go on recording
+merges in a listed repo; the admission is the API choke point's, for a
+caller whose environment names the repo.
+
 Graduation is the operator's act, never Loom's. A repo leaves shadow only
 when the operator removes it from `LOOM_SHADOW_REPOS` (on the station and on
 Muse alike), and only after the operator's own review of the same pull

@@ -1332,6 +1332,8 @@ class GitHub:
             return found
         if shadow.evidence_close_passes(found):
             return found
+        if shadow.merge_passes(found):
+            return found
         held = shadow.held_after_read(found, self._shadow_item(found))
         if held is None:
             return found
