@@ -10204,6 +10204,9 @@ class Station:
         failure the last round left."""
         if "needs-brain" in names:
             return
+        if not str((detail.get("head") or {}).get("ref") or "").startswith("loom/"):
+            _say("%s#%d: pull request head is not a loom branch" % (repo, number))
+            return
         authors = {author.lower() for author in self.s.authors}
         failing = [name for name, _ in failed]
         last = converge.last_fix_body(comments, authors, (repo, pr_number))
