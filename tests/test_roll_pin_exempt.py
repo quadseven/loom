@@ -30,6 +30,13 @@ class RollPinExemptTests(unittest.TestCase):
         self.assertNotIn("#1", text)
         self.assertIn("1 goal home ships", b.title)
 
+    def test_breach_remedy_names_the_exemption_and_the_moved_doc(self):
+        (b,) = invariants.roll_pin_off(Facts(T0, roll_goals=[FIRST]))
+        text = " ".join(b.evidence)
+        self.assertIn("LOOM_ROLL_PIN_EXEMPT", text)
+        self.assertIn("docs/ROLL_PINS.md", text)
+        self.assertNotIn("README.md", text)
+
 
 if __name__ == "__main__":
     unittest.main()
