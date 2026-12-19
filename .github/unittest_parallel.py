@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 
 def discovered_modules(test_dir: Path) -> list[str]:
@@ -213,6 +214,13 @@ def run_module(args: list[str], test_dir: Path) -> subprocess.CompletedProcess[s
                           text=True, capture_output=True)
 
 
+def timed_run_module(args: list[str], test_dir: Path) -> tuple[subprocess.CompletedProcess[str], float]:
+    """Run one item and return its result with its wall-clock seconds."""
+    started = time.monotonic()
+    result = run_module(args, test_dir)
+    return result, time.monotonic() - started
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--tests-dir", type=Path, default=Path("tests"))
@@ -270,9 +278,11 @@ def main() -> int:
         # time. Most-tests first queued test_dashboard (43 tests, 610s on the
         # macOS runner) behind the 53-test shards and made the step 140s
         # slower (run 39471928241).
-        results = list(pool.map(lambda item: (item[0], run_module(item[1], test_dir)), items))
+        results = list(pool.map(lambda item: (item[0], timed_run_module(item[1], test_dir)), items))
 
-    for header, result in results:
+    walls: list[tuple[float, str]] = []
+    for header, (result, seconds) in results:
+        walls.append((seconds, header))
         output = result.stdout + result.stderr
         print("===== %s =====" % header)
         print(output, end="" if output.endswith("\n") else "\n")
@@ -286,6 +296,10 @@ def main() -> int:
                     and not args.allow_skips):
                 print("::error::a test skipped; the sandbox tests must run in CI")
                 failed = True
+    # Wall-clock per item, slowest first, so a CI log names the modules that set the step's time.
+    print("Per-module wall time, slowest first:")
+    for seconds, header in sorted(walls, reverse=True):
+        print("  %8.1fs  %s" % (seconds, header))
     print("Parallel unittest total: Ran %d tests across %d modules in %d processes"
           % (total, len(modules) + len(extra_items), len(items)))
     return 1 if failed else 0
