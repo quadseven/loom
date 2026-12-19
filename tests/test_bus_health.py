@@ -1277,6 +1277,188 @@ class DeploymentStatusRevert(unittest.TestCase):
         self.assertEqual(found[1], (124, "deployed"))
 
 
+class DeploymentStatus(unittest.TestCase):
+    """Direct tests for _get_deployment_status across all four strategies."""
+
+    DEPLOY_REPO = "example-owner/example-deploy"
+    MERGE_SHA = "a" * 40
+    DEPLOY_SHA = "b" * 40
+    REVERT_SHA = "c" * 40
+
+    def setUp(self):
+        health._COMPARES.clear()
+        self.addCleanup(health._COMPARES.clear)
+        self.pr = {
+            "number": 10,
+            "merged_at": "2026-10-01T00:00:00Z",
+            "merge_commit_sha": self.MERGE_SHA,
+        }
+        self.revert_pr = {
+            "number": 11,
+            "merged_at": "2026-10-02T00:00:00Z",
+            "merge_commit_sha": self.REVERT_SHA,
+        }
+
+    def _gh(self, routes):
+        def rest(method, path, data=None):
+            entry = routes.get(path, (404, {"message": "Not Found"}))
+            if isinstance(entry, Exception):
+                raise entry
+            reply = Reply(entry[1])
+            reply.status = entry[0]
+            return reply
+        return unittest.mock.Mock(rest=rest)
+
+    def _run(self, head_sha, created_at="2026-10-01T01:00:00Z", branch="main"):
+        return {
+            "status": "completed",
+            "conclusion": "success",
+            "event": "push",
+            "head_branch": branch,
+            "head_repository": {"full_name": REPO},
+            "head_sha": head_sha,
+            "created_at": created_at,
+        }
+
+    def test_no_matching_strategy_returns_merged_not_deployed(self):
+        gh = self._gh({})
+        status = health._get_deployment_status(gh, REPO, self.pr, [], {}, [], [])
+        self.assertEqual(status, "merged, not deployed")
+
+    def test_ship_on_merge_deployed_and_error_fallbacks(self):
+        gh = self._gh({"/repos/%s" % REPO: (200, {"default_branch": "main"})})
+        self.assertEqual(
+            health._get_deployment_status(gh, REPO, self.pr, [REPO], {}, [], []),
+            "deployed",
+        )
+        for failure in ((404, {}), health.GitHubError("boom")):
+            err_gh = self._gh({"/repos/%s" % REPO: failure})
+            self.assertEqual(
+                health._get_deployment_status(err_gh, REPO, self.pr, [REPO], {}, [], []),
+                "merged, not deployed",
+            )
+
+    def test_ship_workflows_deployed_reverted_and_error_fallback(self):
+        runs_path = health.SHIP_RUNS_URL % (REPO, "deploy.yml", "main")
+        routes = {
+            "/repos/%s" % REPO: (200, {"default_branch": "main"}),
+            runs_path: (200, {"workflow_runs": [self._run(self.DEPLOY_SHA)]}),
+            "/repos/%s/compare/%s...%s" % (REPO, self.MERGE_SHA, self.DEPLOY_SHA): (
+                200, {"status": "ahead"},
+            ),
+        }
+        status = health._get_deployment_status(
+            self._gh(routes), REPO, self.pr, [], {REPO: "deploy.yml"}, [], [],
+        )
+        self.assertEqual(status, "deployed")
+
+        routes["/repos/%s/compare/%s...%s" % (REPO, self.REVERT_SHA, self.DEPLOY_SHA)] = (
+            200, {"status": "ahead"},
+        )
+        reverted_status = health._get_deployment_status(
+            self._gh(routes), REPO, self.pr, [], {REPO: "deploy.yml"}, [], [],
+            seen=[self.pr, self.revert_pr],
+        )
+        self.assertEqual(reverted_status, "merged, not deployed")
+
+        routes[runs_path] = health.GitHubError("runs unavailable")
+        err_status = health._get_deployment_status(
+            self._gh(routes), REPO, self.pr, [], {REPO: "deploy.yml"}, [], [],
+        )
+        self.assertEqual(err_status, "merged, not deployed")
+
+    def test_ship_path_workflows_matches_yaml_and_falls_back_on_error(self):
+        wf_path = "/repos/%s/actions/workflows" % REPO
+        runs_path = health.SHIP_RUNS_URL % (REPO, "release.yaml", "main")
+        routes = {
+            "/repos/%s" % REPO: (200, {"default_branch": "main"}),
+            wf_path: (200, {"workflows": [
+                {"path": ".github/workflows/README.md"},
+                {"path": ".github/workflows/ci.yml"},
+                {"path": ".github/workflows/release.yaml"},
+            ]}),
+            health.SHIP_RUNS_URL % (REPO, "ci.yml", "main"): (200, {"workflow_runs": []}),
+            runs_path: (200, {"workflow_runs": [self._run(self.MERGE_SHA)]}),
+        }
+        status = health._get_deployment_status(
+            self._gh(routes), REPO, self.pr, [], {}, [REPO], [],
+        )
+        self.assertEqual(status, "deployed")
+
+        for failure in ((404, {}), health.GitHubError("workflows unavailable")):
+            routes[wf_path] = failure
+            self.assertEqual(
+                health._get_deployment_status(self._gh(routes), REPO, self.pr, [], {}, [REPO], []),
+                "merged, not deployed",
+            )
+
+        routes[wf_path] = health.RateLimited("slow down", 429, "", 0)
+        with self.assertRaises(health.RateLimited):
+            health._get_deployment_status(self._gh(routes), REPO, self.pr, [], {}, [REPO], [])
+
+    def test_pin_ship_repos_deployed_case_insensitive_and_skips_revert(self):
+        pulls_path = "/repos/%s/pulls?state=closed&sort=updated&direction=desc&per_page=100" % self.DEPLOY_REPO
+        files_path = "/repos/%s/pulls/55/files" % self.DEPLOY_REPO
+        commit_path = "/repos/%s/commits/abcdef123456" % REPO
+        compare_path = "/repos/%s/compare/%s...%s" % (REPO, self.MERGE_SHA, self.DEPLOY_SHA)
+        routes = {
+            pulls_path: (200, [
+                {"number": 54, "merged_at": None},
+                {"number": 55, "merged_at": "2026-10-01T02:00:00Z"},
+            ]),
+            files_path: (200, [
+                {"patch": "+  published-from: %s abcdef123456\n" % REPO.upper()},
+            ]),
+            commit_path: (200, {"sha": self.DEPLOY_SHA}),
+            compare_path: (200, {"status": "ahead"}),
+            "/repos/%s/compare/%s...%s" % (REPO, self.REVERT_SHA, self.DEPLOY_SHA): (
+                200, {"status": "ahead"},
+            ),
+        }
+        status = health._get_deployment_status(
+            self._gh(routes), REPO, self.pr, [], {}, [], [self.DEPLOY_REPO],
+            seen=[self.pr, self.revert_pr],
+        )
+        self.assertEqual(status, "deployed")
+
+    def test_pin_ship_repos_error_and_invalid_sha_fallbacks(self):
+        pulls_path = "/repos/%s/pulls?state=closed&sort=updated&direction=desc&per_page=100" % self.DEPLOY_REPO
+        files_path = "/repos/%s/pulls/55/files" % self.DEPLOY_REPO
+        commit_path = "/repos/%s/commits/abcdef123456" % REPO
+        base = {
+            pulls_path: (200, [{"number": 55, "merged_at": "2026-10-01T02:00:00Z"}]),
+            files_path: (200, [{"patch": "+  published-from: %s abcdef123456\n" % REPO}]),
+            commit_path: (200, {"sha": "not-a-full-sha"}),
+        }
+        # Invalid SHA rejected by COMMIT_RE.
+        self.assertEqual(
+            health._get_deployment_status(self._gh(base), REPO, self.pr, [], {}, [], [self.DEPLOY_REPO]),
+            "merged, not deployed",
+        )
+        # 422 / 404 / GitHubError on commit, files, and pulls endpoints fall back silently.
+        for path, failure in (
+            (commit_path, (422, {})),
+            (commit_path, (404, {})),
+            (commit_path, health.GitHubError("commit err")),
+            (files_path, (404, {})),
+            (files_path, health.GitHubError("files err")),
+            (pulls_path, (404, {})),
+            (pulls_path, health.GitHubError("pulls err")),
+        ):
+            routes = dict(base)
+            routes[path] = failure
+            self.assertEqual(
+                health._get_deployment_status(self._gh(routes), REPO, self.pr, [], {}, [], [self.DEPLOY_REPO]),
+                "merged, not deployed",
+            )
+        # RateLimited propagates from pin lookups.
+        for path in (pulls_path, files_path, commit_path):
+            routes = dict(base)
+            routes[path] = health.RateLimited("rate limited", 429, "", 0)
+            with self.assertRaises(health.RateLimited):
+                health._get_deployment_status(self._gh(routes), REPO, self.pr, [], {}, [], [self.DEPLOY_REPO])
+
+
 class CompareMemo(unittest.TestCase):
     """A compare answer for a pair of commits never changes, so it is asked
     once; a 404 or an error is asked again (loom#2357)."""

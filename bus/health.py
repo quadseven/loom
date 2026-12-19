@@ -345,73 +345,133 @@ def _default_branch(gh: GitHub, repo: str) -> Optional[str]:
     return resp.data.get("default_branch")
 
 
-def _get_deployment_status(gh: GitHub, repo: str, pr: Dict[str, Any],
-                           ship_on_merge: List[str],
-                           ship_workflows: Dict[str, str],
-                           ship_path_workflows: List[str],
-                           pin_ship_repos: List[str],
-                           seen: Optional[List[Dict[str, Any]]] = None) -> str:
-    """Determine deployment status for a merged PR. `seen` holds the ticket's
-    other merged pull requests, among which a later revert is looked for."""
-    seen = seen or []
-    pr_number = int(pr["number"])
-    merge_sha = str(pr["merge_commit_sha"])
-    
-    # Check if repo ships on merge
-    if repo in ship_on_merge:
-        branch = _default_branch(gh, repo)
-        if branch and not _reverted(gh, repo, pr, seen, branch):
-            return "deployed"
-    
-    # Check if repo has deploy workflow
-    if repo in ship_workflows:
-        branch = _default_branch(gh, repo)
-        if branch:
-            workflow = ship_workflows[repo]
-            runs = _deploy_runs(gh, repo, workflow, branch)
-            if runs:
-                by_sha = {str(r["head_sha"]): r for r in runs}
-                newest = max(runs, key=lambda r: str(r.get("created_at") or ""))
-                run = _covering_run(gh, repo, pr, by_sha, newest)
-                if run and not _reverted(gh, repo, pr, seen, str(run["head_sha"])):
-                    return "deployed"
-    
-    # Check if repo has path-based deploy workflows
-    if repo in ship_path_workflows:
-        branch = _default_branch(gh, repo)
-        if branch:
-            # Simplified: check if any deploy workflow has a successful run
-            # In reality, we'd check paths filter, but that's complex
-            # For now, check all workflows in the repo
-            try:
-                workflows_resp = gh.rest("GET", "/repos/%s/actions/workflows" % repo)
-            except RateLimited:
-                raise
-            except (GitHubError, ValueError, TypeError, AttributeError):
-                workflows_resp = None
-            if workflows_resp and workflows_resp.status != 404 and isinstance(workflows_resp.data, dict):
-                workflows = workflows_resp.data.get("workflows")
-                if isinstance(workflows, list):
-                    for wf in workflows:
-                        if not isinstance(wf, dict):
-                            continue
-                        wf_file = wf.get("path", "")
-                        if not wf_file.endswith(".yml") and not wf_file.endswith(".yaml"):
-                            continue
-                        wf_name = os.path.basename(wf_file)
-                        runs = _deploy_runs(gh, repo, wf_name, branch)
-                        if runs:
-                            by_sha = {str(r["head_sha"]): r for r in runs}
-                            newest = max(runs, key=lambda r: str(r.get("created_at") or ""))
-                            run = _covering_run(gh, repo, pr, by_sha, newest)
-                            if run and not _reverted(gh, repo, pr, seen, str(run["head_sha"])):
-                                return "deployed"
-    
-    # Check if repo is deployed via pin PR in a deployment repo
+def _workflow_run_deployed(gh: GitHub, repo: str, pr: Dict[str, Any],
+                           seen: List[Dict[str, Any]], workflow: str,
+                           branch: str) -> bool:
+    """Check whether a workflow has a non-reverted deploy run covering the PR."""
+    runs = _deploy_runs(gh, repo, workflow, branch)
+    if not runs:
+        return False
+    by_sha = {str(r["head_sha"]): r for r in runs}
+    newest = max(runs, key=lambda r: str(r.get("created_at") or ""))
+    run = _covering_run(gh, repo, pr, by_sha, newest)
+    return bool(run and not _reverted(gh, repo, pr, seen, str(run["head_sha"])))
+
+
+def _deployed_via_ship_on_merge(gh: GitHub, repo: str, pr: Dict[str, Any],
+                                seen: List[Dict[str, Any]]) -> bool:
+    """Check deployment for a repo that ships on merge to its default branch."""
+    branch = _default_branch(gh, repo)
+    return bool(branch and not _reverted(gh, repo, pr, seen, branch))
+
+
+def _deployed_via_ship_workflow(gh: GitHub, repo: str, pr: Dict[str, Any],
+                                seen: List[Dict[str, Any]],
+                                workflow: str) -> bool:
+    """Check deployment for a repo with a named deploy workflow."""
+    branch = _default_branch(gh, repo)
+    if not branch:
+        return False
+    return _workflow_run_deployed(gh, repo, pr, seen, workflow, branch)
+
+
+def _repo_workflow_names(gh: GitHub, repo: str) -> List[str]:
+    """List YAML workflow basenames configured in a repository."""
+    try:
+        resp = gh.rest("GET", "/repos/%s/actions/workflows" % repo)
+    except RateLimited:
+        raise
+    except (GitHubError, ValueError, TypeError, AttributeError):
+        return []
+    if resp.status == 404 or not isinstance(resp.data, dict):
+        return []
+    workflows = resp.data.get("workflows")
+    if not isinstance(workflows, list):
+        return []
+    names: List[str] = []
+    for wf in workflows:
+        if not isinstance(wf, dict):
+            continue
+        wf_file = str(wf.get("path") or "")
+        if wf_file.endswith(".yml") or wf_file.endswith(".yaml"):
+            names.append(os.path.basename(wf_file))
+    return names
+
+
+def _deployed_via_path_workflows(gh: GitHub, repo: str, pr: Dict[str, Any],
+                                 seen: List[Dict[str, Any]]) -> bool:
+    """Check deployment for a repo with path-based deploy workflows."""
+    branch = _default_branch(gh, repo)
+    if not branch:
+        return False
+    # Simplified: check if any deploy workflow has a successful run
+    # In reality, we'd check paths filter, but that's complex
+    # For now, check all workflows in the repo
+    for wf_name in _repo_workflow_names(gh, repo):
+        if _workflow_run_deployed(gh, repo, pr, seen, wf_name, branch):
+            return True
+    return False
+
+
+def _published_shas_in_patch(patch: str, repo: str) -> List[str]:
+    """Extract short SHAs from published-from lines matching repo."""
+    shas: List[str] = []
+    repo_lower = repo.lower()
+    for line in patch.split("\n"):
+        if "published-from:" not in line:
+            continue
+        parts = line.split("published-from:")[-1].strip().split()
+        if len(parts) >= 2 and parts[0].lower() == repo_lower:
+            shas.append(parts[1])
+    return shas
+
+
+def _pin_commit_carries(gh: GitHub, repo: str, merge_sha: str,
+                        short_sha: str) -> bool:
+    """Check if the resolved commit for short_sha carries merge_sha."""
+    try:
+        commit_resp = gh.rest("GET", "/repos/%s/commits/%s" % (repo, short_sha))
+    except RateLimited:
+        raise
+    except (GitHubError, ValueError, TypeError, AttributeError):
+        return False
+    if commit_resp.status in (404, 422) or not isinstance(commit_resp.data, dict):
+        return False
+    revision = str(commit_resp.data.get("sha") or "")
+    return bool(COMMIT_RE.fullmatch(revision) and _carries(gh, repo, merge_sha, revision))
+
+
+def _pin_pr_deploys(gh: GitHub, deploy_repo: str, pin: Dict[str, Any],
+                    repo: str, merge_sha: str) -> bool:
+    """Check whether a merged pin PR's files deploy merge_sha."""
+    try:
+        files_resp = gh.rest("GET", "/repos/%s/pulls/%d/files" % (deploy_repo, int(pin["number"])))
+    except RateLimited:
+        raise
+    except (GitHubError, ValueError, TypeError, AttributeError):
+        return False
+    if files_resp.status == 404 or not isinstance(files_resp.data, list):
+        return False
+    for f in files_resp.data:
+        if not isinstance(f, dict):
+            continue
+        # Look for published-from comment with repo and short SHA
+        # Pattern: +    published-from: owner/name abcdef123456
+        for short_sha in _published_shas_in_patch(str(f.get("patch") or ""), repo):
+            if _pin_commit_carries(gh, repo, merge_sha, short_sha):
+                return True
+    return False
+
+
+def _deployed_via_pin_repos(gh: GitHub, repo: str, merge_sha: str,
+                            pin_ship_repos: List[str]) -> bool:
+    """Check whether any deployment repo has a merged pin PR carrying merge_sha."""
     for deploy_repo in pin_ship_repos:
-        # Get merged pin PRs in deployment repo
         try:
-            pins_resp = gh.rest("GET", "/repos/%s/pulls?state=closed&sort=updated&direction=desc&per_page=100" % deploy_repo)
+            pins_resp = gh.rest(
+                "GET",
+                "/repos/%s/pulls?state=closed&sort=updated&direction=desc&per_page=100" % deploy_repo,
+            )
         except RateLimited:
             raise
         except (GitHubError, ValueError, TypeError, AttributeError):
@@ -421,41 +481,30 @@ def _get_deployment_status(gh: GitHub, repo: str, pr: Dict[str, Any],
         for pin in pins_resp.data:
             if not isinstance(pin, dict) or not pin.get("merged_at"):
                 continue
-            # Check pin PR files for published-from comment
-            try:
-                files_resp = gh.rest("GET", "/repos/%s/pulls/%d/files" % (deploy_repo, int(pin["number"])))
-            except RateLimited:
-                raise
-            except (GitHubError, ValueError, TypeError, AttributeError):
-                continue
-            if files_resp.status == 404 or not isinstance(files_resp.data, list):
-                continue
-            for f in files_resp.data:
-                if not isinstance(f, dict):
-                    continue
-                patch = str(f.get("patch") or "")
-                # Look for published-from comment with repo and short SHA
-                # Pattern: +    published-from: owner/name abcdef123456
-                for line in patch.split("\n"):
-                    if "published-from:" in line:
-                        parts = line.split("published-from:")[-1].strip().split()
-                        if len(parts) >= 2:
-                            pub_repo = parts[0]
-                            short_sha = parts[1]
-                            if pub_repo.lower() == repo.lower():
-                                # Check if this commit carries our merge commit
-                                try:
-                                    commit_resp = gh.rest("GET", "/repos/%s/commits/%s" % (repo, short_sha))
-                                except RateLimited:
-                                    raise
-                                except (GitHubError, ValueError, TypeError, AttributeError):
-                                    continue
-                                if commit_resp.status not in (404, 422) and isinstance(commit_resp.data, dict):
-                                    revision = str(commit_resp.data.get("sha") or "")
-                                    if COMMIT_RE.fullmatch(revision) and _carries(gh, repo, merge_sha, revision):
-                                        return "deployed"
-    
-    # If we got here, the PR is merged but not confirmed deployed
+            if _pin_pr_deploys(gh, deploy_repo, pin, repo, merge_sha):
+                return True
+    return False
+
+
+def _get_deployment_status(gh: GitHub, repo: str, pr: Dict[str, Any],
+                           ship_on_merge: List[str],
+                           ship_workflows: Dict[str, str],
+                           ship_path_workflows: List[str],
+                           pin_ship_repos: List[str],
+                           seen: Optional[List[Dict[str, Any]]] = None) -> str:
+    """Determine deployment status for a merged PR. `seen` holds the ticket's
+    other merged pull requests, among which a later revert is looked for."""
+    seen = seen or []
+    merge_sha = str(pr["merge_commit_sha"])
+
+    if repo in ship_on_merge and _deployed_via_ship_on_merge(gh, repo, pr, seen):
+        return "deployed"
+    if repo in ship_workflows and _deployed_via_ship_workflow(gh, repo, pr, seen, ship_workflows[repo]):
+        return "deployed"
+    if repo in ship_path_workflows and _deployed_via_path_workflows(gh, repo, pr, seen):
+        return "deployed"
+    if _deployed_via_pin_repos(gh, repo, merge_sha, pin_ship_repos):
+        return "deployed"
     return "merged, not deployed"
 
 
