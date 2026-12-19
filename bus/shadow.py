@@ -31,6 +31,17 @@ operator ruling of 2026-10-31). The station names the one ticket in code
 (evidence_close()), so no label, no argument and no other process can ask for
 it, and the request is still recorded as acted. Merges stay held.
 
+One merge shape passes, on the operator's list: a pull request merge
+(PUT .../pulls/N/merge; classify() folds the merge-async spelling into
+the same shape, and it passes with it) in a repo LOOM_SHADOW_MERGE_REPOS
+names is sent
+while the repo stays in shadow for everything else, closes included
+(merge_passes()). The list fails closed like the switch: unset, empty or
+malformed admits nothing. The merge it admits is recorded as acted, like
+any other irreversible request the gate lets through. bus.brain merge and
+the tick prompt read active() alone, so they go on recording merges in a
+listed repo; only a direct API call through the choke point is admitted.
+
 A request the hold cannot read (a label list, the item's current labels, a
 body of an unknown shape, a read that failed in any way) is held as the
 worst request it could be.
@@ -87,6 +98,7 @@ from . import text
 
 SWITCH = "LOOM_SHADOW"
 REPOS = "LOOM_SHADOW_REPOS"
+MERGE_REPOS = "LOOM_SHADOW_MERGE_REPOS"
 LEDGER = "LOOM_SHADOW_LEDGER"
 # The only values that turn shadow off; anything else keeps it on.
 OFF = ("0", "false", "off", "no")
@@ -252,6 +264,42 @@ def merge_refusal(repo: Optional[str], env: Optional[Mapping[str, str]] = None) 
     if repos is None:
         return base + " (shadow scope covers every repo)"
     return base
+
+
+def merge_repos(env: Optional[Mapping[str, str]] = None) -> frozenset:
+    """The repos whose pull request merges are sent while they stay in
+    shadow (LOOM_SHADOW_MERGE_REPOS, OWNER/NAME, space or comma separated).
+    Fails closed like scope(): unset, empty, or any entry that is not
+    OWNER/NAME admits no repo."""
+    try:
+        listed = _env(env).get(MERGE_REPOS)
+        names = [n for n in re.split(r"[\s,]+", str(listed or "")) if n]
+        if not names or not all(REPO_RE.fullmatch(n) for n in names):
+            return frozenset()
+        return frozenset(n.lower() for n in names)
+    except Exception:  # noqa: BLE001 - an unreadable list admits nothing
+        return frozenset()
+
+
+def merge_passes(found: Request, env: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether `found` is a pull request merge the operator has admitted
+    for its repo: the REST merge of one pull request (classify's "pr"
+    kind), in a repo merge_repos() lists, while that repo is in shadow.
+    The merge-async spelling is the same shape to classify(), so it
+    passes with it; bus.brain, its only caller, pre-checks the shadow
+    scope itself and goes on recording its merges. Every other merge
+    shape stays held: the branch-merge API, a ref or
+    contents write, and a GraphQL mutation name no single pull request
+    (a GraphQL request names no repo at all), so none of them can be
+    scoped to the list. The repo stays in shadow for every other action.
+    Fails closed: any doubt is a hold."""
+    try:
+        return (found.action == MERGE and found.kind == "pr" and found.number > 0
+                and active(found.repo, env)
+                and found.repo.lower() in merge_repos(env))
+    except Exception:  # noqa: BLE001 - any doubt is a hold
+        return False
+
 
 
 def describe(env: Optional[Mapping[str, str]] = None) -> str:
@@ -677,6 +725,8 @@ def guard(method: str, path: str, body: Any, item: Any, source: str = "",
     GitHub._rest still holds the request if it is sent anyway."""
     found = classify(method, path, body)
     if found is None or not active(found.repo or None):
+        return None
+    if merge_passes(found):
         return None
     held = held_after_read(found, item if found.check else None)
     if held is None:
