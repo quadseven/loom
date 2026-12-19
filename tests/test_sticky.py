@@ -183,9 +183,9 @@ class FindingsTests(unittest.TestCase):
 
     def test_ordinary_cell_text_is_unchanged(self):
         rows = [{"thread": "PRRT_plain", "path": "src/app.py",
-                 "outcome": "Not fixed: the retry limit already guards this path at line 40."}]
+                 "outcome": "Not fixed: the retry limit already guards this path (the one at line 40)."}]
         body = sticky.merge_findings(None, self.MARKER, rows, "a" * 40, 2)
-        self.assertIn("Not fixed: the retry limit already guards this path at line 40.", body)
+        self.assertIn("Not fixed: the retry limit already guards this path (the one at line 40).", body)
 
     def test_rows_past_the_cap_are_counted(self):
         rows = [{"thread": "PRRT_%d" % n, "path": "p.py", "outcome": "row %d" % n}

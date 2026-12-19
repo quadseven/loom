@@ -276,7 +276,10 @@ class RunnerShellTest(unittest.TestCase):
         self.assertIn('signed "$(cat "$new_file")"', sticky)
         self.assertIn("bus.signature strip", sticky)
         replies = SCRIPT[SCRIPT.index("\npost_replies() {"):]
-        self.assertIn('body="$(signed "$body")"', replies[:replies.index("\n}\n")])
+        # The reply writer posts its findings table through the signing
+        # sticky helper (loom#3857), never its own gh comment call; the
+        # signing itself is pinned on the helper above.
+        self.assertIn("upsert_sticky_comment", replies[:replies.index("\n}\n")])
 
 
 if __name__ == "__main__":

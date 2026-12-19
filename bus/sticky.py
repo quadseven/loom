@@ -151,8 +151,10 @@ def _cell(text: str, limit: int = MAX_ROW, code: bool = False) -> str:
     else:
         text = text.replace("@", "@ ")
         # The cell can carry agent text: no link, image, tag or emphasis renders.
+        # Parentheses stay as written: with brackets escaped no link syntax can
+        # form, and ordinary prose keeps its shape.
         text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        text = re.sub(r"([\\\[\]()!*_|#~])", r"\\\1", text)
+        text = re.sub(r"([\\\[\]!*_|#~])", r"\\\1", text)
     if len(text) > limit:
         text = text[:limit].rstrip() + " ..."
     return text

@@ -209,6 +209,7 @@ One line per trap that cost an agent a retry or a wrong turn: the trap, the symp
 - A test that compares a result with what the fake recorded from the same call: Elder raises `unsourced-test-oracle` (5 findings on 4 PRs, #3850, #3891, #4002); write the expected value from the ticket or the rule.
 - A text scrubber with no test that ordinary text survives: Elder raises `sanitizer-missing-negative-test` (4 findings on 3 PRs, #3792, #3850, #4004); add a case asserting plain text comes back unchanged.
 - An environment value, setting or file line passed into a shell command or a `grep` pattern unchecked: Elder raises `unvalidated-external-input` (4 findings on 4 PRs, #3753, #3877, #3985); match it against a fixed pattern first, and use `grep -F --` for literal text.
+- A file one side writes as JSON lines (a shell loop appending one compact object per line) and the other reads with one `json.loads` of the whole text raises "Extra data" and the feature silently posts nothing (the findings-table rows file, #4058); state the file's shape in both sides' tests (`tests/test_sticky.py` parse_rows cases and the driver table tests).
 
 ## How work moves here
 
