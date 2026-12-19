@@ -78,6 +78,8 @@ exit 0
 FAKE_AGENT = """#!/usr/bin/env bash
 printf '%(name)s %%s\\n' "$*" >> "$FAKE_LOG"
 printf 'env-%(name)s LOOM_FABRIC_KEY_SSM=%%s\\n' "${LOOM_FABRIC_KEY_SSM:-absent}" >> "$FAKE_LOG"
+[ -n "${FAKE_AGENT_ENV:-}" ] && printf 'direct-thread env channel=%%s event=%%s\\n' \\
+  "${LOOM_DIRECT_THREAD_CHANNEL:-}" "${LOOM_DIRECT_THREAD_EVENT:-}" >> "$FAKE_LOG"
 printf 'cwd %%s\\n' "$PWD" >> "$FAKE_LOG"
 printf 'gh-path-%(name)s %%s\\n' "$(command -v gh)" >> "$FAKE_LOG"
 [ -z "${FAKE_%(var)s_OUT:-}" ] || printf '%%s\\n' "$FAKE_%(var)s_OUT"
@@ -117,10 +119,14 @@ printf 'buzz %s\\n' "$*" >> "$FAKE_LOG"
 exit "${FAKE_BUZZ_EXIT:-0}"
 """
 
+DIRECT_THREAD_CHANNEL = "116b0815-4938-4486-a5b6-e213f6a24d1f"
+DIRECT_THREAD_EVENT = (
+    "4835ea7e5bd9abda0b1c28934e8e91d98ad4a417ef541737478e6f1275c5a70d"
+)
 DIRECT_THREAD_CMD = (
     "buzz messages thread "
-    "--channel 116b0815-4938-4486-a5b6-e213f6a24d1f "
-    "--event 4835ea7e5bd9abda0b1c28934e8e91d98ad4a417ef541737478e6f1275c5a70d"
+    "--channel %s "
+    "--event %s" % (DIRECT_THREAD_CHANNEL, DIRECT_THREAD_EVENT)
 )
 
 # Fake sandbox-exec: saves the profile, drops "-p PROFILE" and runs the
@@ -1134,6 +1140,24 @@ class BrainTickTest(unittest.TestCase):
         self.assertIn(DIRECT_THREAD_CMD, claude[0])
         self.assertIn(err, claude[0])
         self.assertIn("tick journal", claude[0])
+
+    def test_the_tick_agent_gets_the_direct_thread_ids_the_wrapper_resolved(self):
+        # The tick's own Step 0 read runs from its environment (docs/MUSE.md),
+        # so the wrapper hands it the values it resolved, set or defaulted.
+        channel = "0f0e0d0c-0b0a-0908-0706-050403020100"
+        event = "f" * 64
+        run, calls = self.tick(LOOM_DIRECT_THREAD_CHANNEL=channel,
+                               LOOM_DIRECT_THREAD_EVENT=event,
+                               FAKE_AGENT_ENV="1")
+        self.assertEqual(0, run.returncode, run.stderr)
+        self.assertIn("direct-thread env channel=%s event=%s" % (channel, event),
+                      calls)
+
+    def test_the_tick_agent_gets_the_default_direct_thread_ids_when_none_are_set(self):
+        run, calls = self.tick(FAKE_AGENT_ENV="1")
+        self.assertEqual(0, run.returncode, run.stderr)
+        self.assertIn("direct-thread env channel=%s event=%s"
+                      % (DIRECT_THREAD_CHANNEL, DIRECT_THREAD_EVENT), calls)
 
     def test_malformed_direct_thread_ids_are_rejected_without_echoing_them(self):
         for setting, value in (

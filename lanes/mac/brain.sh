@@ -435,6 +435,11 @@ esac
 # not to run the read again, so the tick does not repeat the same error.
 DIRECT_THREAD_CHANNEL="${LOOM_DIRECT_THREAD_CHANNEL:-116b0815-4938-4486-a5b6-e213f6a24d1f}"
 DIRECT_THREAD_EVENT="${LOOM_DIRECT_THREAD_EVENT:-4835ea7e5bd9abda0b1c28934e8e91d98ad4a417ef541737478e6f1275c5a70d}"
+# The tick's own Step 0 read (docs/MUSE.md) takes both ids from its
+# environment, so the agent gets the same resolved values this pre-read used,
+# whatever the machine set.
+export LOOM_DIRECT_THREAD_CHANNEL="$DIRECT_THREAD_CHANNEL"
+export LOOM_DIRECT_THREAD_EVENT="$DIRECT_THREAD_EVENT"
 DIRECT_THREAD_NOTE=""
 check_direct_thread() {
   local out="" rc=0 cmd

@@ -14,17 +14,35 @@ documented installer or outbox installer, at the paths that script expects;
 then verify the gate with a real Muse merge. This repo alone cannot supply or
 verify that VM installation.
 
+A Muse merge stays behind that gate, under the gate's own approval rule: a
+merge by Muse counts only when, on the pull request's current head, a
+reviewer who neither opened the pull request nor authored or committed any of
+its commits approves it, by review or by a `fleet:review` verdict comment
+(docs/BRAIN.md, the merge gate's independent-review row). Muse has no direct
+merge path, and none is added. The gate's runtime inputs come from that VM's
+configuration too: it acts as a fleet bot identity whose token is minted per
+run, and its leak-scan row needs a working leak scanner and deny list to
+read. A row that cannot run fails the gate closed; pointing it at a working
+copy is configuration, never a gate change.
+
 For the direct channel, the tick's read command is the `buzz messages thread`
-command in Step 0 below, using the channel and event IDs shown there. If it
-fails, record the exact command and complete error. On the lane machine,
+command in Step 0 below, with the channel and event IDs the tick environment
+names. If it fails, record the exact command and complete error. A read that
+returns the channel's messages is not a failure, even when the tick does not
+act on them: when a prompt-injection check flags the contents the worker
+discards the read, and the honest line is `read OK, contents flagged, not
+acted on`, not `cannot read`. A flagged read is not a membership or
+permission fault, so it is no reason to ask for channel membership or a new
+credential. On the lane machine,
 `lanes/mac/brain.sh` runs this read before the tick, with `LOOM_BUZZ_BIN` or
 the `buzz` on `PATH` (docs/LANES.md, The brain tick); when its prompt says
 the read already failed, report that and do not run it again. A private-channel
 membership or permission error requires an operator to add Muse's existing
 public key to that channel; do not generate or give Muse another credential.
-This checkout cannot determine whether the failure is membership, permission,
-or another cause, and it does not contain the failing output. After access is
-fixed, verify that a test mention is read and answered within one tick.
+This checkout cannot determine whether a real read failure is membership,
+permission, or another cause, and it does not contain the failing output.
+After access is fixed, verify that a test mention is read and answered within
+one tick.
 
 At the start of each tick, run `git -C loom pull`. Clone
 `https://github.com/quadseven/loom` into `loom` first if it is not present.
@@ -32,11 +50,13 @@ Run every command from that checkout.
 
 Step 0 of every tick, the :10 build tick and the :40 brain tick alike: read
 your direct thread first. Run `buzz messages thread --channel
-116b0815-4938-4486-a5b6-e213f6a24d1f --event
-4835ea7e5bd9abda0b1c28934e8e91d98ad4a417ef541737478e6f1275c5a70d`. Answer
-every message there that mentions you and has no reply from you, in the same
-tick, in that thread: `ack` plus the result, or `blocked: <step, exact
-command, exact error>`. Then continue with the tick.
+"$LOOM_DIRECT_THREAD_CHANNEL" --event "$LOOM_DIRECT_THREAD_EVENT"`, the
+channel id and thread root event id the tick environment carries: the
+wrapper validates their shapes and exports them, and a malformed value makes
+its note say so, so report that configuration error and continue the tick
+without the read. Answer every message there that mentions you and has no
+reply from you, in the same tick, in that thread: `ack` plus the result, or
+`blocked: <step, exact command, exact error>`. Then continue with the tick.
 
 Muse writes only as the agent-meta-muse App, in both ticks: never as the
 Loom Brain App, whose credentials belong to the lane machine's scheduled
