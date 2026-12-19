@@ -10721,6 +10721,8 @@ class Station:
         elif not needs_human(names):
             try:
                 settled = brief_check.person_hold_settled(self.gh, repo, issue, self.s.authors)
+            except RateLimited:
+                raise
             except (GitHubError, OSError):
                 _say("could not read the settled person hold for %s#%d; keeping the person ask"
                      % (repo, number))

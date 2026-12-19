@@ -11080,6 +11080,15 @@ class OutcomeTest(Base):
             self.run_pass()
         self.assertEqual(set(self.fake.names(12)), {"loom:ticket", "loom:queued", "needs:human"})
 
+    def test_a_rate_limited_settled_hold_read_stops_the_park(self):
+        self.finished("failed")
+        worker = station.Station(GitHub("token", transport=self.fake), self.settings)
+        with mock.patch.object(station.brief_check, "person_hold_settled",
+                               side_effect=station.RateLimited("GET -> 403", 403, "", 0)):
+            with self.assertRaises(station.RateLimited):
+                worker._report_operator_park(REPO, 12, "codex")
+        self.assertNotIn("needs:human", self.fake.names(12))
+
     def test_evidence_close_stop_tolerates_a_blocked_ask(self):
         worker = station.Station(GitHub("token", transport=self.fake), self.settings)
         state = {"closes": [{"repo": REPO, "number": 12}]}
