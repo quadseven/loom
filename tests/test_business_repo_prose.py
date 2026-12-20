@@ -283,6 +283,14 @@ class BusinessRepoProseCheck(unittest.TestCase):
                                           "See https://example.com/elsewhere for details.")
         self.assert_rule(text, "url_outside_sources")
 
+    def test_a_stale_source_is_a_warning_never_a_failure(self):
+        """A source accessed more than a year ago must not fail the base
+        check: freshness rules are warnings only, so time cannot turn a
+        green base red (docs/BUSINESS-MODE.md, section 8, 'Time and the base
+        check')."""
+        text = fixture_document().replace("| 2026-12-03 |", "| 2025-05-06 |")
+        self.assert_passes(text)
+
     def test_two_hundred_documents_finish_within_ten_seconds(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

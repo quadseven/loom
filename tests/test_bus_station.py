@@ -34,6 +34,7 @@ from bus import labels as labels_module  # noqa: E402
 from bus.github import AppToken, GitHub, GitHubError, RateLimited, TargetReached  # noqa: E402
 from shadow_env import setUpModule, tearDownModule  # noqa: E402,F401
 from bus import handoff, workersai  # noqa: E402
+from bus import source_refresh  # noqa: E402
 from unstamped import bare
 
 REPO = "example-owner/example-repo"
@@ -440,6 +441,19 @@ class FakeGitHub:
             self.comments[number] = []
             self.digest_issues = [{"number": number,
                                    "labels": [{"name": "loom:business-digest"}]}]
+            return reply(201, made)
+        if method == "POST" and rest == "issues" and str(data.get("title", "")).startswith(
+                ("Refresh a stale source", "Refresh an expired fact")):
+            number = max(self.issues.keys(), default=0) + 1
+            made = {"number": number, "id": 1000 + number, "title": data["title"],
+                    "body": data["body"], "state": "open",
+                    "labels": [{"name": label} for label in data["labels"]],
+                    "user": {"login": "alice-example"},
+                    "html_url": "https://github.com/%s/issues/%d" % (REPO, number)}
+            self.issues[number] = made
+            self.events[number] = []
+            self.comments[number] = []
+            self.created.append(data)
             return reply(201, made)
         if method == "POST" and rest == "issues":
             if (data.get("title") == "Add the repository validation contract"
@@ -18654,6 +18668,220 @@ class BusinessDigestTest(Base):
             fh.write(json.dumps({"at": int(this_week), "slot": "anthropic-1", "cost_usd": 7.5}) + "\n")
         self.runner().business_digest()
         self.assertIn("Weekly cap: $100.00; spent this week: $7.50.", self.digest_body())
+
+
+FACTS_TABLE = ("| fact | source | read | expires |\n"
+               "|---|---|---|---|\n"
+               "| The market is 4B USD | S1 | 2030-01-01 | %s |\n"
+               "| The contender ships in June | S1 | 2030-05-01 | 2031-01-01 |\n")
+
+
+class BusinessRefreshTest(Base):
+    """The weekly source refresh pass: re-read each cited source, compare the
+    page hash with the recorded one, open at most three refresh tickets a
+    week, and leave the rest and the expired facts to the digest."""
+
+    def setUp(self):
+        super().setUp()
+        self.settings.business_repos = [REPO]
+        self.fetch_pages = {}
+
+    def fetch(self, url):
+        sha = self.fetch_pages.get(url)
+        if sha is None:
+            return source_refresh.ReadResult(url, False, None)
+        return source_refresh.ReadResult(url, True, sha)
+
+    def runner(self, now=MONDAY):
+        gh = GitHub("token", transport=self.fake)
+        return station.Station(gh, self.settings, now=now, source_fetch=self.fetch)
+
+    def digest_number(self):
+        return self.fake.digest_issues[0]["number"]
+
+    def digest_body(self):
+        return self.fake.issues[self.digest_number()]["body"]
+
+    def refresh_tickets(self):
+        return [c for c in self.fake.created
+                if str(c.get("title", "")).startswith(
+                    ("Refresh a stale source", "Refresh an expired fact"))]
+
+    def document(self, sources):
+        rows = "\n".join(
+            "| [S%d] | https://example.com/report-%d | Example publisher | primary "
+            "| 2030-05-01 | A short source quote. |" % (n, n) for n in sources)
+        table = ("| id | url | publisher | kind | accessed date | quote |\n"
+                 "|---|---|---|---|---|---|\n" + rows + "\n")
+        return ("# The market study\n\n## Findings\n\nThe reviewed market evidence "
+                "changed in 2025 [S1].\n\n## Sources\n\n" + table)
+
+    def fixture(self, sources=(1,), facts=None):
+        self.fake.epics = [
+            {"number": 30, "title": "Which manufacturers could make product X",
+             "body": "Done-when: a decision memo is merged\n",
+             "state": "open", "labels": [{"name": "epic"}]},
+        ]
+        if sources is not None:
+            self.fake.big_files["research/market.md"] = self.document(sources)
+        if facts is not None:
+            self.fake.head_files["facts.md"] = facts
+
+    def expire_fact(self):
+        """One fact's expires date moves into the past between passes."""
+        self.fake.head_files["facts.md"] = FACTS_TABLE % "2030-01-15"
+
+    def pages(self, live):
+        """A fetch page for every source: None reads as a dead link."""
+        return {"https://example.com/report-%d" % n: sha
+                for n, sha in live.items()}
+
+    def test_a_changed_page_opens_one_ticket_naming_document_source_and_hashes(self):
+        self.fixture(sources=(1,))
+        self.fetch_pages = self.pages({1: "a" * 64})
+        self.runner().business_refresh()
+        # The first pass only records the page hash; nothing went stale yet.
+        self.assertEqual([], self.refresh_tickets())
+        self.assertEqual([], self.fake.factory_incidents)
+        self.fetch_pages = self.pages({1: "b" * 64})
+        self.runner().business_refresh()
+        tickets = self.refresh_tickets()
+        self.assertEqual(1, len(tickets))
+        self.assertIn("research/market.md", tickets[0]["title"])
+        self.assertIn("S1", tickets[0]["title"])
+        body = tickets[0]["body"]
+        self.assertIn("research/market.md", body)
+        self.assertIn("S1", body)
+        self.assertIn("a" * 64, body)
+        self.assertIn("b" * 64, body)
+        self.assertIn("Part of #30", body)
+        # A second pass opens no duplicate.
+        self.runner().business_refresh()
+        self.assertEqual(1, len(self.refresh_tickets()))
+
+    def test_at_most_three_refresh_tickets_a_week_and_the_remainder_in_the_digest(self):
+        self.fixture(sources=(1, 2, 3, 4, 5), facts=FACTS_TABLE % "2031-01-01")
+        self.fetch_pages = self.pages({n: "a" * 64 for n in range(1, 6)})
+        self.runner().business_refresh()
+        self.assertEqual([], self.refresh_tickets())
+        self.fetch_pages = self.pages({1: None, 2: None,
+                                       3: "c" * 64, 4: "d" * 64, 5: "e" * 64})
+        self.expire_fact()
+        st = self.runner()
+        st.business_refresh()
+        st.business_digest()
+        tickets = self.refresh_tickets()
+        self.assertEqual(3, len(tickets))
+        named = " ".join(t["title"] for t in tickets)
+        self.assertIn("S1", named)
+        self.assertIn("S2", named)
+        self.assertIn("S3", named)
+        self.assertNotIn("S4", named)
+        self.assertNotIn("S5", named)
+        body = self.digest_body()
+        self.assertIn("## Sources still stale", body)
+        self.assertIn("research/market.md S4 (changed)", body)
+        self.assertIn("research/market.md S5 (changed)", body)
+        self.assertIn("## Facts past their expires date", body)
+        self.assertIn("The market is 4B USD (S1) expired 2030-01-15", body)
+        self.assertNotIn("The contender ships in June", body)
+        # The refresh tickets sit under the repo's current epic.
+        self.assertIn("Part of #30", tickets[0]["body"])
+
+    def test_a_dead_source_files_a_ticket_and_never_an_incident_or_hold(self):
+        self.fixture(sources=(1,))
+        self.fetch_pages = self.pages({1: "a" * 64})
+        self.runner().business_refresh()
+        self.fetch_pages = self.pages({})
+        self.runner().business_refresh()
+        self.assertEqual(1, len(self.refresh_tickets()))
+        # A dead link is a finding, never a base-check failure: no incident
+        # is filed and no existing issue is touched.
+        self.assertEqual([], self.fake.factory_incidents)
+        self.assertEqual([], self.fake.edits)
+        self.runner().business_digest()
+        # The ticket owns the dead source, so the remainder lists nothing;
+        # the digest's epic rollup shows the ticket it opened.
+        self.assertIn("- none", self.digest_body())
+        self.assertIn("#1 Refresh a stale source: research/market.md S1 - open",
+                      self.digest_body())
+
+    def test_without_an_open_epic_the_findings_land_in_the_digest(self):
+        self.fixture(sources=(1,))
+        self.fake.epics = []
+        self.fetch_pages = self.pages({1: "a" * 64})
+        self.runner().business_refresh()
+        self.fetch_pages = self.pages({1: "b" * 64})
+        self.runner().business_refresh()
+        self.assertEqual([], self.refresh_tickets())
+        self.runner().business_digest()
+        self.assertIn("research/market.md S1 (changed)", self.digest_body())
+
+    def test_a_repo_without_documents_or_facts_runs_clean(self):
+        self.fixture(sources=None)
+        st = self.runner()
+        st.business_refresh()
+        st.business_digest()
+        self.assertEqual([], self.refresh_tickets())
+        body = self.digest_body()
+        self.assertIn("## Sources still stale", body)
+        self.assertIn("## Facts past their expires date", body)
+
+    def test_a_repo_dropped_from_the_business_repos_loses_its_ledger_entry(self):
+        self.fixture(sources=(1,))
+        self.fetch_pages = self.pages({1: "a" * 64})
+        st = self.runner()
+        path = os.path.join(st.state, station.BUSINESS_SOURCES_FILE)
+        os.makedirs(st.state, exist_ok=True)
+        with open(path, "w") as fh:
+            json.dump({"quadseven/retired-business": {"week": "1", "ticketed": [],
+                                                      "sources": {}, "findings": []}}, fh)
+        st.business_refresh()
+        with open(path) as fh:
+            ledger = json.load(fh)
+        self.assertEqual([REPO], sorted(ledger))
+
+
+class SourceReaderHostTest(unittest.TestCase):
+    """The default page reader refuses a cited URL whose host is not public
+    before any request leaves the station."""
+
+    @staticmethod
+    def addresses(*ips):
+        return lambda host, port, **kw: [(2, 1, 6, "", (ip, port)) for ip in ips]
+
+    def assert_refused_without_a_request(self, url, resolved=None):
+        patches = [mock.patch("http.client.HTTPSConnection",
+                              side_effect=AssertionError("no request may leave"))]
+        if resolved is not None:
+            patches.append(mock.patch.object(source_refresh.socket, "getaddrinfo",
+                                             side_effect=self.addresses(*resolved)))
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            result = source_refresh.read(url)
+        self.assertEqual(source_refresh.ReadResult(url, False, None), result)
+
+    def test_loopback_private_and_metadata_literals_are_refused(self):
+        for url in ("https://127.0.0.1/", "https://[fd00::5]/page",
+                    "https://169.254.169.254/latest/meta-data/",
+                    "https://[::1]/", "https://[::ffff:127.0.0.1]/"):
+            with self.subTest(url=url):
+                self.assert_refused_without_a_request(url)
+
+    def test_a_name_that_resolves_to_a_private_address_is_refused(self):
+        self.assert_refused_without_a_request(
+            "https://intranet.example.com/report", resolved=("93.184.216.34", "fd00::5"))
+
+    def test_a_name_that_resolves_only_to_public_addresses_is_allowed(self):
+        with mock.patch.object(source_refresh.socket, "getaddrinfo",
+                               side_effect=self.addresses("93.184.216.34")):
+            self.assertTrue(source_refresh.public_host("example.com", None))
+
+    def test_a_name_that_does_not_resolve_is_refused(self):
+        with mock.patch.object(source_refresh.socket, "getaddrinfo",
+                               side_effect=OSError("no such host")):
+            self.assertFalse(source_refresh.public_host("missing.example", None))
 
 
 class PinnedPinPassTest(Base):
