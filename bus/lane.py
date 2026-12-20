@@ -596,6 +596,45 @@ def _what(body: str) -> str:
     return match.group(1).strip() if match else ""
 
 
+def _ticket_facts(gh: GitHub, repo: str, issue: Dict[str, Any],
+                  number: int) -> Optional[hunt_plan.EpicFacts]:
+    """The epic facts of one ticket, or None when a read fails: the review
+    bot's own fetch fails open on a ticket it cannot read, and so does the
+    runner's (a GitHub blip must not stop a lane). A rate limit surfaces:
+    sustained throttling must not wave every gate through."""
+    try:
+        if int(issue.get("number") or 0) == number:
+            read = issue
+        else:
+            read = gh.rest("GET", "/repos/%s/issues/%d" % (repo, number)).data or {}
+        parent = None
+        answer = gh.rest("GET", "/repos/%s/issues/%d/parent" % (repo, number),
+                         ok=(404,))
+        if isinstance(answer.data, dict) and answer.data.get("number"):
+            parent = int(answer.data["number"])
+        return hunt_plan.EpicFacts.from_issue(read, parent_number=parent)
+    except RateLimited:
+        raise
+    except GitHubError:
+        return None
+
+
+def _epic_gate(gh: GitHub, repo: str, issue: Dict[str, Any], body: str) -> None:
+    """Refuse a body whose ticket belongs to no epic: the review bot's
+    blocking epic check fails it once the marker skip closes (loom#3848),
+    so the runner names the remedy here, before the pull request opens.
+    A ticket whose facts cannot be read is skipped, not refused."""
+    known: Dict[int, hunt_plan.EpicFacts] = {}
+    for number in hunt_plan.named_tickets(body, repo=repo):
+        made = _ticket_facts(gh, repo, issue, number)
+        if made is not None:
+            known[made.number] = made
+    orphans = hunt_plan.epic_problems(body, known, repo=repo)
+    if orphans:
+        raise ValueError("the pull request body would fail the review bot's epic "
+                         "check: " + "; ".join(orphans))
+
+
 def pr_body(repo: str, issue: Dict[str, Any], kind: str, counts: Dict[str, int],
             lane: str = "muse", risk_text: str = "") -> str:
     """The pull request body every lane writes (lanes/run_lane.sh pr_body,
@@ -649,6 +688,7 @@ def open_pr(gh: GitHub, repo: str, number: int, base: str,
                              str(issue.get("body") or ""), kind == "sensitive")
     body = pr_body(repo, issue, kind, change_class.count_by_class(files, patterns),
                    risk_text=risk_line.line(risk))
+    _epic_gate(gh, repo, issue, body)
     made = gh.rest("POST", "/repos/%s/pulls" % repo, {
         "title": title or str(issue.get("title") or ""), "head": branch,
         "base": base, "body": body}).data

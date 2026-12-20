@@ -38,22 +38,40 @@ class FakeGitHub:
                            "created_at": "2026-01-01T00:00:00Z", "labels": [
                                {"name": "loom:ticket"}, {"name": "loom:queued"},
                                {"name": "lane:muse"}], "state": "open"}}
+        # The ticket's native epic parent, as GET /issues/N/parent answers;
+        # {} reads as no parent. fail_parent reads as a failed fetch.
+        self.parent = {"number": 2}
+        self.fail_parent = False
         self.comments = {4: [], 9: []}
         self.pulls = []
         self.closed = []
         self.calls = []
 
-    def rest(self, method, path, body=None, **kwargs):
-        self.calls.append((method, path, body))
-        if path == "/repos/example/project":
-            return type("Response", (), {"data": {"private": self.private,
-                                                     "default_branch": "main"}})()
+    def _read_ticket(self, method, path):
+        """The /issues/N and /issues/N/parent reads: the ticket's facts, and
+        its native epic parent ({} reads as no parent, fail_parent as a
+        failed fetch). None when the path is not one of these reads."""
+        m = re.search(r"/issues/(\d+)/parent$", path)
+        if m and method == "GET":
+            if self.fail_parent:
+                raise GitHubError("GET %s -> 500" % path, 500, "")
+            return type("Response", (), {"data": dict(self.parent)})()
         m = re.search(r"/issues/(\d+)$", path)
         if m and method == "GET":
             n = int(m.group(1))
             if n not in self.issues:
                 raise GitHubError("GET %s -> 404" % path, 404, "")
             return type("Response", (), {"data": self.issues[n]})()
+        return None
+
+    def rest(self, method, path, body=None, **kwargs):
+        self.calls.append((method, path, body))
+        if path == "/repos/example/project":
+            return type("Response", (), {"data": {"private": self.private,
+                                                     "default_branch": "main"}})()
+        answered = self._read_ticket(method, path)
+        if answered is not None:
+            return answered
         m = re.search(r"/issues/(\d+)/labels$", path)
         if m and method == "PUT":
             n = int(m.group(1))
@@ -348,10 +366,35 @@ class RemoteLaneTests(unittest.TestCase):
             x for c in gh.calls if c[0] == "POST" and "/labels" in c[1] for x in c[2]["labels"]])
         self.assertEqual(hunt_plan.problems(body), [])
         self.assertTrue(body.rstrip().endswith(signature.line("muse")))
-        self.assertIn("Refs example/project" "#4\n\n" + signature.line("muse"), body)
+        self.assertIn("Refs #4\n\n" + signature.line("muse"), body)
         self.assertEqual(body.count("Signed: "), 1)
         self.assertIsNone(re.search(r"\b(close[sd]?|fix(es|ed)?|resolve[sd]?)\s+#\d", body, re.I))
         self.assertIn("loom:pr", labels(gh))
+
+    def test_a_pr_whose_ticket_belongs_to_no_epic_opens_nothing(self):
+        # The review bot's strict check fails a body whose ticket is an
+        # orphan (not an epic, no parent, no Part of line), so the runner
+        # names the remedy here instead of opening a body that fails there.
+        gh = FakeGitHub()
+        gh.parent = {}
+        with self.assertRaisesRegex(ValueError, "no epic"):
+            self.open_pr(gh)
+        self.assertFalse([c for c in gh.calls if c[0] == "POST" and c[1].endswith("/pulls")])
+
+    def test_a_ticket_declared_under_an_epic_in_its_body_opens(self):
+        gh = FakeGitHub()
+        gh.parent = {}
+        gh.issues[4]["body"] = BODY + "\nPart of #2\n"
+        self.open_pr(gh)
+        self.assertTrue([c for c in gh.calls if c[0] == "POST" and c[1].endswith("/pulls")])
+
+    def test_a_failed_facts_read_fails_open(self):
+        # A read failure must not freeze lanes: the review bot's own fetch
+        # fails open, and so does the runner's.
+        gh = FakeGitHub()
+        gh.fail_parent = True
+        self.open_pr(gh)
+        self.assertTrue([c for c in gh.calls if c[0] == "POST" and c[1].endswith("/pulls")])
 
     def test_a_lane_summary_in_the_tree_supplies_the_door(self):
         gh = FakeGitHub()

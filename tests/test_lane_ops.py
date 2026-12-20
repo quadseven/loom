@@ -1,6 +1,7 @@
 """Unit and integration tests for bus/lane_ops.py batched lane helpers."""
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -152,6 +153,86 @@ class PreRunOpsTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         beat = json.loads((self.loom_home / "state" / "usage" / "codex.json").read_text())
         self.assertEqual(beat["limited_models"], {"gpt-5": 1795000000})
+
+
+class EpicCheckTest(unittest.TestCase):
+    """The runner's own ask of the review bot's blocking epic question
+    (loom#3848): one cold python process that fetches each named ticket's
+    facts through gh and exits 1 only when a ticket belongs to no epic."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.body = Path(self._tmp.name) / "body.md"
+        self.repo = "example/repo"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def run_check(self, body, reads):
+        """Run epic-check with gh reads answered from READS: a JSON ticket,
+        or a failed read, for the issue; a parent link or a 404 for the
+        parent."""
+        answers = {}
+        for path, answer in reads.items():
+            if path.endswith("/parent"):
+                answers[path] = (bool(answer), answer if answer else "",
+                                 "" if answer else "HTTP 404: Not Found (gh: Not Found)")
+            elif answer:
+                answers[path] = (True, json.dumps(answer), "")
+            else:
+                answers[path] = (False, "", "HTTP 502: server error")
+
+        def fake_gh(arguments):
+            return answers[arguments[1]]
+
+        self.body.write_text(body, encoding="utf-8")
+        out = io.StringIO()
+        with patch.object(lane_ops, "_gh_json", fake_gh), \
+                contextlib.redirect_stdout(out):
+            rc = lane_ops.main(["epic-check", str(self.body), "--repo", self.repo])
+        return rc, out.getvalue()
+
+    def ticket(self, **over):
+        facts = {"number": 42, "title": "Fix the thing", "state": "open",
+                 "body": "", "labels": []}
+        facts.update(over)
+        return facts
+
+    def test_an_orphan_ticket_exits_one_and_names_the_remedy(self):
+        reads = {"repos/example/repo/issues/42": self.ticket(),
+                 "repos/example/repo/issues/42/parent": False}
+        rc, out = self.run_check("## Why\nIt broke.\n\nRefs #42\n", reads)
+        self.assertEqual(rc, 1)
+        self.assertIn("#42 belongs to no epic", out)
+        self.assertIn("Part of #", out)
+
+    def test_a_ticket_under_an_epic_passes(self):
+        reads = {"repos/example/repo/issues/42": self.ticket(),
+                 "repos/example/repo/issues/42/parent": json.dumps({"number": 7})}
+        rc, out = self.run_check("Refs #42\n", reads)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "")
+
+    def test_an_epic_ticket_needs_no_parent(self):
+        reads = {"repos/example/repo/issues/42": self.ticket(labels=[{"name": "epic"}]),
+                 "repos/example/repo/issues/42/parent": False}
+        rc, out = self.run_check("Refs #42\n", reads)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "")
+
+    def test_a_ticket_declared_in_its_own_body_under_an_epic_passes(self):
+        reads = {"repos/example/repo/issues/42": self.ticket(body="Part of #7\n"),
+                 "repos/example/repo/issues/42/parent": False}
+        rc, out = self.run_check("Refs #42\n", reads)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "")
+
+    def test_an_unreadable_ticket_fails_open(self):
+        reads = {"repos/example/repo/issues/42": False,
+                 "repos/example/repo/issues/42/parent": False}
+        rc, out = self.run_check("Refs #42\n", reads)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "")
 
 
 class PublishOpsTest(unittest.TestCase):

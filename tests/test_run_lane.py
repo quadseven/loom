@@ -101,6 +101,15 @@ if [ "$1" = api ]; then
   if [ "$2" = repos/example/repo/issues/42 ] && [ -n "${FAKE_GH_TICKET:-}" ]; then
     cat "$FAKE_GH_TICKET"; exit $?
   fi
+  # The epic gate (loom#3848) reads each named ticket's parent: it answers
+  # $FAKE_GH_PARENT (default an epic's number), or 404s when set to none.
+  case "$2" in
+    repos/example/repo/issues/*/parent)
+      parent='{"number": 2}'
+      [ -n "${FAKE_GH_PARENT:-}" ] && parent="$FAKE_GH_PARENT"
+      if [ "$parent" = none ]; then echo "HTTP 404: Not Found" >&2; exit 1; fi
+      printf '%s\\n' "$parent"; exit 0 ;;
+  esac
   # Comments the lane edits in place live in "$FAKE_LOG.comments": file ID is
   # the body, ID.on is "OWNER/NAME NUMBER". A listing prints the IDs whose body
   # starts with $MARKER; $FAKE_GH_COMMENTS_FAIL fails every comment read.
@@ -2509,7 +2518,7 @@ printf '%s\\n' '{json.dumps(event)}'
         result = self.run_lane()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.body.read_text().rstrip("\n").endswith(
-            "lane codex, model gpt-test-default.\nRefs example/repo" "#42"
+            "lane codex, model gpt-test-default.\nRefs #42"
             "\n\nSigned: lane-codex, model gpt-test-default"))
 
     def test_pr_body_writes_a_word_size_as_the_review_bots_letter(self):
@@ -2566,7 +2575,37 @@ printf '%s\\n' '{json.dumps(event)}'
             ["git", "ls-remote", "--heads", str(self.remote), "loom/42-fix-the-thing"],
             capture_output=True, text=True, check=True).stdout
         self.assertIn("refs/heads/loom/42-fix-the-thing", heads)
-        self.assertIn("\nRefs example/repo" "#42", self.body.read_text())
+        self.assertIn("\nRefs #42", self.body.read_text())
+
+    def a_brief_with_an_issue(self):
+        self.drop_brief(text=BRIEF.replace("Lane: codex\n", "Lane: codex\nIssue: example/repo" "#42\n"))
+
+    def test_a_pr_whose_ticket_belongs_to_no_epic_opens_nothing(self):
+        # The review bot's blocking epic check (loom#3848) fails a body whose
+        # ticket sits under no epic: the runner asks its own mirror of the
+        # check first and parks with the remedy, instead of costing a
+        # finished run its pull request.
+        self.a_brief_with_an_issue()
+        result = self.run_lane(FAKE_GH_PARENT="none")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("gh api repos/example/repo/issues/42/parent", self.log.read_text())
+        self.assertNotIn("gh pr create", self.log.read_text())
+        self.assertIn("belongs to no epic", result.stderr)
+        self.assertFalse(self.body.exists())
+        self.assertTrue((self.inbox / "failed" / "T042-fix-the-thing.md").exists())
+
+    def test_a_ticket_declared_under_an_epic_in_its_body_opens(self):
+        # A ticket whose own body declares its epic ("Part of #N") has no
+        # parent link for the gate to read, and the check still passes it.
+        ticket = Path(self._tmp.name) / "ticket.json"
+        ticket.write_text(json.dumps(
+            {"number": 42, "title": "Fix the thing", "state": "open",
+             "body": "## Why\nBroken.\n\nPart of #" + "7\n", "labels": []}))
+        self.a_brief_with_an_issue()
+        result = self.run_lane(FAKE_GH_PARENT="none", FAKE_GH_TICKET=str(ticket))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.body.exists(), result.stderr)
+        self.assertIn("\nRefs #42", self.body.read_text())
 
     FIX_BRANCH = "loom/42-fix-the-thing"
 

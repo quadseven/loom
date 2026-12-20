@@ -1,6 +1,12 @@
 """The Hunt Plan checks Loom runs on every brief and generated PR body."""
 from __future__ import annotations
 
+import contextlib
+import dataclasses
+import io
+import json
+import os
+import tempfile
 import unittest
 
 from bus import brain, hunt_plan, pr_repair
@@ -368,6 +374,178 @@ class OneSizeParserTest(unittest.TestCase):
         body = (BRIEF % "S").replace("## Size\n\nS\n", "Size: XL\n")
         self.assertIsNone(hunt_plan.stated_size(body))
         self.assertTrue(brain.plan_problems(body))
+
+
+REPO = "%s/%s" % ("example-owner", "example-repo")
+TICKET = 42
+EPIC = 7
+# A body that names its ticket the way a lane body does, once per form.
+NAMED_BARE = "Loom ticket example-owner.example-repo-42, lane codex, model test.\nRefs #%d" % TICKET
+NAMED_FULL = "Loom ticket example-owner.example-repo-42, lane codex, model test.\nRefs %s#%d" % (REPO, TICKET)
+
+
+def facts(number=TICKET, **kwargs):
+    """A ticket's facts as the review bot's fetcher returns them; the same
+    defaults a plain factory-filed ticket carries (no parent, no epic)."""
+    base = {"title": "Fix the thing", "body": "A ticket body.",
+            "labels": ("loom:ticket",), "sub_issues": 0}
+    base.update(kwargs)
+    return hunt_plan.EpicFacts(number=number, **base)
+
+
+class EpicFactsTest(unittest.TestCase):
+    def test_facts_are_read_from_an_issue_payload(self):
+        made = hunt_plan.EpicFacts.from_issue({
+            "number": TICKET, "title": "Fix the thing", "body": "A ticket body.",
+            "labels": [{"name": "loom:ticket"}],
+            "sub_issues_summary": {"total": 0, "completed": 0},
+        }, parent_number=EPIC)
+        self.assertEqual(made, facts(parent_number=EPIC))
+
+    def test_facts_read_both_label_forms_and_a_pull_request_marker(self):
+        made = hunt_plan.EpicFacts.from_issue({
+            "number": 3, "labels": ["epic"], "pull_request": {"url": "x"},
+            "sub_issues": 2,
+        })
+        self.assertEqual(made.labels, ("epic",))
+        self.assertTrue(made.is_pull_request)
+        self.assertEqual(made.sub_issues, 2)
+        self.assertIsNone(made.parent_number)
+
+    def test_a_saved_facts_file_round_trips(self):
+        # The parent read is part of the entry: a facts file whose ticket
+        # sits under an epic reads back with that membership intact.
+        saved = json.loads(json.dumps([dataclasses.asdict(facts()),
+                                       dataclasses.asdict(facts(EPIC)),
+                                       dataclasses.asdict(facts(TICKET + 1, parent_number=EPIC))]))
+        read = [hunt_plan.EpicFacts.from_issue(item) for item in saved]
+        self.assertEqual(read, [facts(), facts(EPIC),
+                                facts(TICKET + 1, parent_number=EPIC)])
+
+
+class NamedTicketsTest(unittest.TestCase):
+    def test_the_bare_forms_the_review_bot_reads_are_named(self):
+        body = "Refs #%d\nPart of #%d\ncloses #%d\nFixes #%d\nresolves #%d\n" % (
+            TICKET, TICKET + 1, TICKET + 2, TICKET + 3, TICKET + 4)
+        self.assertEqual(hunt_plan.named_tickets(body),
+                         [TICKET, TICKET + 1, TICKET + 2, TICKET + 3, TICKET + 4])
+
+    def test_a_same_repo_owner_name_ref_is_named_for_the_run_s_repo(self):
+        self.assertEqual(hunt_plan.named_tickets(NAMED_FULL, repo=REPO), [TICKET])
+
+    def test_another_repo_s_refs_stay_unnamed(self):
+        other = "%s/%s#%d" % ("example-owner", "other-repo", TICKET)
+        self.assertEqual(hunt_plan.named_tickets("Refs " + other, repo=REPO), [])
+        self.assertEqual(hunt_plan.named_tickets(NAMED_FULL), [])
+
+    def test_a_ref_quoted_in_code_is_a_mention_not_a_claim(self):
+        body = "The gate blocks bodies quoting `Refs #%d` in backticks." % TICKET
+        self.assertEqual(hunt_plan.named_tickets(body, repo=REPO), [])
+
+
+class EpicRulesTest(unittest.TestCase):
+    def test_an_epic_label_a_title_or_sub_issues_make_a_root(self):
+        self.assertTrue(hunt_plan.is_epic(facts(labels=("epic",))))
+        self.assertTrue(hunt_plan.is_epic(facts(title="Epic: the thing")))
+        self.assertTrue(hunt_plan.is_epic(facts(sub_issues=2)))
+        self.assertFalse(hunt_plan.is_epic(facts()))
+
+    def test_a_native_parent_or_a_parent_line_belongs_to_an_epic(self):
+        self.assertTrue(hunt_plan.belongs_to_epic(facts(parent_number=EPIC)))
+        self.assertTrue(hunt_plan.belongs_to_epic(
+            facts(body="Part of #%d\n" % EPIC)))
+        self.assertTrue(hunt_plan.belongs_to_epic(
+            facts(body="- parent: %s#%d\n" % (REPO, EPIC))))
+        self.assertTrue(hunt_plan.belongs_to_epic(facts(body="## Parent\n#%d\n" % EPIC)))
+        self.assertFalse(hunt_plan.belongs_to_epic(facts()))
+
+    def test_a_parent_line_quoted_in_code_is_not_membership(self):
+        self.assertFalse(hunt_plan.belongs_to_epic(
+            facts(body="The ticket says `Part of #%d` nowhere." % EPIC)))
+
+
+class EpicProblemsTest(unittest.TestCase):
+    def test_an_orphan_ticket_is_named_with_the_remedy(self):
+        found = hunt_plan.epic_problems(NAMED_BARE, {TICKET: facts()})
+        self.assertEqual(len(found), 1)
+        self.assertIn("#%d belong" % TICKET, found[0])
+        self.assertIn("sub-issue of an epic", found[0])
+
+    def test_an_epic_linked_ticket_passes(self):
+        linked = facts(parent_number=EPIC)
+        self.assertEqual(hunt_plan.epic_problems(NAMED_BARE, {TICKET: linked}), [])
+        declared = facts(body="Part of #%d\n" % EPIC)
+        self.assertEqual(hunt_plan.epic_problems(NAMED_BARE, {TICKET: declared}), [])
+
+    def test_an_epic_and_a_pull_request_pass(self):
+        self.assertEqual(hunt_plan.epic_problems(
+            NAMED_BARE, {TICKET: facts(labels=("epic",))}), [])
+        self.assertEqual(hunt_plan.epic_problems(
+            NAMED_BARE, {TICKET: facts(is_pull_request=True)}), [])
+
+    def test_facts_missing_fails_open(self):
+        self.assertEqual(hunt_plan.epic_problems(NAMED_BARE, {}), [])
+
+    def test_a_same_repo_ref_is_checked_and_another_repo_s_is_not(self):
+        self.assertEqual(hunt_plan.epic_problems(NAMED_FULL, {TICKET: facts()}, repo=REPO),
+                         hunt_plan.epic_problems(NAMED_BARE, {TICKET: facts()}))
+        self.assertEqual(hunt_plan.epic_problems(NAMED_FULL, {TICKET: facts()}), [])
+
+
+class EpicCheckCliTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = self.dir_path = self._tmp.name
+        self.body = os.path.join(self.dir, "body.md")
+        self.facts_file = os.path.join(self.dir, "facts.json")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def write(self, path, text):
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def test_an_orphan_fails_and_an_epic_linked_ticket_passes(self):
+        self.write(self.body, "## Why\nThe thing is broken for every user.\n\n"
+                   "## Acceptance criteria\n- [ ] One\n- [ ] Two\n- [ ] Three\n\n"
+                   "Size: S\n\n## Out of scope\n- Other things\n\n" + NAMED_BARE)
+        self.write(self.facts_file, json.dumps([dataclasses.asdict(facts())]))
+        found = io.StringIO()
+        with contextlib.redirect_stdout(found):
+            code = hunt_plan.main(["check", self.body, "--facts", self.facts_file])
+        self.assertEqual(code, 1)
+        self.assertIn("belong", found.getvalue())
+        self.write(self.facts_file, json.dumps(
+            [dataclasses.asdict(facts(parent_number=EPIC))]))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(hunt_plan.main(
+                ["check", self.body, "--facts", self.facts_file]), 0)
+
+    def test_a_body_without_facts_names_the_skip_and_passes(self):
+        self.write(self.body, GOOD + "Refs #%d\n" % TICKET)
+        self.write(self.facts_file, "[]")
+        found = io.StringIO()
+        with contextlib.redirect_stdout(found):
+            code = hunt_plan.main(["check", self.body, "--facts", self.facts_file])
+        self.assertEqual(code, 0)
+        self.assertIn("fail-open", found.getvalue())
+        self.assertIn("#%d" % TICKET, found.getvalue())
+
+    def test_the_facts_subcommand_builds_facts_from_issue_reads(self):
+        issue_file = os.path.join(self.dir, "issue.json")
+        parent_file = os.path.join(self.dir, "parent.json")
+        self.write(issue_file, json.dumps({
+            "number": TICKET, "title": "Fix the thing", "body": "A ticket body.",
+            "labels": [{"name": "loom:ticket"}],
+            "sub_issues_summary": {"total": 0, "completed": 0}}))
+        self.write(parent_file, json.dumps({"number": EPIC, "title": "Epic: the lot"}))
+        found = io.StringIO()
+        with contextlib.redirect_stdout(found):
+            self.assertEqual(hunt_plan.main(
+                ["facts", issue_file, parent_file]), 0)
+        built = hunt_plan.EpicFacts.from_issue(json.loads(found.getvalue())[0])
+        self.assertEqual(built, facts(parent_number=EPIC))
 
 
 if __name__ == "__main__":

@@ -862,7 +862,16 @@ bugs_part() {
 pr_body() {
   local size issue refs="" criteria parts ops bugs why summary
   issue="$(field Issue "$1" || true)"
-  [[ "$issue" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#[0-9]+$ ]] && refs="$(printf '\nRefs %s' "$issue")"
+  # A same-repo ticket is named in the bare form the review bot's blocking
+  # epic check reads (loom#3848); another repo's stays spelled out. Keep in
+  # step with bus/pr_repair.py::_render_generated and bus/lane_ops.py.
+  if [[ "$issue" =~ ^([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)\#([0-9]+)$ ]]; then
+    if [ "${BASH_REMATCH[1]}" = "${REPO:-}" ]; then
+      refs="$(printf '\nRefs #%s' "${BASH_REMATCH[2]}")"
+    else
+      refs="$(printf '\nRefs %s' "$issue")"
+    fi
+  fi
   local validated=""
   [ -n "$HAS_CONTRACT" ] && validated="$(printf '\nValidation: %s (%s).' "$(validation_summary)" "$CONTRACT_FILE")"
   [ -n "$INTENT_TEXT" ] || prepare_intent "$1"
@@ -964,6 +973,39 @@ compose_pr_body_from() {
     echo "[$(date -u +%FT%TZ)] $TICKET [factory] could not check the brief for plan gaps" >> "$LOG"
   fi
   rm -rf "$dir"
+}
+
+# The review bot's blocking epic check (loom#3848) fails a body whose named
+# tickets belong to no epic, so the runner asks only that one question about
+# the composed body (the plan checks already ran) in one cold python process
+# (bus.lane_ops epic-check fetches each named ticket and its parent), and
+# parks with the remedy when a ticket is an orphan: pr_repair cannot repair
+# epic membership. It takes the body text and writes its own scratch file,
+# so the call beside the create stays small and the signing helper keeps its
+# place within the signature test's window of the create; that call passes
+# the final body, the text the review bot's stricter check reads. A read
+# that cannot run skips the check, like the bot's own fetches fail open: a
+# GitHub blip must not cost a finished run its pull request (2026-10-14).
+# Keep in step with bus/lane.py::_epic_gate.
+ticket_epic_ok() {
+  local out rc epic_body
+  EPIC_PROBLEMS=""
+  epic_body="$(mktemp "$TMPDIR/epic-body.XXXXXX")" || return 0
+  printf '%s\n' "$1" > "$epic_body"
+  # No ticket is named without a # and a digit anywhere in the body.
+  grep -qE '#[0-9]' "$epic_body" || { rm -f "$epic_body"; return 0; }
+  out="$(timeout "$NET_TIMEOUT" env PYTHONPATH="$REPO_ROOT" \
+    python3 -B -m bus.lane_ops epic-check "$epic_body" --repo "$REPO" 2>> "$LOG")"
+  rc=$?
+  rm -f "$epic_body"
+  if [ "$rc" -eq 0 ]; then return 0; fi
+  if [ "$rc" -eq 1 ] && [ -n "$out" ]; then
+    EPIC_PROBLEMS="$out"
+    echo "[$(date -u +%FT%TZ)] $TICKET the body would fail the review bot's epic check: $(printf '%s' "$out" | tr '\n' ';')" >> "$LOG"
+    return 1
+  fi
+  echo "[$(date -u +%FT%TZ)] $TICKET: could not run the epic check; the check is skipped" >> "$LOG"
+  return 0
 }
 
 # Batched post-agent PR publish helper (bus/lane_ops.py publish): computes
@@ -7070,6 +7112,10 @@ Review threads this round left without a reply: $UNANSWERED"
     PR_BODY="$(signed "$PR_BODY")"
   fi
   [ -z "$PLAN_GAPS" ] || PR_BODY="$PR_BODY"$'\n\n'"$PLAN_HOLD_MARKER"
+  if ! ticket_epic_ok "$PR_BODY"; then
+    park "$BRIEF" "$EPIC_PROBLEMS; branch $BRANCH is pushed" work
+    continue
+  fi
   if ! PR_URL="$(timeout "$NET_TIMEOUT" gh pr create -R "$REPO" ${PR_BASE_ARGS[@]+"${PR_BASE_ARGS[@]}"} --head "$BRANCH" --title "${TITLE:-$TICKET}" \
        --body "$PR_BODY" 2>> "$LOG")"; then
     park "$BRIEF" "pr create failed; branch $BRANCH is pushed" transient; continue

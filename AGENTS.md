@@ -209,6 +209,8 @@ One line per trap that cost an agent a retry or a wrong turn: the trap, the symp
 - A test that compares a result with what the fake recorded from the same call: Elder raises `unsourced-test-oracle` (5 findings on 4 PRs, #3850, #3891, #4002); write the expected value from the ticket or the rule.
 - A text scrubber with no test that ordinary text survives: Elder raises `sanitizer-missing-negative-test` (4 findings on 3 PRs, #3792, #3850, #4004); add a case asserting plain text comes back unchanged.
 - An environment value, setting or file line passed into a shell command or a `grep` pattern unchecked: Elder raises `unvalidated-external-input` (4 findings on 4 PRs, #3753, #3877, #3985); match it against a fixed pattern first, and use `grep -F --` for literal text.
+- A second pull-request body gate that re-runs `bus.hunt_plan check` parks the plan-hold runs that legitimately open with a marker: its verdict repeats the plan problem the hold already covers; a new gate asks only its own question (`bus.lane_ops epic-check` exits 1 with orphan lines only, #3848).
+- `timeout 10 VAR=value command` never runs the command: `timeout` execs the assignment as the program (`failed to run command 'VAR=value'`), so a gate wrapped that way fail-opened on every call (#3848); put the assignment behind `env` (`timeout 10 env VAR=value command`) or export it first.
 
 ## How work moves here
 

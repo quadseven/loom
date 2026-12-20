@@ -34,7 +34,7 @@ class MissingBriefBodyTest(unittest.TestCase):
         self.assertIn(f"## Why\n{why}\n", body)
         self.assertIn("\nSize: S\n", body)
         self.assertIn("## Out of scope\n- Other runners\n", body)
-        self.assertIn("Refs %s#%d" % ("example/repo", 42), body)
+        self.assertIn("Refs #42", body)
         self.assertEqual(hunt_plan.problems(body), [])
         self.assertEqual(self.lane.sticky_bodies(), [])
 

@@ -10,8 +10,11 @@ Chief's four blocking body checks.
 Mirrors services/_shared/personas/tpm/dor_checks.py in the review bot's
 public repo (grug, at b85894af): check_why, check_acceptance, check_estimate
 and check_scope_fence. The issue-link check is advisory there, and the two
-linked-issue checks read other issues, not this body. When the gate changes,
-change the patterns here in the same way.
+linked-issue checks read other issues, not this body. The epic check
+(check_linked_issue_in_epic) is blocking there once the marker skip closes:
+every ticket the body names must be an epic or belong to one, which this
+module mirrors in epic_problems from facts the caller fetches. When the gate
+changes, change the patterns here in the same way.
 
 The gate counts three non-empty bullets under Acceptance criteria. A ticket
 may state fewer (the factory files a follow-up ticket with the one criterion
@@ -22,13 +25,16 @@ invariant fires.
     python3 -m bus.hunt_plan size WORD    print the letter for a size, or fail
     python3 -m bus.hunt_plan brief-size FILE  print a brief's size as the runner writes it
     python3 -m bus.hunt_plan check FILE   list what a body lacks ("-" = stdin)
+    python3 -m bus.hunt_plan facts ISSUE.json [PARENT.json]  print the epic facts of one ticket
 """
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import json
 import re
 import sys
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 # Patterns as in the gate (see the module docstring for the source).
 _BULLET = re.compile(r"^[ \t]*-[ \t]+(?:\[[ x]\][ \t]+\S|(?!\[)\S)", re.MULTILINE)
@@ -198,6 +204,120 @@ def problems(body: str) -> List[str]:
     return out
 
 
+# The epic-linked-ticket check, mirrored from the gate's
+# check_linked_issue_in_epic: every ticket a body names must be an epic or
+# belong to one. The gate reads the named tickets from bare `Refs #N`,
+# `Part of #N` and closing-keyword forms, with code spans stripped first (a
+# `Refs #N` quoted in backticks is a mention, not a claim). A same-repo
+# `owner/name#N` ref names the ticket too when owner/name is the pull
+# request's own repo: that is the form lane bodies wrote before the bare
+# form, and the one repo whose facts a same-repo check can fetch. The gate
+# fails an orphan -- a ticket that is no epic, has no native parent, and
+# whose body carries no `Part of #N` / `Parent #N` line -- and names the
+# remedy. A ticket whose facts cannot be fetched fails OPEN there; a caller
+# here without the ticket's facts skips it the same way.
+_TICKET_REF = re.compile(
+    r"\b(?:close(?:s|d)?|fix(?:es|ed)?|resolve(?:s|d)?|refs|part\s+of)\s+#(\d+)",
+    re.IGNORECASE)
+_SAME_REPO_REF = re.compile(
+    r"\b(?:close(?:s|d)?|fix(?:es|ed)?|resolve(?:s|d)?|refs|part\s+of)\s+"
+    r"([A-Za-z0-9][\w.-]*/[\w.-]+)#(\d+)", re.IGNORECASE)
+_CODE_SPAN = re.compile(r"`[^`\n]+`")
+_BODY_PARENT = re.compile(
+    r"^\s*(?:[-*]\s+)?(?:part\s+of|parent:?)\s+(?:[\w.-]+/[\w.-]+)?#\d+"
+    r"|^\s*##\s*parent\b", re.IGNORECASE | re.MULTILINE)
+
+
+@dataclasses.dataclass(frozen=True)
+class EpicFacts:
+    """What the epic check needs to know about one ticket, as the gate's
+    IssueFacts: from the issue read, plus its native parent (None when the
+    parent read answers 404)."""
+    number: int
+    title: str = ""
+    body: str = ""
+    labels: tuple = ()
+    sub_issues: int = 0
+    parent_number: Optional[int] = None
+    is_pull_request: bool = False
+
+    @classmethod
+    def from_issue(cls, issue: Any, parent_number: Optional[int] = None) -> "EpicFacts":
+        """The facts of one issue (or one saved facts file entry, which this
+        module itself writes): the shapes the REST read and the facts file
+        use differ, so both are read here. A parent read always wins over a
+        saved entry's own parent_number."""
+        if parent_number is None and isinstance(issue, dict) \
+                and issue.get("parent_number") is not None:
+            parent_number = int(issue["parent_number"])
+        labels = tuple(
+            (item.get("name") or "") if isinstance(item, dict) else str(item)
+            for item in (issue.get("labels") or []))
+        total = issue.get("sub_issues_summary") or {}
+        count = int(total.get("total") or 0) if isinstance(total, dict) else 0
+        if not count:
+            count = int(issue.get("sub_issues") or 0)
+        return cls(
+            number=int(issue["number"]),
+            title=str(issue.get("title") or ""),
+            body=str(issue.get("body") or ""),
+            labels=labels,
+            sub_issues=count,
+            parent_number=(int(parent_number)
+                           if parent_number is not None else None),
+            is_pull_request=bool(issue.get("pull_request"))
+            or bool(issue.get("is_pull_request")),
+        )
+
+
+def named_tickets(body: str, repo: Optional[str] = None) -> List[int]:
+    """The ticket numbers a body names, sorted and without duplicates: the
+    bare forms always, and an `owner/name#N` form when owner/name names
+    `repo` (the pull request's own repo)."""
+    text = _CODE_SPAN.sub(" ", str(body or ""))
+    found = {int(n) for n in _TICKET_REF.findall(text)}
+    if repo:
+        for m in _SAME_REPO_REF.finditer(text):
+            if m.group(1).lower() == str(repo).lower():
+                found.add(int(m.group(2)))
+    return sorted(found)
+
+
+def is_epic(facts: EpicFacts) -> bool:
+    """An epic is a root: labelled epic, titled `Epic: ...`, or already a
+    parent (repos differ on which of these they use)."""
+    return (any(label.lower() == "epic" for label in facts.labels)
+            or facts.title.strip().lower().startswith("epic:")
+            or facts.sub_issues > 0)
+
+
+def belongs_to_epic(facts: EpicFacts) -> bool:
+    """A native parent, or a `Part of #N` / `Parent #N` line in the ticket's
+    own body."""
+    return facts.parent_number is not None or bool(
+        _BODY_PARENT.search(_CODE_SPAN.sub(" ", facts.body)))
+
+
+def epic_problems(body: str, facts: Dict[int, EpicFacts],
+                  repo: Optional[str] = None) -> List[str]:
+    """What the body lacks for the gate's blocking epic check; empty when it
+    passes or when no named ticket has facts (fail-open, as the gate
+    fails open on a fetch failure)."""
+    orphans = []
+    for number in named_tickets(body, repo=repo):
+        item = facts.get(number)
+        if item is None or item.is_pull_request or is_epic(item) \
+                or belongs_to_epic(item):
+            continue
+        orphans.append(number)
+    if not orphans:
+        return []
+    named = ", ".join("#%d" % n for n in orphans)
+    return ["%s belong%s to no epic - add each as a sub-issue of an epic, "
+            "or write `Part of #<epic>` in its body"
+            % (named, "s" if len(orphans) == 1 else "")]
+
+
 def pad_criteria(section: str) -> str:
     """An acceptance criteria section with the bullets the gate needs: the
     ticket's own, plus the standard ones when it states fewer than three.
@@ -237,12 +357,31 @@ def with_size_letter(brief: str) -> str:
     return brief
 
 
+def _load_facts(path: str) -> Dict[int, EpicFacts]:
+    """The facts file the check reads: a JSON array of facts entries, as the
+    facts subcommand writes and the replay keeps."""
+    with open(path, encoding="utf-8") as fh:
+        items = json.load(fh)
+    if not isinstance(items, list):
+        raise ValueError("the facts file must hold a JSON array of facts")
+    return {int(item["number"]): EpicFacts.from_issue(item) for item in items}
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m bus.hunt_plan")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("size").add_argument("word", nargs="+")
-    sub.add_parser("check").add_argument("file")
+    check = sub.add_parser("check")
+    check.add_argument("file")
+    check.add_argument("--facts", default=None,
+                       help="a JSON array of epic facts, as facts writes")
+    check.add_argument("--repo", default=None,
+                       help="OWNER/NAME, so a same-repo owner/name#N ref names its ticket")
     sub.add_parser("brief-size").add_argument("file")
+    facts_cmd = sub.add_parser("facts")
+    facts_cmd.add_argument("issue")
+    facts_cmd.add_argument("parent", nargs="?", default=None,
+                           help="the parent read; left out when it answered 404")
     args = parser.parse_args(argv)
     if args.cmd == "brief-size":
         with open(args.file, encoding="utf-8") as fh:
@@ -255,12 +394,32 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("error: %s" % exc, file=sys.stderr)
             return 1
         return 0
+    if args.cmd == "facts":
+        with open(args.issue, encoding="utf-8") as fh:
+            issue = json.load(fh)
+        parent = None
+        if args.parent:
+            with open(args.parent, encoding="utf-8") as fh:
+                read = json.load(fh)
+            if isinstance(read, dict) and read.get("number"):
+                parent = int(read["number"])
+        print(json.dumps([dataclasses.asdict(
+            EpicFacts.from_issue(issue, parent_number=parent))]))
+        return 0
     if args.file == "-":
         body = sys.stdin.read()
     else:
         with open(args.file, encoding="utf-8") as fh:
             body = fh.read()
     found = problems(body)
+    known: Dict[int, EpicFacts] = {}
+    if args.facts:
+        known = _load_facts(args.facts)
+    for number in named_tickets(body, repo=args.repo):
+        if number not in known:
+            print("ticket #%d: no facts fetched; the epic check is skipped (fail-open)"
+                  % number)
+    found = found + epic_problems(body, known, repo=args.repo)
     for line in found:
         print(line)
     return 1 if found else 0

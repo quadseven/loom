@@ -251,7 +251,13 @@ def _compose_body(brief_text: str, summary_text: str, intent_text: str,
                   repo: str, lane: str, model: str, ticket: str,
                   validation_line: str, public: bool, logs: List[str]) -> str:
     issue = _field("Issue", brief_text)
-    refs = ("\nRefs " + issue) if ISSUE_REF_RE.fullmatch(issue) else ""
+    # A same-repo ticket is named in the bare form the review bot's blocking
+    # epic check reads (loom#3848); another repo's stays spelled out.
+    if ISSUE_REF_RE.fullmatch(issue):
+        owner_repo, number = issue.rsplit("#", 1)
+        refs = ("\nRefs #%s" % number) if owner_repo == repo else ("\nRefs " + issue)
+    else:
+        refs = ""
     criteria_src = _criteria_section(summary_text) or _criteria_section(brief_text)
     checklist = pr_repair.build_checklist(brief_text, criteria_src)
     size = hunt_plan.brief_size(brief_text)
@@ -374,9 +380,71 @@ def run_publish(args: argparse.Namespace) -> int:
     return 0
 
 
+GH_HTTP_404 = "HTTP 404"
+
+
+def _gh_json(arguments: List[str]) -> Tuple[bool, str, str]:
+    """One gh api read: (ok, stdout, stderr)."""
+    proc = subprocess.run(["gh", *arguments], capture_output=True, text=True, check=False)
+    return proc.returncode == 0, proc.stdout, proc.stderr
+
+
+def _ticket_facts(repo: str, number: int) -> Optional[hunt_plan.EpicFacts]:
+    """One ticket's epic facts, or None when a read leaves them unknown: the
+    review bot's own fetches fail open on a ticket it cannot read, and so
+    does this gate (loom#3848). A 404 parent names no epic; that is an
+    answer, not a failed read."""
+    ok, issue_text, _ = _gh_json(["api", "repos/%s/issues/%d" % (repo, number)])
+    if not ok:
+        return None
+    try:
+        issue = json.loads(issue_text)
+    except ValueError:
+        return None
+    ok, parent_text, err = _gh_json(["api", "repos/%s/issues/%d/parent" % (repo, number)])
+    parent = None
+    if ok:
+        try:
+            read = json.loads(parent_text)
+        except ValueError:
+            return None
+        if isinstance(read, dict) and read.get("number"):
+            parent = int(read["number"])
+    elif GH_HTTP_404 not in err:
+        return None
+    try:
+        return hunt_plan.EpicFacts.from_issue(issue, parent_number=parent)
+    except (TypeError, ValueError):
+        return None
+
+
+def run_epic_check(args: argparse.Namespace) -> int:
+    """Ask only the review bot's blocking epic question (loom#3848) about a
+    composed body, so a lane never opens a pull request the check will
+    fail: exit 1 with the orphan lines on stdout names the remedy to park
+    with. Tickets whose facts cannot be read are skipped, which keeps the
+    gate fail-open like the bot's own fetches."""
+    body = _read_text(args.body)
+    known: Dict[int, hunt_plan.EpicFacts] = {}
+    for number in hunt_plan.named_tickets(body, repo=args.repo):
+        made = _ticket_facts(args.repo, number)
+        if made is not None:
+            known[made.number] = made
+    found = hunt_plan.epic_problems(body, known, repo=args.repo)
+    for line in found:
+        print(line)
+    return 1 if found else 0
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python3 -m bus.lane_ops")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    epic = sub.add_parser(
+        "epic-check",
+        help="Ask only the review bot's blocking epic question about a body.")
+    epic.add_argument("body")
+    epic.add_argument("--repo", required=True)
 
     pre = sub.add_parser("pre-run", help="Write heartbeat and optionally record lane meter.")
     pre.add_argument("--slot", required=True)
@@ -418,6 +486,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _build_parser().parse_args(list(argv) if argv is not None else None)
+    if args.command == "epic-check":
+        return run_epic_check(args)
     if args.command == "pre-run":
         return run_pre_run(
             slot=args.slot,

@@ -33,7 +33,7 @@ OPERATOR_SECTION = "Operator steps before merge"
 OPERATOR_NONE = "none stated"
 FOOTER_RULE = "---"
 FOOTER_PREFIX = "Loom"
-_REFS_LINE = re.compile(r"^Refs [A-Za-z0-9._-]+/[A-Za-z0-9._-]+#[0-9]+[ \t]*$", re.M)
+_REFS_LINE = re.compile(r"^Refs (?:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#[0-9]+[ \t]*$", re.M)
 _ISSUE_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#[0-9]+$")
 # The dashboard parses the footer with dashboard/views.py:FOOTER, which needs
 # lane and model as single whitespace-free tokens (a model id like
@@ -279,7 +279,14 @@ def _render_generated(brief: str, lane: str, model: str, ticket: str,
     issue = _field(brief, "Issue")
     refs = ""
     if _ISSUE_RE.fullmatch(issue):
-        refs = "\nRefs %s" % issue
+        # A same-repo ticket is named in the bare form the review bot's
+        # blocking epic check reads, so the link it verifies is this
+        # ticket's, not a spelling the check cannot see (loom#3848).
+        number = issue.rsplit("#", 1)
+        if number[0] == _field(brief, "Repo"):
+            refs = "\nRefs #%s" % number[1]
+        else:
+            refs = "\nRefs %s" % issue
     # The verified bugs section, only when a lane reported one
     # (lanes/run_lane.sh::pr_body writes it in the same place).
     bugs_part = "## %s\n%s\n\n" % (bug_refs.HEADING, bugs) if bugs else ""

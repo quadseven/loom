@@ -56,7 +56,7 @@ RUNNER_BODY = (
     "## Operator steps before merge\nnone stated\n\n"
     "---\n"
     "Loom ticket T42, lane codex, model gpt-test.\n"
-    "Refs example-owner/example-repo" "#42")
+    "Refs #42")
 
 BRIEF_CORRECTED = BRIEF.replace(
     "- [ ] A test covers the thing",
@@ -115,7 +115,27 @@ class ReconcileTest(unittest.TestCase):
         self.assertIn("\nSize: S\n", body)
         self.assertIn("## Out of scope\n- Other things", body)
         self.assertIn("---\nLoom ticket T42, lane codex, model gpt-test.", body)
-        self.assertIn("\nRefs example-owner/example-repo" "#42", body)
+        self.assertIn("\nRefs #42", body)
+
+    def test_a_cross_repo_issue_keeps_the_full_ref(self):
+        # A ticket in another repo stays spelled out: the review bot reads
+        # same-repo tickets only, and the leak scan wants no other form.
+        brief = BRIEF.replace("Issue: example-owner/example-repo" "#42",
+                              "Issue: example-owner/other-repo" "#7")
+        body = pr_repair._render_generated(brief, "codex", "gpt-test", "T42")
+        self.assertIn("\nRefs example-owner/other-repo" "#7", body)
+        self.assertNotIn("\nRefs #7", body)
+
+    def test_a_current_body_with_a_bare_refs_line_splits_as_generated(self):
+        # The repair reads the footer sentence and the Refs line as the
+        # generated tail in both spellings, so a bare line is not mistaken
+        # for reviewer text: nothing is left over as prefix or suffix.
+        prefix, generated, suffix = pr_repair._split_current(RUNNER_BODY + "\n")
+        self.assertEqual(prefix, "")
+        self.assertEqual(suffix, "")
+        self.assertIn("## Why", generated)
+        self.assertTrue(pr_repair._REFS_LINE.match("Refs #42"))
+        self.assertTrue(pr_repair._REFS_LINE.match("Refs example-owner/example-repo" "#42"))
 
     def test_rendered_body_reads_a_summary_heading_when_what_is_absent(self):
         # Ticket briefs often write the change under "## Summary"; the body's
@@ -667,7 +687,7 @@ class PlanSweepTest(unittest.TestCase):
         self.assertEqual(pr_repair.hunt_plan.problems(body), [])
         self.assertIn("- [ ] A test covers it", body)
         self.assertIn("\nSize: S\n", body)
-        self.assertIn("Refs " + SWEEP_REF, body)
+        self.assertIn("Refs #%s" % SWEEP_REF.split("#")[1], body)
 
     def test_only_a_pull_request_the_factory_would_judge_is_repaired(self):
         # A forged footer and Refs line in a stranger's pull request, a
@@ -801,7 +821,10 @@ class PublicRefsTest(unittest.TestCase):
         body = str(result["body"])
         self.assertEqual(_scan_refs(body, self.REPO), [])
         self.assertIn("as issue 7 of another repo found.", body)
-        self.assertIn("\nRefs %s#%d" % (self.REPO, 42), body)
+        # The repo's own ticket is named in the bare form the review bot's
+        # epic check reads; another repo's text is never turned into a ref.
+        self.assertIn("\nRefs #42", body)
+        self.assertNotIn("\nRefs %s#%d" % (self.REPO, 42), body)
 
     def test_a_fix_round_keeps_a_ref_to_the_repo_itself(self):
         brief = BRIEF.replace("The thing is broken for every user.",
