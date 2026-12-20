@@ -228,6 +228,22 @@ _BODY_PARENT = re.compile(
     r"|^\s*##\s*parent\b", re.IGNORECASE | re.MULTILINE)
 
 
+def _labels_of(issue: Any) -> tuple:
+    """The issue's label names, from the REST shape (dicts) or the saved
+    facts shape (plain strings)."""
+    return tuple(
+        (item.get("name") or "") if isinstance(item, dict) else str(item)
+        for item in (issue.get("labels") or []))
+
+
+def _sub_issue_count(issue: Any) -> int:
+    """The ticket's sub-issue count: the REST summary total when it is
+    there, else the flat count the facts file saves."""
+    total = issue.get("sub_issues_summary") or {}
+    count = int(total.get("total") or 0) if isinstance(total, dict) else 0
+    return count or int(issue.get("sub_issues") or 0)
+
+
 @dataclasses.dataclass(frozen=True)
 class EpicFacts:
     """What the epic check needs to know about one ticket, as the gate's
@@ -250,19 +266,12 @@ class EpicFacts:
         if parent_number is None and isinstance(issue, dict) \
                 and issue.get("parent_number") is not None:
             parent_number = int(issue["parent_number"])
-        labels = tuple(
-            (item.get("name") or "") if isinstance(item, dict) else str(item)
-            for item in (issue.get("labels") or []))
-        total = issue.get("sub_issues_summary") or {}
-        count = int(total.get("total") or 0) if isinstance(total, dict) else 0
-        if not count:
-            count = int(issue.get("sub_issues") or 0)
         return cls(
             number=int(issue["number"]),
             title=str(issue.get("title") or ""),
             body=str(issue.get("body") or ""),
-            labels=labels,
-            sub_issues=count,
+            labels=_labels_of(issue),
+            sub_issues=_sub_issue_count(issue),
             parent_number=(int(parent_number)
                            if parent_number is not None else None),
             is_pull_request=bool(issue.get("pull_request"))
@@ -367,7 +376,9 @@ def _load_facts(path: str) -> Dict[int, EpicFacts]:
     return {int(item["number"]): EpicFacts.from_issue(item) for item in items}
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def _parser() -> argparse.ArgumentParser:
+    """The CLI's parser: check --facts --repo over a body, size of words,
+    brief-size of a brief file, facts from an issue (and parent) read."""
     parser = argparse.ArgumentParser(prog="python3 -m bus.hunt_plan")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("size").add_argument("word", nargs="+")
@@ -382,30 +393,30 @@ def main(argv: Optional[List[str]] = None) -> int:
     facts_cmd.add_argument("issue")
     facts_cmd.add_argument("parent", nargs="?", default=None,
                            help="the parent read; left out when it answered 404")
-    args = parser.parse_args(argv)
-    if args.cmd == "brief-size":
-        with open(args.file, encoding="utf-8") as fh:
-            print(brief_size(fh.read()))
-        return 0
-    if args.cmd == "size":
-        try:
-            print(size_letter(" ".join(args.word)))
-        except ValueError as exc:
-            print("error: %s" % exc, file=sys.stderr)
-            return 1
-        return 0
-    if args.cmd == "facts":
-        with open(args.issue, encoding="utf-8") as fh:
-            issue = json.load(fh)
-        parent = None
-        if args.parent:
-            with open(args.parent, encoding="utf-8") as fh:
-                read = json.load(fh)
-            if isinstance(read, dict) and read.get("number"):
-                parent = int(read["number"])
-        print(json.dumps([dataclasses.asdict(
-            EpicFacts.from_issue(issue, parent_number=parent))]))
-        return 0
+    return parser
+
+
+def _print_facts(args: argparse.Namespace) -> int:
+    """The facts command: one issue's facts (its parent read's number
+    winning over the saved entry's own) as the JSON array check --facts
+    takes."""
+    with open(args.issue, encoding="utf-8") as fh:
+        issue = json.load(fh)
+    parent = None
+    if args.parent:
+        with open(args.parent, encoding="utf-8") as fh:
+            read = json.load(fh)
+        if isinstance(read, dict) and read.get("number"):
+            parent = int(read["number"])
+    print(json.dumps([dataclasses.asdict(
+        EpicFacts.from_issue(issue, parent_number=parent))]))
+    return 0
+
+
+def _run_check(args: argparse.Namespace) -> int:
+    """The check command: the body's plan problems first, then the epic
+    check over the facts file, with a fail-open line for each named ticket
+    the file has no facts for. Exits 1 only when a problem is found."""
     if args.file == "-":
         body = sys.stdin.read()
     else:
@@ -423,6 +434,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     for line in found:
         print(line)
     return 1 if found else 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = _parser().parse_args(argv)
+    if args.cmd == "brief-size":
+        with open(args.file, encoding="utf-8") as fh:
+            print(brief_size(fh.read()))
+        return 0
+    if args.cmd == "size":
+        try:
+            print(size_letter(" ".join(args.word)))
+        except ValueError as exc:
+            print("error: %s" % exc, file=sys.stderr)
+            return 1
+        return 0
+    if args.cmd == "facts":
+        return _print_facts(args)
+    return _run_check(args)
 
 
 if __name__ == "__main__":
