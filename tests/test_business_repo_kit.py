@@ -34,7 +34,7 @@ OUTREACH_KEYS = ["recipient", "contact_route", "purpose", "channel", "approval"]
 FOLDERS = ["questions", "research", "competitors", "brand", "memos", "plans",
            "outbox/drafts", "outbox/sent", "digests", "scripts", ".github"]
 FILES = ["README.md", "AGENTS.md", ".loom/validation.conf",
-         ".loom/sensitive-paths"]
+         ".loom/sensitive-paths", "facts.md"]
 
 
 def parse(path):

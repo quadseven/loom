@@ -39,6 +39,7 @@ on a word to 72 characters with `...`:
 | Health intake | `Health: <finding>` |
 | Invariant breach | the breach's sentence, one fixed lead per invariant |
 | Validation contract | `Add the repository validation contract` |
+| Business source refresh | `Refresh a stale source: <document path> <source id>` and `Refresh an expired fact: <fact>` |
 
 ## Display
 
