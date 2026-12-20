@@ -2684,7 +2684,10 @@ class Station:
         # The notification diet (loom#3856): a free-standing non-terminal note
         # (notify.JOURNAL_KINDS) edits the station's daily journal on the
         # repo's goal home instead of posting a comment that emails the operator.
-        gh.journal_route = journal.diverter(gh, self._goal_home_number, "station")
+        try:
+            gh.journal_route = journal.diverter(gh, self._goal_home_number, "station")
+        except AttributeError:
+            pass  # a client that takes no attributes (a bare test double) has no route
         self._fixed_pass_time = now is not None
         self.now = time.time() if now is None else now
         self._causes_filed: Dict[str, str] = {}
