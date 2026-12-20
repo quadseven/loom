@@ -45,6 +45,8 @@ SECTIONS = {
         "Why this recipient", "Message", "What we ask for", "Facts used in the message",
         "Notes for the sender", "Follow-up plan", "Sources", "Not verified",
     ),
+    # A critique beside a memo (not a document kind of its own).
+    "critique": ("Objections", "Sources"),
     "plan": (
         "Goal and metric", "Audience", "Channels and tactics", "Budget", "Timeline",
         "Risks", "Assumptions to test", "What we will not do", "Sources", "Not verified",
@@ -87,6 +89,18 @@ NUMBER_PATTERN = re.compile(
     r"hectares?|degrees?\s*(?:c|f)|\u00b0[cf])\b)",
     re.I,
 )
+# The memo discussion (docs/BUSINESS-MODE.md section 10): a critique file
+# beside its memo, and the line a memo carries when rows stay open after the
+# last round. bus/memo_chain.py in the Loom repo holds the same words.
+CRITIQUE_SUFFIX = ".critique.md"
+CRITIQUE_FIELDS = ("kind", "memo", "critic_lane", "round", "status")
+CRITIQUE_COLUMNS = ("id", "round", "severity", "objection", "source")
+SEVERITIES = ("blocking", "important", "minor")
+MAX_ROUNDS = 2
+STOP_LINE = "Discussion stopped after two rounds"
+DISAGREEMENT_COLUMNS = ("id", "author position", "critic position", "evidence", "status")
+OBJECTION_ID = re.compile(r"C[1-9][0-9]*\Z")
+ANSWER = re.compile(r"(?:accepted|rejected)\b\s*:?\s*\S", re.I)
 EVIDENCE_AT_START = re.compile(r"(?:\[S[0-9]+\]|\((?:estimate|assumption)\))", re.I)
 TABLE_SEPARATOR = re.compile(r":?-{3,}:?\Z")
 
@@ -164,14 +178,14 @@ def _parse_list(value):
     return [item.strip().strip("\"'") for item in row]
 
 
-def _validate_front_matter(path, values, key_lines, findings):
+def _validate_front_matter(path, values, key_lines, findings, critique_open=False):
     kind = values.get("kind", "")
     if kind not in KIND_FIELDS:
         findings.append(_finding(path, key_lines.get("kind", 1), "front_matter_schema",
                                  "kind must be one of research, study, memo, outreach, plan"))
         return ""
     _validate_schema_fields(path, kind, values, key_lines, findings)
-    _validate_field_values(path, kind, values, key_lines, findings)
+    _validate_field_values(path, kind, values, key_lines, findings, critique_open)
     return kind
 
 
@@ -194,8 +208,8 @@ def _validate_schema_fields(path, kind, values, key_lines, findings):
                                      "front matter field must not be empty: " + key))
 
 
-def _validate_field_values(path, kind, values, key_lines, findings):
-    _validate_status(path, kind, values, key_lines, findings)
+def _validate_field_values(path, kind, values, key_lines, findings, critique_open=False):
+    _validate_status(path, kind, values, key_lines, findings, critique_open)
     _validate_entities(path, values, key_lines, findings)
     _validate_created_date(path, values, key_lines, findings)
     _validate_confidence(path, values, key_lines, findings)
@@ -206,11 +220,16 @@ def _validate_field_values(path, kind, values, key_lines, findings):
         _validate_outreach_fields(path, values, key_lines, findings)
 
 
-def _validate_status(path, kind, values, key_lines, findings):
+def _validate_status(path, kind, values, key_lines, findings, critique_open=False):
     if values.get("status") not in ("draft", "proposed", "accepted", "superseded"):
         findings.append(_finding(path, key_lines.get("status", 1), "front_matter_schema",
                                  "status must be draft, proposed, accepted, or superseded"))
-    if kind == "memo" and values.get("status") != "proposed":
+    if kind != "memo":
+        return
+    if critique_open and values.get("status") != "draft":
+        findings.append(_finding(path, key_lines.get("status", 1), "critique_open",
+                                 "memo status must be draft while its critique awaits the response"))
+    elif not critique_open and values.get("status") != "proposed":
         findings.append(_finding(path, key_lines.get("status", 1), "front_matter_schema",
                                  "memo status must be proposed"))
 
@@ -591,18 +610,29 @@ def _validate_placeholders(path, text, findings):
                                      "placeholder text must be replaced"))
 
 
-def validate_document(path, text):
-    """Return all findings for one Markdown document."""
+def _critique_values(text):
+    """The critique's front matter values, or {} when it has none."""
+    values = _parse_front_matter("", text or "")[0]
+    return values if values.get("kind") == "critique" else {}
+
+
+def validate_document(path, text, critique=None):
+    """Return all findings for one Markdown document. `critique` is the text
+    of the critique file beside a memo, when one exists."""
     findings = []
     values, key_lines, body, body_start, parse_findings = _parse_front_matter(path, text)
     findings.extend(parse_findings)
     if not values:
         return findings
-    kind = _validate_front_matter(path, values, key_lines, findings)
+    critique_values = _critique_values(critique) if critique is not None else {}
+    kind = _validate_front_matter(path, values, key_lines, findings,
+                                  critique_values.get("status") == "open")
     if not kind:
         return findings
     sections = _section_list(path, body, body_start, kind, findings)
     _validate_sections(path, kind, sections, findings)
+    if kind == "memo":
+        _validate_disagreements(path, sections, critique, findings)
     source_ids = {}
     source_section = next((section for section in sections if section.title == "Sources"), None)
     if source_section is not None:
@@ -614,6 +644,136 @@ def validate_document(path, text):
     _validate_numbers_and_urls(path, text, sections, findings)
     _validate_placeholders(path, text, findings)
     return findings
+
+
+def _header_index(header, names):
+    keys = [_header_key(value) for value in header]
+    return {name: keys.index(name) for name in names if name in keys}
+
+
+def _table_rows(section, names):
+    """The body rows of a section's first table as dicts of the named
+    columns, with their line numbers, or None when it has no such table."""
+    groups = _table_groups(section) if section is not None else []
+    if not groups or len(groups[0]) < 2 or not groups[0][1][2]:
+        return None
+    columns = _header_index(groups[0][0][1], names)
+    if len(columns) != len(names):
+        return None
+    rows = []
+    for line_no, cells, is_separator in groups[0][2:]:
+        if not is_separator:
+            rows.append((line_no, {name: (cells[index] if index < len(cells) else "")
+                                   for name, index in columns.items()}))
+    return rows
+
+
+def _objection_ids(critique):
+    """The objection ids of a critique text, in order."""
+    values, _, body, body_start, _ = _parse_front_matter("", critique or "")
+    sections = _section_list("", body, body_start, "critique", []) if values else []
+    section = next((item for item in sections if item.title == "Objections"), None)
+    rows = _table_rows(section, CRITIQUE_COLUMNS) or []
+    return [row["id"] for _, row in rows if OBJECTION_ID.match(row["id"])]
+
+
+def _validate_disagreements(path, sections, critique, findings):
+    """Every critique id has an answered Disagreements row; open rows after
+    the last round carry the stop line."""
+    section = next((item for item in sections if item.title == "Disagreements"), None)
+    if section is None:
+        return
+    rows = _table_rows(section, DISAGREEMENT_COLUMNS)
+    values = _critique_values(critique) if critique is not None else {}
+    ids = _objection_ids(critique) if values else []
+    if rows is None:
+        if ids and values.get("status") != "open":
+            findings.append(_finding(path, section.line, "critique_unanswered",
+                                     "Disagreements needs a table (Id, Author position, Critic "
+                                     "position, Evidence, Status) answering " + ", ".join(ids)))
+        return
+    answered = set()
+    for line_no, row in rows:
+        if row["id"] not in ids:
+            findings.append(_finding(path, line_no, "disagreement_unknown",
+                                     "Disagreements row names no critique id: " + row["id"]))
+        if row["status"].lower() not in ("open", "resolved"):
+            findings.append(_finding(path, line_no, "disagreement_status",
+                                     "Disagreements status must be open or resolved"))
+        if ANSWER.match(row["author position"]):
+            answered.add(row["id"])
+    missing = [ident for ident in ids if ident not in answered]
+    if missing and values.get("status") != "open":
+        findings.append(_finding(path, section.line, "critique_unanswered",
+                                 "critique ids have no accepted or rejected answer: "
+                                 + ", ".join(missing)))
+    still_open = any(row["status"].lower() == "open" for _, row in rows)
+    content = "\n".join(text for _, text in section.lines)
+    if (values.get("round") == str(MAX_ROUNDS) and values.get("status") == "answered"
+            and still_open and STOP_LINE.lower() not in content.lower()):
+        findings.append(_finding(path, section.line, "discussion_stop_unstated",
+                                 "rows stay open after the last round: Disagreements must say "
+                                 "\"" + STOP_LINE + ".\""))
+
+
+def validate_critique(path, text, memo_exists):
+    """Return all findings for one critique file beside a memo."""
+    findings = []
+    values, key_lines, body, body_start, parse_findings = _parse_front_matter(path, text)
+    findings.extend(parse_findings)
+    if not values:
+        return findings
+    for key in CRITIQUE_FIELDS:
+        if not values.get(key):
+            findings.append(_finding(path, 1, "front_matter_schema",
+                                     "required critique field is missing: " + key))
+    if values.get("kind") != "critique":
+        findings.append(_finding(path, key_lines.get("kind", 1), "front_matter_schema",
+                                 "a critique file must say kind: critique"))
+    if not memo_exists:
+        findings.append(_finding(path, key_lines.get("memo", 1), "critique_orphan",
+                                 "a critique needs its memo beside it"))
+    if values.get("status") not in ("open", "answered"):
+        findings.append(_finding(path, key_lines.get("status", 1), "front_matter_schema",
+                                 "critique status must be open or answered"))
+    if values.get("round") not in [str(n) for n in range(1, MAX_ROUNDS + 1)]:
+        findings.append(_finding(path, key_lines.get("round", 1), "critique_rounds",
+                                 "the discussion stops after two rounds: round must be 1 or 2"))
+    sections = _section_list(path, body, body_start, "critique", findings)
+    _validate_objections(path, sections, values, findings)
+    _validate_placeholders(path, text, findings)
+    return findings
+
+
+def _validate_objections(path, sections, values, findings):
+    section = next((item for item in sections if item.title == "Objections"), None)
+    rows = _table_rows(section, CRITIQUE_COLUMNS)
+    if not rows:
+        findings.append(_finding(path, section.line if section else 1, "critique_schema",
+                                 "Objections needs a table: Id, Round, Severity, Objection, Source"))
+        return
+    seen = set()
+    source = next((item for item in sections if item.title == "Sources"), None)
+    source_ids = _source_table(path, source, findings) if source is not None else {}
+    for line_no, row in rows:
+        if not OBJECTION_ID.match(row["id"]) or row["id"] in seen:
+            findings.append(_finding(path, line_no, "critique_schema",
+                                     "objection ids are C1, C2, ... each once"))
+        seen.add(row["id"])
+        if row["severity"].lower() not in SEVERITIES:
+            findings.append(_finding(path, line_no, "critique_schema",
+                                     "severity must be blocking, important, or minor"))
+        if not row["round"].isdigit() or not 1 <= int(row["round"]) <= MAX_ROUNDS:
+            findings.append(_finding(path, line_no, "critique_rounds",
+                                     "the discussion stops after two rounds: round must be 1 or 2"))
+        cited = ["S" + match.group(1) for match in SOURCE_TAG.finditer(row["source"])]
+        if not cited and not row["source"].lower().startswith("gap:"):
+            findings.append(_finding(path, line_no, "critique_schema",
+                                     "each objection cites a source [S<n>] or names a gap: gap: ..."))
+        for source_id in cited:
+            if source_id not in source_ids:
+                findings.append(_finding(path, line_no, "citation_unknown",
+                                         "citation has no matching Sources row: " + source_id))
 
 
 def _document_paths(root, scope):
@@ -664,6 +824,41 @@ def _display_path(path, root):
         return path.as_posix()
 
 
+def _memo_of(path):
+    """The memo a critique file sits beside."""
+    return path.with_name(path.name[:-len(CRITIQUE_SUFFIX)] + ".md")
+
+
+def _with_memos(paths):
+    """The paths plus the memo beside each critique, so a changed critique
+    rechecks its memo's answers."""
+    found = list(paths)
+    for path in paths:
+        if path.name.endswith(CRITIQUE_SUFFIX):
+            memo = _memo_of(path)
+            if memo.is_file() and memo not in found:
+                found.append(memo)
+    return sorted(found)
+
+
+def _check_path(path, root):
+    display = _display_path(path, root)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        return [_finding(display, 1, "file_read", str(error))]
+    if path.name.endswith(CRITIQUE_SUFFIX):
+        return validate_critique(display, text, _memo_of(path).is_file())
+    critique_path = path.with_name(path.stem + CRITIQUE_SUFFIX)
+    critique = None
+    if critique_path.is_file():
+        try:
+            critique = critique_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            return [_finding(_display_path(critique_path, root), 1, "file_read", str(error))]
+    return validate_document(display, text, critique)
+
+
 def run(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
@@ -672,15 +867,9 @@ def run(argv=None):
     args = parser.parse_args(argv)
     root = Path.cwd().resolve()
     findings = []
-    paths = _document_paths(root, args.scope)
+    paths = _with_memos(_document_paths(root, args.scope))
     for path in paths:
-        display = _display_path(path, root)
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError) as error:
-            findings.append(_finding(display, 1, "file_read", str(error)))
-            continue
-        findings.extend(validate_document(display, text))
+        findings.extend(_check_path(path, root))
     if findings:
         for finding in sorted(findings, key=lambda item: (item.path, item.line, item.rule)):
             print(f"{finding.path}:{finding.line}: {finding.rule}: {finding.message}", file=sys.stderr)

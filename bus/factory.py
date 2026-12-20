@@ -213,7 +213,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import quote
 
-from . import bug_refs, human_claims, no_change
+from . import bug_refs, human_claims, memo_chain, no_change
 from . import already_done, answer, bench, brain, brain_hold, brief_check, change_class, claimed, closing, comment_findings, converge, criteria_gate, fixrounds, flake, history, hold_boxes, hunk_overlap, hunt_plan, labels, landing, merge_tier, merge_verdict, naming, notify, operator_hold, pr_repair, scope_fit, split, stale_claims, status, tickets, vacuous
 from .github import GitHub, GitHubError, RateLimited, ShadowHeld, rest_login
 from .labels import HUMAN_LABELS, NEEDS_HUMAN, REMOTE_LANES, needs_human
@@ -2290,9 +2290,11 @@ class Factory:
         when it should wait."""
         base = base_of(issue)
         agy_ok = agy_takes_header(issue, rung_only=True)
+        body = str(issue.get("body") or "")
         return next((x for x in self._preferred_first(lanes_for(self._is_private(repo)))
                      if x != old and (allow_remote or x not in REMOTE_LANES)
                      and (x != "agy" or agy_ok) and not self._runner_stops(x, repo, base)
+                     and memo_chain.lane_refused(x, body) is None
                      and self._free(x)), None)
 
     def _check_runs(self, repo: str, sha: str) -> List[Dict[str, Any]]:
@@ -2775,7 +2777,10 @@ class Factory:
         if self._move_capped(repo, issue, comments):
             return None
         tried, reached = self._tried(issue, comments, failed_here, footer)
-        up = self._up_lanes(repo)
+        body = str(issue.get("body") or "")
+        # A memo critic never climbs onto its author's provider (bus/memo_chain.py).
+        up = {n: tuple(x for x in lanes if memo_chain.lane_refused(x, body) is None)
+              for n, lanes in self._up_lanes(repo).items()}
         if only_free_rung:
             up = {only_free_rung: tuple(x for x in up.get(only_free_rung, ()) if self._free(x))}
         rung = next_rung(tried | ({skip} - {0}), self.load, {n for n in up if up[n]}, reached,

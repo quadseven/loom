@@ -348,6 +348,35 @@ that names the open ids: those rows are the decision the owner makes. The
 owner's decision is recorded by the owner, in the memo's Owner decision
 section or an `Operator answer` line on the ask.
 
+Built (#3071). `bus/memo_chain.py` holds the rules and the station's
+`memo_discussion` step runs them for each repo in `LOOM_BUSINESS_REPOS`:
+
+- Chain tickets carry the headers `Memo of: #N`, `Memo step: critic`,
+  `response` or `stance`, `Memo round: 1` or `2` and `Author lane: <lane>`,
+  plus `Builds on #<pull request>` for the step before. The author lane is the
+  memo ticket's `lane:` label. The critic is the first lane of the private
+  lane order whose provider differs; with none, the chain waits and says
+  `no independent critic`.
+- A critic or stance ticket never runs on the author's provider: the
+  factory's queued pick and rung climb skip such lanes, and the station's
+  claim sends the ticket back to the queue if a label still names one.
+- While the chain runs, the memo ticket carries the unticked box
+  `Memo discussion: do not merge the memo until its discussion ends.`, so the
+  factory leaves its pull request alone. The chain ticks it when it ends.
+- Order: critic 1, response 1, then critic 2 and response 2 only when rows
+  stay open, then the critic's stance. Never a third round.
+- The kit's prose check reads `memos/<stem>.critique.md` beside
+  `memos/<stem>.md`: front matter `kind: critique`, `memo`, `critic_lane`,
+  `round`, `status: open` or `answered`; an `## Objections` table (Id, Round,
+  Severity, Objection, Source) and a `## Sources` table. While the critique is
+  `open` the memo must be `status: draft`; once `answered`, every id needs a
+  Disagreements row (Id, Author position, Critic position, Evidence, Status)
+  whose author position starts with `accepted` or `rejected`, every status is
+  `open` or `resolved`, and open rows after round 2 need the line
+  "Discussion stopped after two rounds."
+- When the chain ends with open rows, the station files one issue labeled
+  `kind:memo` and asks the owner on it (`Kind: decision`) naming the open ids.
+
 ## 11. The human gate: nothing leaves the building
 
 Rule: the factory never sends a message, submits a form, posts to a site,

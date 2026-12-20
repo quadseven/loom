@@ -41,6 +41,7 @@ from . import signature
 from . import audit
 from . import bench
 from . import ci_gap
+from . import memo_chain
 from . import converge
 from . import disk_watchdog
 from . import brain_memory
@@ -6325,7 +6326,23 @@ class Station:
             _say("%s#%s: lane %s takes public repos only; back to the queue"
                  % (repo, fresh["number"], lane))
             return False
-        return not self._host_load_holds(lane) and self._claim(repo, lane, fresh)
+        return (not self._memo_critic_refused(repo, fresh, lane)
+                and not self._host_load_holds(lane) and self._claim(repo, lane, fresh))
+
+    def _memo_critic_refused(self, repo: str, issue: Dict[str, Any], lane: str) -> bool:
+        """Send a memo critic or stance ticket back to the queue when `lane`
+        shares the provider of the memo's author lane (bus/memo_chain.py): the
+        critic is never the author's provider, whatever lane a label names.
+        The factory's lane picks skip such lanes, so it does not come back."""
+        why = memo_chain.lane_refused(lane, str(issue.get("body") or ""))
+        if why is None:
+            return False
+        names = [n for n in _label_names(issue) if not n.startswith("lane:")
+                 and n not in (BRIEFED, "loom:queued")] + ["loom:queued"]
+        self.gh.rest("PUT", "/repos/%s/issues/%s/labels" % (repo, issue["number"]),
+                     {"labels": names})
+        _say("%s#%s: %s; back to the queue" % (repo, issue["number"], why))
+        return True
 
     def _blocked(self, repo: str, issue: Dict[str, Any]) -> bool:
         """Whether a briefed ticket waits on an open blocker: its brief's
@@ -7554,7 +7571,7 @@ class Station:
                      # tickets sit under an epic.
                      self.move_outside_tickets, self.check_invariants,
                      self.release_factory_held, self.apply_decision_defaults,
-                     self.business_digest)
+                     self.business_digest, self.memo_discussion)
 
     def _run_rotation(self) -> None:
         """Run the step rotation from where the last pass stopped, until the
@@ -12839,6 +12856,22 @@ class Station:
                 raise
             except (GitHubError, OSError) as err:
                 _say("business digest failed: %s" % err)
+
+    def memo_discussion(self) -> None:
+        """Advance the memo discussion chain in each business repo
+        (bus/memo_chain.py, docs/BUSINESS-MODE.md section 10): file the next
+        critic, response or stance ticket, or end the chain with one owner
+        ask naming the rows still open."""
+        if self._deferred():
+            return
+        for repo in self.s.business_repos:
+            try:
+                for line in memo_chain.advance(self.gh, repo, factory.lanes_for(True), brain.human):
+                    _say("%s %s" % (repo, line))
+            except RateLimited:
+                raise
+            except (GitHubError, OSError, ValueError) as err:
+                _say("memo discussion failed in %s: %s" % (repo, err))
 
     def _business_digest_due(self) -> bool:
         """Whether this pass is a Monday, so the weekly digest runs."""

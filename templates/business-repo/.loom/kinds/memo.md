@@ -40,6 +40,7 @@ entities: []
 
 ## Disagreements
 
+<!-- After a critique (memos/<stem>.critique.md): a table with Id, Author position, Critic position, Evidence, Status; the author position starts with accepted or rejected; the status is open or resolved. -->
 ...
 
 ## Not verified

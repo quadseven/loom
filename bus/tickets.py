@@ -174,7 +174,8 @@ def rewritten_source(body: Any) -> Optional[int]:
     return int(found.group(1)) if found else None
 
 
-HEADER_RE = re.compile(r"(Difficulty|Priority|Foundational|Model|Base|Not before|After|Deliverable|Repairs incident|Kind):[ \t]*(.*)")
+HEADER_RE = re.compile(r"(Difficulty|Priority|Foundational|Model|Base|Not before|After|Deliverable|Repairs incident|Kind"
+                       r"|Memo of|Memo step|Memo round|Author lane):[ \t]*(.*)")
 _HEADER_KEYS_RE = re.compile(
     r"(?:^|(?<=[ \t]))(Difficulty|Priority|Foundational|Model|Base|Not before|After|Deliverable|Repairs incident):")
 
@@ -291,6 +292,15 @@ _HEADER_RULES = {
                     lambda v: "Deliverable: must be answer"),
     "Kind": (lambda v: v in ("research", "study", "memo", "outreach", "plan"),
              lambda v: "Kind: must be one of research, study, memo, outreach, or plan"),
+    # The memo discussion chain's tickets (bus/memo_chain.py, loom#3071).
+    "Memo of": (lambda v: bool(re.fullmatch(r"#[1-9][0-9]*", v)),
+                lambda v: "Memo of: must name the memo ticket like #7"),
+    "Memo step": (lambda v: v in ("critic", "response", "stance"),
+                  lambda v: "Memo step: must be one of critic, response, or stance"),
+    "Memo round": (lambda v: v in ("1", "2"),
+                   lambda v: "Memo round: must be 1 or 2 (the discussion stops after two rounds)"),
+    "Author lane": (lambda v: bool(re.fullmatch(r"[a-z][a-z0-9-]*", v)),
+                    lambda v: "Author lane: %r is not a lane name" % v),
 }
 
 
