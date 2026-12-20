@@ -249,6 +249,13 @@ request titles in a Hunt Plan body that names the revision and the SHA-256. A pe
 request; the station never merges it. The station needs GitHub write access to
 the target repository. If pinning fails, the next station pass retries.
 
+The pinned cluster station (`LOOM_DEPLOY=0`, no `.git`) runs the same pass from
+its own pass, at most once every five minutes, and reads the revision from the
+head of the source repository's default branch. It names the source repository
+from `LOOM_SELF_REPO`, else `LOOM_STATUS_REPO`. It holds no personal token, so
+it opens the pull request as its station App; a station with `LOOM_GITHUB_TOKEN`
+or `GITHUB_TOKEN` set opens it with that token instead (loom#3864).
+
 ## Ticket issues
 
 Write American English spelling: enroll, color, behavior, canceled, organize, not enrol, colour, behaviour, cancelled, organise.
