@@ -78,6 +78,7 @@ from . import brief_check
 from . import label_pass
 from .labels import HUMAN_LABELS, NEEDS_HUMAN, OVERFLOW_CLAIM, needs_human
 from . import factory
+from . import source_refresh
 from . import merge_verdict
 from . import history
 from . import incident_probe
@@ -314,6 +315,9 @@ DIGEST_MARKER = "<!-- loom:digest v1 -->"
 BUSINESS_DIGEST_LABEL = "loom:business-digest"
 BUSINESS_DIGEST_TITLE = "Weekly business digest"
 BUSINESS_DIGEST_MARKER = "<!-- loom:business-digest v1 -->"
+# The weekly source refresh pass (docs/BUSINESS-MODE.md, section 8): its
+# ledger of recorded page hashes and this week's findings, under state/.
+BUSINESS_SOURCES_FILE = "business_sources.json"
 # Room kept for the mention, which _send adds in front.
 MENTION_ROOM = 40
 # The hourly grug:idle search: GitHub search serves at most 100 per page and
@@ -2644,9 +2648,13 @@ class Station:
                  head: Optional[Callable[[], str]] = None,
                  fetch: Optional[Fetcher] = None,
                  urgency_client: Optional[urgency.Client] = None,
-                 operator_reader: Optional[Callable[..., Any]] = None) -> None:
+                 operator_reader: Optional[Callable[..., Any]] = None,
+                 source_fetch: Optional[Callable[[str], Any]] = None) -> None:
         self.gh = gh
         self.operator_reader = operator_reader
+        # The source refresh pass's page reader; the fetch broker takes the
+        # seam over when it lands (bus/source_refresh.py).
+        self._source_fetch = source_fetch or source_refresh.read
         # The urgency model's client; None reads the key from SSM when a score
         # is first wanted (Station._urgency_client).
         self._urgency_injected = urgency_client
@@ -7554,7 +7562,7 @@ class Station:
                      # tickets sit under an epic.
                      self.move_outside_tickets, self.check_invariants,
                      self.release_factory_held, self.apply_decision_defaults,
-                     self.business_digest)
+                     self.business_refresh, self.business_digest)
 
     def _run_rotation(self) -> None:
         """Run the step rotation from where the last pass stopped, until the
@@ -12825,6 +12833,133 @@ class Station:
             del sent["pending"]
             _write_json(path, sent)
 
+    def business_refresh(self) -> None:
+        """Once a week on Monday, re-read each cited source of every business
+        repo's documents through the fetch seam, compare its page hash with
+        the one recorded, and file what went stale (docs/BUSINESS-MODE.md,
+        section 8): at most three refresh tickets a week under the repo's
+        current epic, the rest to the digest. A dead link or a changed page
+        is never a base-check failure: this pass holds nothing and files no
+        incident."""
+        if self._deferred():
+            return
+        if not self._business_digest_due():
+            return
+        for repo in self.s.business_repos:
+            try:
+                self._business_refresh_repo(repo)
+            except RateLimited:
+                raise
+            except (GitHubError, OSError) as err:
+                _say("source refresh failed: %s" % err)
+
+    def _business_refresh_repo(self, repo: str) -> None:
+        """One repo's weekly pass: survey its cited sources and facts.md,
+        open the tickets the week's cap allows, and record the findings and
+        the page hashes for the digest and the next pass."""
+        today = datetime.fromtimestamp(self.now, tz=timezone.utc).date()
+        sources = self._business_cited_sources(repo)
+        facts_text = self._contents_text(repo, source_refresh.FACTS_PATH) or ""
+        # Not strict: a lost or half-written ledger costs a re-survey, and
+        # the open-ticket guard still keeps one ticket per stale item.
+        ledger = _read_json(os.path.join(self.state, BUSINESS_SOURCES_FILE),
+                            {}, strict=False)
+        ledger = ledger if isinstance(ledger, dict) else {}
+        week = str(int(self._business_week_start()))
+        record = ledger.get(repo) if isinstance(ledger.get(repo), dict) else {}
+        ticketed = record.get("ticketed") if isinstance(record.get("ticketed"), list) else []
+        if record.get("week") != week:
+            ticketed = []
+        recorded = record.get("sources") if isinstance(record.get("sources"), dict) else {}
+        found = source_refresh.survey(sources, recorded, self._source_fetch,
+                                      facts_text, today, int(self.now))
+        held = self._open_refresh_keys(repo)
+        room = source_refresh.MAX_REFRESH_TICKETS - len(ticketed)
+        for finding in found.findings:
+            if room <= 0:
+                break
+            if finding.key in ticketed or finding.key in held:
+                continue
+            if self._open_refresh_ticket(repo, finding):
+                ticketed.append(finding.key)
+                room -= 1
+        ledger[repo] = {"week": week, "ticketed": ticketed,
+                        "sources": found.recorded,
+                        "findings": [finding.as_dict() for finding in found.findings]}
+        _write_json(os.path.join(self.state, BUSINESS_SOURCES_FILE), ledger)
+
+    def _business_cited_sources(self, repo: str) -> List[source_refresh.Source]:
+        """Every source the repo's documents on the default branch cite;
+        none when the tree or a document cannot be read."""
+        try:
+            data = self.gh.rest("GET",
+                                "/repos/%s/git/trees/HEAD?recursive=1" % repo).data
+        except RateLimited:
+            raise
+        except GitHubError:
+            return []
+        if (not isinstance(data, dict) or data.get("truncated")
+                or not isinstance(data.get("tree"), list)):
+            return []
+        sources: List[source_refresh.Source] = []
+        for path, sha in source_refresh.document_paths(data["tree"]):
+            text = self._blob_text(repo, sha)
+            if text is None:
+                continue
+            sources.extend(source_refresh.parse_sources(text, path))
+        return sources
+
+    def _open_refresh_keys(self, repo: str) -> Set[str]:
+        """The stale items an open refresh ticket already holds, so a pass
+        opens no second ticket for one."""
+        found = self._paginate("/repos/%s/issues?labels=loom:ticket&state=open"
+                               "&per_page=100" % repo)
+        keys: Set[str] = set()
+        for issue in found:
+            if isinstance(issue, dict) and "pull_request" not in issue:
+                keys.update(source_refresh.refresh_keys(str(issue.get("body") or "")))
+        return keys
+
+    def _open_refresh_ticket(self, repo: str, finding: source_refresh.Finding) -> bool:
+        """Open one refresh ticket for a stale item, under the repo's current
+        epic; False when the repo has no open epic to file it under, so the
+        digest lists the item instead."""
+        epics = self._business_open_epics(repo)
+        if not epics:
+            return False
+        epic = min(epics, key=lambda item: int(item.get("number") or 0))
+        made = self.gh.rest("POST", "/repos/%s/issues" % repo, {
+            "title": source_refresh.ticket_title(finding),
+            "labels": ["loom:ticket"],
+            "body": source_refresh.ticket_body(finding, int(epic.get("number") or 0))}).data
+        if not isinstance(made, dict) or "number" not in made:
+            raise GitHubError("no refresh ticket was created in %s" % repo)
+        return True
+
+    def _business_refresh_remainder(self, repo: str) -> List[str]:
+        """The digest lines for this week's stale items no ticket was opened
+        for: the week's cap held, or the repo has no epic to file under."""
+        lines = ["## Sources still stale", ""]
+        ledger = _read_json(os.path.join(self.state, BUSINESS_SOURCES_FILE),
+                            {}, strict=False)
+        record = ledger.get(repo) if isinstance(ledger, dict) and isinstance(
+            ledger.get(repo), dict) else {}
+        week = str(int(self._business_week_start()))
+        findings: List[source_refresh.Finding] = []
+        if record.get("week") == week and isinstance(record.get("findings"), list):
+            findings = [source_refresh.Finding.from_dict(item)
+                        for item in record["findings"] if isinstance(item, dict)]
+        ticketed = record.get("ticketed") if isinstance(record.get("ticketed"), list) else []
+        held = self._open_refresh_keys(repo)
+        rest = [finding for finding in findings
+                if finding.key not in ticketed and finding.key not in held]
+        sources, facts = source_refresh.remainder_lines(rest)
+        lines += sources or ["- none"]
+        lines += ["", "## Facts past their expires date", ""]
+        lines += facts or ["- none"]
+        lines.append("")
+        return lines
+
     def business_digest(self) -> None:
         """Once a week on Monday, edit one loom:business-digest issue per
         business repo, in place (docs/BUSINESS-MODE.md, section 14)."""
@@ -12871,6 +13006,7 @@ class Station:
         out += self._business_open_disagreements(repo)
         out += self._business_fact_check_failures(repo)
         out += self._business_sources_dead(repo)
+        out += self._business_refresh_remainder(repo)
         out += self._business_spend_cap(since)
         out += self._business_next_epic_questions(repo)
         return "\n".join(out).rstrip() + "\n"
