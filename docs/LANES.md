@@ -3326,7 +3326,12 @@ tree, cache or session database stays anywhere. Claude Code runs with its
 long-lived OAuth token copied from SSM into a mode-600 file under the job home
 and exported only to the Claude CLI process. The Claude lane runs with
 `--permission-mode acceptEdits --allowedTools Bash` because a pod has no
-settings file allowing edits and print mode cannot answer a prompt. Codex
+settings file allowing edits and print mode cannot answer a prompt. Every
+Claude lane run, here and on a host, also gets `--settings` with the
+human-line hold: a PreToolUse hook on Bash (`bus/human_line.py`) that holds a
+permanent deletion through a cloud or cluster CLI for the operator to clear
+or deny (docs/HUMAN-LINE.md). A run whose hook cannot be built does not
+start. Codex
 uses its broker session file. API lanes include anthropic, opencode-go, zen,
 openrouter, zai, workersai, the free provider slots and spark (both through
 the gateway). The agy lane stays local.

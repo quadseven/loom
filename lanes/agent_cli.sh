@@ -85,10 +85,32 @@ claude_auth_file() {
   printf '%s' "${!var:-${LOOM_CLAUDE_AUTH_FILE:-}}"
 }
 
+# The --settings JSON that puts the human-line hold (bus/human_line.py,
+# docs/HUMAN-LINE.md, loom#3849) in front of a Claude lane's Bash tool: a
+# permanent deletion through a cloud or cluster CLI does not run and waits for
+# the operator. The ledger is LOOM_HUMAN_LINE_LEDGER, else under LOOM_HOME;
+# with neither, the hook holds every call in the class.
+claude_hold_settings() {
+  local root="${LOOM_ROOT:-}" ledger=()
+  [ -n "$root" ] || root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)" || return 2
+  if [ -n "${LOOM_HUMAN_LINE_LEDGER:-}" ]; then
+    ledger=(--ledger "$LOOM_HUMAN_LINE_LEDGER")
+  elif [ -n "${LOOM_HOME:-}" ]; then
+    ledger=(--ledger "$LOOM_HOME/state/human-line/ledger.jsonl")
+  fi
+  (cd "$root" && python3 -EsB -m bus.human_line settings --root "$(pwd -P)" \
+    --source "${SLOT:-claude}" ${ledger[@]+"${ledger[@]}"})
+}
+
 claude_lane_print() {
   # The brief is the first argument; any further arguments are CLI options.
-  local brief="$1" auth
+  local brief="$1" auth hold
   shift
+  # No hold, no run: a lane whose hook cannot be built does not start.
+  hold="$(claude_hold_settings)" || {
+    echo "refusing a Claude lane run: the human-line hold could not be set up (bus/human_line.py)" >&2
+    return 2
+  }
   auth="$(claude_auth_file)"
   if [ -n "$auth" ] && [ -f "$auth" ]; then
     # A cluster pod has no operator settings file. In print mode the CLI
@@ -98,10 +120,10 @@ claude_lane_print() {
     # prompt on every run.
     printf '%s' "$brief" | CLAUDE_CODE_OAUTH_TOKEN="$(cat "$auth")" timeout "$AGENT_TIMEOUT" \
       env ${CLAUDE_LANE_ENV[@]+"${CLAUDE_LANE_ENV[@]}"} \
-      claude -p --model "$MODEL" --permission-mode acceptEdits --allowedTools Bash "$@"
+      claude -p --model "$MODEL" --settings "$hold" --permission-mode acceptEdits --allowedTools Bash "$@"
   else
     timeout "$AGENT_TIMEOUT" env ${CLAUDE_LANE_ENV[@]+"${CLAUDE_LANE_ENV[@]}"} \
-      claude -p --model "$MODEL" "$@" "$brief" < /dev/null
+      claude -p --model "$MODEL" --settings "$hold" "$@" "$brief" < /dev/null
   fi
 }
 

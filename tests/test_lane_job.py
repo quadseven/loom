@@ -344,6 +344,41 @@ class LaneJobTest(unittest.TestCase):
         self.assertEqual(seen_in.read_text(), "fix the widget")
         self.assertNotIn("fix the widget", seen_args.read_text())
 
+    def test_the_claude_lane_runs_behind_the_human_line_hold(self):
+        # loom#3849: every Claude lane run gets the PreToolUse hook on Bash
+        # that holds a permanent deletion through a cloud or cluster CLI, with
+        # its ledger under LOOM_HOME; a run whose hook cannot be built is
+        # refused rather than started without it.
+        token_file = self.job / "home" / "run" / "claude-oauth-token"
+        token_file.parent.mkdir(parents=True, exist_ok=True)
+        token_file.write_text("oauth-placeholder\n")
+        seen_args = self.tmp / "args"
+        cli = self.bin / "claude"
+        cli.write_text("#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' \"$@\" > \"$SEEN_ARGS\"\n")
+        cli.chmod(0o755)
+        script = '. "$1"; MODEL=test AGENT_TIMEOUT=5; claude_lane_print "fix the widget"'
+        home = self.tmp / "loom-home"
+        env = dict(os.environ, PATH=str(self.bin) + ":" + os.environ["PATH"], LOOM_HOME=str(home),
+                   SLOT="lane-claude", LOOM_CLAUDE_AUTH_FILE=str(token_file), SEEN_ARGS=str(seen_args))
+        env.pop("LOOM_HUMAN_LINE_LEDGER", None)
+        result = subprocess.run(["bash", "-c", script, "bash", str(ROOT / "lanes" / "agent_cli.sh")],
+                                env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = seen_args.read_text().splitlines()
+        hold = json.loads(args[args.index("--settings") + 1])
+        entry = hold["hooks"]["PreToolUse"][0]
+        self.assertEqual(entry["matcher"], "Bash")
+        command = entry["hooks"][0]["command"]
+        self.assertIn("-m bus.human_line hook --source lane-claude", command)
+        self.assertIn(str(home / "state" / "human-line" / "ledger.jsonl"), command)
+        self.assertTrue(command.endswith("|| exit 2"))
+        seen_args.unlink()
+        refused = subprocess.run(["bash", "-c", script, "bash", str(ROOT / "lanes" / "agent_cli.sh")],
+                                 env=dict(env, SLOT="bad slot;"), capture_output=True, text=True, timeout=30)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("human-line hold", refused.stderr)
+        self.assertFalse(seen_args.exists())
+
     def test_the_request_is_signed_as_aws_signs_it(self):
         # Pinned from botocore's SigV4Auth for the same request (checked when
         # this was written): the image has no AWS CLI, so the job signs.
