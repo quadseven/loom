@@ -3,7 +3,7 @@
 Permanent deletion, credential creation and rotation, access grants and new spending are for people only. On GitHub that line is held by a gate, not by restraint: `bus/shadow.py` records and holds the writes it covers. This file is the inventory for everything else (loom#3849, slice 1). For each destructive surface a lane, the station or the brain can reach, it lists the identity used and one of three answers:
 
 - **out of reach**: no credential or route for it exists where the agent runs;
-- **held**: a gate records the call and waits for the operator (none outside GitHub yet; slice 2 adds the first);
+- **held**: a gate records the call and waits for the operator (slice 2, below: permanent deletion through a CLI in a Claude lane);
 - **exempt**: reachable and not held, with the reason written here, not discovered later.
 
 Read from the repository on 2026-12-03: the lane runner and sandbox (`lanes/run_lane.sh`, `lanes/agent_cli.sh`, `lanes/agent_sandbox.sh`, `lanes/k8s/`), the cluster runner workflow (`.github/workflows/lane.yml`), and the station's deployment as the infra repository declares it. A row is only as current as that read. Re-read it when a lane gains a CLI, a credential or an egress rule.
@@ -40,6 +40,27 @@ The highest-damage reachable class is the Claude lanes. Their agent runs unsandb
 2. Run the Claude lane's CLI inside the same sandbox as the API lanes, so the home folder is hidden.
 
 A hold in the shadow gate's shape (record the call, raise instead of executing, fail closed when the hold state cannot be read) fits the destructive calls that remain after that. A hold cannot stop a raw HTTPS call from an agent that already holds a key; only taking the key away does.
+
+## The hold (slice 2): permanent deletion through a CLI in a Claude lane
+
+Permanent deletion is the first class held, because it is the one a person cannot undo. `bus/human_line.py` holds it at one choke point: a Claude Code `PreToolUse` hook on the Bash tool, which `lanes/agent_cli.sh` passes to every Claude lane run with `--settings`. The hook reads the command the agent is about to run. A call in the held class does not run: it is one `held` line in an append-only ledger (`LOOM_HUMAN_LINE_LEDGER`, else `$LOOM_HOME/state/human-line/ledger.jsonl`) with its full command, its working folder and its source, and the agent is told it waits for a person.
+
+The operator answers it on the station:
+
+    python3 -m bus.human_line list            # the calls waiting, with their ids
+    python3 -m bus.human_line clear ID        # the same command runs once, the next time the agent sends it
+    python3 -m bus.human_line deny ID         # it stays held, and the agent is told it was denied
+
+The held class is a deletion verb (`delete` and `delete-...`, `rm`, `rb`, `destroy`, `purge`, `terminate-...`, `uninstall` and the like, or a `--delete`, `--prune` or `-destroy` flag) given to one of these CLIs: `aws`, `kubectl`, `oc`, `helm`, `gcloud`, `gsutil`, `az`, `oci`, `doctl`, `terraform`, `tofu`, `pulumi`, `crane`, `skopeo`, `regctl`, `rclone`, `mc`. A command behind `sudo`, `env`, `timeout`, `xargs`, `bash -c` or `eval` is read through. Reads (`kubectl get`, `aws s3 ls`) and every other command pass. A command that names the hold's own `clear` or `deny` is held too, so an agent cannot clear its own call through the CLI.
+
+The hold fails closed, like the shadow gate: a ledger that cannot be read or holds a line that is not a JSON object, a ledger that cannot be written, an unset state folder, a hook input that is not the JSON Claude Code sends, and a hook that crashes all hold the call. A lane run whose hook settings cannot be built does not start.
+
+What it does not hold, each a ticket of its own named from this file:
+
+- a deletion made without the CLI: a raw HTTPS call, an SDK script, or a binary renamed or copied out of reach of the hook's word match. Only taking the key away stops those (the two options above);
+- credential creation and rotation, access grants and new spending through the same CLIs: the next classes, in that order;
+- the brain's and the codex lane's agents, which are not Claude lanes;
+- an agent that writes the ledger file itself: the Claude lane runs as the same user as the ledger's owner. The hold binds the CLI path, as `gh-guard` binds the brain rung's gh.
 
 ## Exemptions, enumerated
 
