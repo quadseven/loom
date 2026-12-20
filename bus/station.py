@@ -12883,6 +12883,10 @@ class Station:
             if self._open_refresh_ticket(repo, finding):
                 ticketed.append(finding.key)
                 room -= 1
+        # Keep only the repos still configured: a repo dropped from
+        # LOOM_BUSINESS_REPOS loses its hashes and findings on the next write.
+        ledger = {key: value for key, value in ledger.items()
+                  if key in self.s.business_repos}
         ledger[repo] = {"week": week, "ticketed": ticketed,
                         "sources": found.recorded,
                         "findings": [finding.as_dict() for finding in found.findings]}

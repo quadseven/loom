@@ -19,7 +19,9 @@ writes live in bus/station.py.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import re
+import socket
 from collections import namedtuple
 from datetime import date
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -189,16 +191,47 @@ def expired_facts(facts: List[Fact], today: date) -> List[Fact]:
     return stale
 
 
+def public_host(host: str, port: Optional[int]) -> bool:
+    """True only when every address the host resolves to is a public one.
+    A cited URL is text anyone with write access to a document chose, so a
+    loopback, private, link-local or metadata address is refused before any
+    request leaves the station, the way the fetch broker (#3065) will."""
+    try:
+        infos = socket.getaddrinfo(host, port or 443, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError, ValueError):
+        return False
+    addresses = {info[4][0] for info in infos}
+    if not addresses:
+        return False
+    for address in addresses:
+        try:
+            ip = ipaddress.ip_address(str(address).split("%", 1)[0])
+        except ValueError:
+            return False
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None:
+            ip = mapped
+        if not ip.is_global:
+            return False
+    return True
+
+
 def read(url: str, timeout: int = SOURCE_TIMEOUT) -> ReadResult:
-    """A page's sha256 through a GET of an https URL, under the broker's
-    limits: two megabytes at most, no redirects followed. Any failure, a
-    non-https URL included, reads as a dead link, never an exception."""
+    """A page's sha256 through a GET of an https URL on a public host, under
+    the broker's limits: no redirects followed, and only the first two
+    megabytes hashed. A page past the cap hashes the same while its first
+    two megabytes stay the same, so it never re-tickets; a change past the
+    cap goes unseen, the broker's limit by design. Any failure, a non-https
+    URL or a non-public host included, reads as a dead link, never an
+    exception."""
     parts = urlsplit(url)
     if parts.scheme.lower() != "https" or not parts.hostname:
         return ReadResult(url, False, None)
     path = (parts.path or "/") + ("?" + parts.query if parts.query else "")
     import http.client  # here, not at the top: the station imports this module and fetches nothing
     try:
+        if not public_host(parts.hostname, parts.port):
+            return ReadResult(url, False, None)
         conn = http.client.HTTPSConnection(parts.hostname, parts.port, timeout=timeout)
         try:
             conn.request("GET", path, headers={"User-Agent": READER_USER_AGENT})

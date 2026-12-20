@@ -18827,6 +18827,62 @@ class BusinessRefreshTest(Base):
         self.assertIn("## Sources still stale", body)
         self.assertIn("## Facts past their expires date", body)
 
+    def test_a_repo_dropped_from_the_business_repos_loses_its_ledger_entry(self):
+        self.fixture(sources=(1,))
+        self.fetch_pages = self.pages({1: "a" * 64})
+        st = self.runner()
+        path = os.path.join(st.state, station.BUSINESS_SOURCES_FILE)
+        os.makedirs(st.state, exist_ok=True)
+        with open(path, "w") as fh:
+            json.dump({"quadseven/retired-business": {"week": "1", "ticketed": [],
+                                                      "sources": {}, "findings": []}}, fh)
+        st.business_refresh()
+        with open(path) as fh:
+            ledger = json.load(fh)
+        self.assertEqual([REPO], sorted(ledger))
+
+
+class SourceReaderHostTest(unittest.TestCase):
+    """The default page reader refuses a cited URL whose host is not public
+    before any request leaves the station."""
+
+    @staticmethod
+    def addresses(*ips):
+        return lambda host, port, **kw: [(2, 1, 6, "", (ip, port)) for ip in ips]
+
+    def assert_refused_without_a_request(self, url, resolved=None):
+        patches = [mock.patch("http.client.HTTPSConnection",
+                              side_effect=AssertionError("no request may leave"))]
+        if resolved is not None:
+            patches.append(mock.patch.object(source_refresh.socket, "getaddrinfo",
+                                             side_effect=self.addresses(*resolved)))
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            result = source_refresh.read(url)
+        self.assertEqual(source_refresh.ReadResult(url, False, None), result)
+
+    def test_loopback_private_and_metadata_literals_are_refused(self):
+        for url in ("https://127.0.0.1/", "https://[fd00::5]/page",
+                    "https://169.254.169.254/latest/meta-data/",
+                    "https://[::1]/", "https://[::ffff:127.0.0.1]/"):
+            with self.subTest(url=url):
+                self.assert_refused_without_a_request(url)
+
+    def test_a_name_that_resolves_to_a_private_address_is_refused(self):
+        self.assert_refused_without_a_request(
+            "https://intranet.example.com/report", resolved=("93.184.216.34", "fd00::5"))
+
+    def test_a_name_that_resolves_only_to_public_addresses_is_allowed(self):
+        with mock.patch.object(source_refresh.socket, "getaddrinfo",
+                               side_effect=self.addresses("93.184.216.34")):
+            self.assertTrue(source_refresh.public_host("example.com", None))
+
+    def test_a_name_that_does_not_resolve_is_refused(self):
+        with mock.patch.object(source_refresh.socket, "getaddrinfo",
+                               side_effect=OSError("no such host")):
+            self.assertFalse(source_refresh.public_host("missing.example", None))
+
 
 class PinnedPinPassTest(Base):
     """The cluster station pod runs only `python3 -m bus station`, so the
