@@ -7,9 +7,11 @@ comments could still appear and grow a new kind. This module fails on one.
 """
 
 import ast
+import os
 import re
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from bus import notify, station, status, tickets
@@ -302,6 +304,116 @@ class GatewayTest(unittest.TestCase):
         section = doc.split("## Where a new comment is posted", 1)[1]
         self.assertIn("TERMINAL_KINDS", section)
         self.assertIn("record_event", section)
+
+
+class JournalRouteTest(unittest.TestCase):
+    """The notification diet (loom#3856): a non-terminal note goes to the
+    journal route the station registers, and posts only as a fallback."""
+
+    class Client:
+        def __init__(self, route=None):
+            self.posts = []
+            if route is not None:
+                self.journal_route = route
+
+        def rest(self, method, path, body=None, **_):
+            self.posts.append((method, path, body))
+            return type("R", (), {"data": {"id": 1}, "status": 201})()
+
+    def test_the_diverted_kinds_are_non_terminal_and_never_a_record(self):
+        self.assertEqual(set(notify.JOURNAL_KINDS), {notify.NOTE, notify.SOURCE, notify.REPAIR})
+        self.assertFalse(set(notify.JOURNAL_KINDS) & set(notify.TERMINAL_KINDS))
+
+    def test_a_routine_note_goes_to_the_journal_and_posts_no_comment(self):
+        seen = []
+
+        def route(repo, number, body, kind):
+            seen.append((repo, number, body, kind))
+            return {"id": 9}
+
+        for kind in sorted(notify.JOURNAL_KINDS):
+            client = self.Client(route)
+            made = notify.post(client, "o/r", 5, "a routine note", kind)
+            self.assertFalse(made)
+            self.assertEqual(made.data, {})
+            self.assertEqual(client.posts, [], kind)
+        self.assertEqual([k for _, _, _, k in seen], sorted(notify.JOURNAL_KINDS))
+        self.assertEqual(seen[0][:3], ("o/r", 5, "a routine note"))
+
+    def test_a_terminal_or_record_kind_still_posts_with_a_route(self):
+        taken = []
+        client = self.Client(lambda *a: taken.append(a) or {"id": 1})
+        for kind in (notify.MERGED, notify.CLOSED, notify.ASK, notify.HELD, notify.RECORD,
+                     notify.STATUS, notify.REVIEW_REQUEST, notify.REPORT):
+            notify.post(client, "o/r", 5, "text %s" % kind, kind)
+        self.assertEqual(taken, [])
+        self.assertEqual(len(client.posts), 8)
+
+    def test_no_route_means_the_note_posts(self):
+        client = self.Client()
+        notify.post(client, "o/r", 5, "a note", notify.NOTE)
+        self.assertEqual([m for m, _, _ in client.posts], ["POST"])
+
+    def test_a_route_that_declines_or_fails_leaves_the_note_posted(self):
+        for route in (lambda *a: None, self._boom):
+            client = self.Client(route)
+            notify.post(client, "o/r", 5, "a note", notify.SOURCE)
+            self.assertEqual([m for m, _, _ in client.posts], ["POST"])
+
+    @staticmethod
+    def _boom(*_):
+        raise ValueError("journal write refused")
+
+    def test_a_caller_that_reads_its_comment_back_opts_out(self):
+        client = self.Client(lambda *a: {"id": 1})
+        made = notify.post(client, "o/r", 5, "a note", notify.NOTE, divert=False)
+        self.assertTrue(made)
+        self.assertEqual(len(client.posts), 1)
+
+    def test_a_mock_client_never_counts_as_having_a_route(self):
+        client = mock.MagicMock()
+        notify.post(client, "o/r", 5, "a note", notify.NOTE)
+        client.rest.assert_called_once()
+
+
+class StationJournalRouteTest(fixtures.Base):
+    def setUp(self):
+        super().setUp()
+        # A station signs in as an App, which names its own login; the test
+        # client has a plain token, so the login comes from the environment.
+        patched = mock.patch.dict(os.environ, {"LOOM_GITHUB_LOGIN": "loom-bot"})
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def runner(self):
+        return station.Station(fixtures.GitHub("token", transport=self.fake), self.settings)
+
+    def test_a_station_note_goes_to_the_goal_homes_journal_not_the_ticket(self):
+        self.fake.add(12, state="running")
+        self.fake.add(30, state="running")
+        runner = self.runner()
+        runner._goals = [(fixtures.REPO, {"number": 30})]
+        runner._comment(fixtures.REPO, 12, "A fix round pushed quietly.", notify.NOTE)
+        self.assertEqual(self.fake.comments[12], [])
+        [journal_comment] = self.fake.comments[30]
+        self.assertIn("%s#12 (note): A fix round pushed quietly." % fixtures.REPO,
+                      journal_comment["body"])
+        self.assertIn(", station", journal_comment["body"])
+
+    def test_a_terminal_note_still_posts_on_the_ticket(self):
+        self.fake.add(12, state="running")
+        runner = self.runner()
+        runner._goals = [(fixtures.REPO, {"number": 30})]
+        runner._comment(fixtures.REPO, 12, "Merged: the change landed.", notify.MERGED)
+        self.assertEqual([c["body"] for c in self.fake.comments[12]],
+                         ["Merged: the change landed."])
+
+    def test_a_repo_with_no_goal_home_posts_the_note_as_before(self):
+        self.fake.add(12, state="running")
+        runner = self.runner()
+        runner._goals = []
+        runner._comment(fixtures.REPO, 12, "A note nobody journals.", notify.NOTE)
+        self.assertEqual([c["body"] for c in self.fake.comments[12]], ["A note nobody journals."])
 
 
 class FirstPullRequestTest(fixtures.Base):
