@@ -65,6 +65,8 @@ Never edit or pull the runtime clone by hand: local changes stop the deploy.
 
 ## Layout
 
+- `station/`: station code moved in from the deployment repo. So far it holds `bin/claim-label`, which nothing in this repo runs; its header comment lists the settings.
+
 Everything below belongs to the retired launchd factory.
 
 - `bus/`: the station, brain, factory and gates. `python3 -m bus <command>` is the entry point.
