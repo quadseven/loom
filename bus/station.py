@@ -2689,6 +2689,13 @@ class Station:
         self.codex_sessions = Path.home() / ".codex" / "sessions"
         self.discord = discord or discord_call
         self._goals: Optional[List[Tuple[str, Dict[str, Any]]]] = None
+        # The notification diet (loom#3856): a free-standing non-terminal note
+        # (notify.JOURNAL_KINDS) edits the station's daily journal on the
+        # repo's goal home instead of posting a comment that emails the operator.
+        try:
+            gh.journal_route = journal.diverter(gh, self._goal_home_number, "station")
+        except AttributeError:
+            pass  # a client that takes no attributes (a bare test double) has no route
         self._fixed_pass_time = now is not None
         self.now = time.time() if now is None else now
         self._causes_filed: Dict[str, str] = {}
@@ -18475,6 +18482,12 @@ class Station:
                            if tickets.REPO_RE.fullmatch(repo)
                            for issue in self._goal_issues(repo)]
         return self._goals
+
+    def _goal_home_number(self, repo: str) -> Optional[int]:
+        """The lowest-numbered open goal home of `repo`, or None when it has
+        none. A failed read raises, and the note posts as a comment."""
+        found = [int(issue["number"]) for home, issue in self._goal_homes() if home == repo]
+        return min(found) if found else None
 
     def _readable_goal_homes(self) -> List[Tuple[str, Dict[str, Any]]]:
         """(repo, issue) for every open loom:goal issue in the LOOM_REPOS
