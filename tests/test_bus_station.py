@@ -34,6 +34,7 @@ from bus import labels as labels_module  # noqa: E402
 from bus.github import AppToken, GitHub, GitHubError, RateLimited, TargetReached  # noqa: E402
 from shadow_env import setUpModule, tearDownModule  # noqa: E402,F401
 from bus import handoff, workersai  # noqa: E402
+from bus import source_refresh  # noqa: E402
 from unstamped import bare
 
 REPO = "example-owner/example-repo"
@@ -441,6 +442,19 @@ class FakeGitHub:
             self.digest_issues = [{"number": number,
                                    "labels": [{"name": "loom:business-digest"}]}]
             return reply(201, made)
+        if method == "POST" and rest == "issues" and str(data.get("title", "")).startswith(
+                ("Refresh a stale source", "Refresh an expired fact")):
+            number = max(self.issues.keys(), default=0) + 1
+            made = {"number": number, "id": 1000 + number, "title": data["title"],
+                    "body": data["body"], "state": "open",
+                    "labels": [{"name": label} for label in data["labels"]],
+                    "user": {"login": "alice-example"},
+                    "html_url": "https://github.com/%s/issues/%d" % (REPO, number)}
+            self.issues[number] = made
+            self.events[number] = []
+            self.comments[number] = []
+            self.created.append(data)
+            return reply(201, made)
         if method == "POST" and rest == "issues":
             if (data.get("title") == "Add the repository validation contract"
                     or data.get("title", "").startswith(("Land or supersede #", "Epic: ",
@@ -461,6 +475,13 @@ class FakeGitHub:
             return reply(201, {"number": 1})
         if method == "PATCH":
             self.edits.append(data["body"])
+            # As GitHub does: the edited comment reads back with its new body.
+            edited = re.match(r"issues/comments/(\d+)$", rest)
+            if edited:
+                for comments in self.comments.values():
+                    for comment in comments:
+                        if comment.get("id") == int(edited.group(1)):
+                            comment["body"] = data["body"]
             # GitHub answers a comment edit with the comment, naming its issue.
             return reply(200, getattr(self, "edit_answer",
                                       {"issue_url": "https://api.github.com/repos/%s/issues/1" % REPO}))
@@ -4163,6 +4184,8 @@ class ReviewFake:
     def paginate(self, path):
         if path == "/repos/%s/issues/12/comments" % REPO:
             return self.comments
+        if path == "/repos/%s/issues/12/events" % REPO:
+            return []
         raise AssertionError(path)
 
 
@@ -4274,6 +4297,19 @@ class HandBackTest(unittest.TestCase):
         # Check the note contains the exact accept-removal ask with path and SHA
         note_comment = next(c for c in self.gh.comments if "Kind: decision" in c["body"])
         self.assertIn(f"/grug accept-removal README.md {sha}", note_comment["body"])
+
+    def test_blocked_removed_path_ask_does_not_abort_hand_back(self):
+        self.gh.issue["body"] = "## Why\nx\n\n## Acceptance criteria\n- [ ] Remove README.md\n"
+        sha = "a" * 40
+        review_output = ("Elder markings - 1 blocking, 1 total\n\n"
+                         "- `removed-guarded-path`: This PR deletes `README.md`, which removes a CI workflow. "
+                         f"/grug accept-removal README.md {sha}")
+        with mock.patch.object(station.brain, "human", side_effect=ValueError("blocked")):
+            self.run_hand_back(checks=[(factory.DEFAULT_REVIEW_CHECK, review_output)])
+        names = [x["name"] for x in self.gh.issue["labels"]]
+        self.assertIn("loom:pr", names)
+        self.assertNotIn("needs:human", names)
+        self.assertIn("- [ ] Remove README.md", self.gh.issue["body"])
 
     def test_removed_guarded_path_on_unnamed_path_still_gets_fix_round(self):
         # Ticket does NOT name the path
@@ -5531,6 +5567,17 @@ class PassBudgetTest(Base):
         self.assertIn("step roll_source_pins skipped after repeated carry-over", err.getvalue())
 
     def test_a_note_pass_that_fails_does_not_stop_the_step_loop(self):
+        def broken(_station):
+            raise GitHubError("GET /repos/x/issues -> 404", 404, "")
+
+        later = mock.Mock(__name__="release_factory_held")
+        self.seed_rotation(0)
+        with mock.patch.object(station.Station, "note_stale_shipped", broken), \
+                mock.patch.object(station.Station, "release_factory_held", later):
+            self.run_pass()
+        later.assert_called_once()
+
+    def test_a_note_pass_that_hits_rate_limit_stops_the_step_loop(self):
         def limited(_station):
             raise RateLimited("GET /repos/x/issues -> 403", 403, "", 0)
 
@@ -5539,7 +5586,7 @@ class PassBudgetTest(Base):
         with mock.patch.object(station.Station, "note_stale_shipped", limited), \
                 mock.patch.object(station.Station, "release_factory_held", later):
             self.run_pass()
-        later.assert_called_once()
+        later.assert_not_called()
 
     def test_a_step_that_crashes_keeps_its_place_in_the_rotation(self):
         self.seed_rotation(0)
@@ -6179,12 +6226,18 @@ class ClaimTest(Base):
         self.fake.issues[5]["state"] = "closed"
         self.fake.issues[5]["state_reason"] = "not_planned"
         self.fake.add(12, body="After: #5\n" + BODY_WITH_CRITERIA)
+        # The ticket already carries its status comment, as a claimed one does.
+        self.fake.comments[12] = [{"id": 501, "user": {"login": "alice-example"},
+                                   "body": status.render([("2030-01-01T00:00:00Z", "Queued")])}]
         self.run_pass()
         self.assertEqual(self.listing(), ["example-owner.example-repo-12.md"])
-        said = [c["body"] for c in self.fake.comments[12]]
-        self.assertEqual(len(said), 2, said)
-        self.assertIn("<!-- loom:after-release 5 -->", said[0])
-        self.assertIn("#5 was closed as not planned", said[0])
+        # The release and the claim are events on the one status comment,
+        # not a fresh comment each (loom#3855).
+        self.assertEqual(len(self.fake.comments[12]), 1, self.fake.comments[12])
+        self.assertTrue(status.is_status(self.fake.comments[12][0]["body"]))
+        said = [c["body"] for c in status.expand(self.fake.comments[12], AUTHORS)]
+        self.assertTrue(any("<!-- loom:after-release 5 -->" in x
+                            and "#5 was closed as not planned" in x for x in said), said)
 
     def test_the_release_is_said_once_however_many_passes_run(self):
         self.fake.add(5, title="Dropped")
@@ -6195,8 +6248,8 @@ class ClaimTest(Base):
         self.fake.issues[12]["labels"] = [{"name": "loom:ticket"}, {"name": "loom:briefed"},
                                           {"name": "lane:codex"}]
         self.run_pass()
-        self.assertEqual(sum("loom:after-release" in str(c["body"])
-                             for c in self.fake.comments[12]), 1)
+        events = [c["body"] for c in status.expand(self.fake.comments[12], AUTHORS)]
+        self.assertEqual(sum("loom:after-release" in x for x in events), 1, events)
 
     def test_an_after_line_that_cannot_be_read_holds_the_ticket(self):
         self.fake.add(12, body="After: #404\n" + BODY_WITH_CRITERIA)
@@ -10709,6 +10762,32 @@ class VerifyBeforeBuildTest(Base):
         self.assertNotIn("loom:queued", self.fake.names(31))
         self.assertEqual(self.fake.comments.get(31, []), [])
 
+    def test_wait_labels_keep_tickets_out_of_build_routing(self):
+        self.settings.factory_on = True
+        self.heartbeat("claude")
+        for number, label in ((31, "blocked"), (32, "awaiting-live-check")):
+            for offset, state in ((0, None), (10, "queued"), (20, "briefed")):
+                n = number + offset
+                self.fake.add(n, state=state or "queued",
+                              body=BODY_WITH_CRITERIA.replace("Model: model-x\n", ""))
+                self.fake.issues[n]["labels"] = [
+                    {"name": name} for name in ["loom:ticket", label]
+                    + (["loom:" + state] if state else [])
+                    + (["lane:codex"] if state == "briefed" else [])]
+        st = station.Station(GitHub("token", transport=self.fake), self.settings)
+        st.queue_stateless_tickets()
+        st.assign_queued()
+        for n in (31, 32):
+            with self.subTest(ticket=n):
+                self.assertNotIn("loom:queued", self.fake.names(n))
+                self.assertNotIn("loom:briefed", self.fake.names(n + 10))
+        with mock.patch.object(station.brief_check, "check",
+                               wraps=station.brief_check.check) as check:
+            st.claim_new()
+        check.assert_not_called()
+        for n in (31, 32):
+            self.assertFalse(self.built(n + 20))
+
     def test_a_merged_pull_request_fabric_cites_sends_the_ticket_to_verify(self):
         # loom#1437: the work merged without a link to the ticket, and a lane
         # would build it again.
@@ -10992,6 +11071,54 @@ class OutcomeTest(Base):
                   for _, line in status.parse(comment["body"])]
         self.assertEqual(events, ["Lane codex stopped: [operator] decision needs an operator"])
 
+    def test_an_operator_park_does_not_restore_a_removed_person_hold(self):
+        name = self.finished("failed")
+        self.fake.events[12].append({"event": "labeled", "label": {"name": "needs:human"},
+                                     "actor": {"login": AUTHORS[0], "type": "User"},
+                                     "created_at": "2030-01-01T00:00:00Z"})
+        self.fake.events[12].append({"event": "unlabeled", "label": {"name": "needs:human"},
+                                     "actor": {"login": AUTHORS[1], "type": "User"},
+                                     "created_at": "2030-01-02T00:00:00Z"})
+        self.write(os.path.join(self.home, "logs", "codex", name + ".log"),
+                   "[t] %s failed: [operator] Ask: How should ties be ordered?\n" % name)
+        with mock.patch.dict(os.environ, {"LOOM_GITHUB_LOGIN": "loom-station[bot]"}):
+            self.run_pass()
+        self.assertEqual(set(self.fake.names(12)), {"loom:ticket", "loom:queued", "needs-brain"})
+
+    def test_an_unreadable_settled_hold_keeps_the_person_ask(self):
+        name = self.finished("failed")
+        self.write(os.path.join(self.home, "logs", "codex", name + ".log"),
+                   "[t] %s failed: [operator] Ask: How should ties be ordered?\n" % name)
+        with mock.patch.object(station.brief_check, "person_hold_settled",
+                               side_effect=OSError("unavailable")):
+            self.run_pass()
+        self.assertEqual(set(self.fake.names(12)), {"loom:ticket", "loom:queued", "needs:human"})
+
+    def test_a_rate_limited_settled_hold_read_stops_the_park(self):
+        self.finished("failed")
+        worker = station.Station(GitHub("token", transport=self.fake), self.settings)
+        with mock.patch.object(station.brief_check, "person_hold_settled",
+                               side_effect=station.RateLimited("GET -> 403", 403, "", 0)):
+            with self.assertRaises(station.RateLimited):
+                worker._report_operator_park(REPO, 12, "codex")
+        self.assertNotIn("needs:human", self.fake.names(12))
+
+    def test_evidence_close_stop_tolerates_a_blocked_ask(self):
+        worker = station.Station(GitHub("token", transport=self.fake), self.settings)
+        state = {"closes": [{"repo": REPO, "number": 12}]}
+        with mock.patch.object(station.Station, "_proof_due_issue", return_value=900), \
+             mock.patch.object(station.brain, "human", side_effect=ValueError("blocked")):
+            worker._ask_about_stop(state, "reopen rate")
+        self.assertTrue(state["stop_asked"])
+
+    def test_an_operator_park_does_not_requeue_a_ticket_waiting_for_a_live_check(self):
+        name = self.finished("failed")
+        self.fake.issues[12]["labels"].append({"name": "awaiting-live-check"})
+        self.write(os.path.join(self.home, "logs", "codex", name + ".log"),
+                   "[t] %s failed: [operator] Ask: How should ties be ordered?\n" % name)
+        self.run_pass()
+        self.assertEqual(set(self.fake.names(12)), {"loom:ticket", "awaiting-live-check"})
+
     def limited(self, lane="spark", fix_body=None):
         self.fake.add(12, state="running", lane=lane,
                       body=BODY.replace("Model: model-x", "Model: spark/test")
@@ -11201,8 +11328,8 @@ class LockAndCliTest(Base):
                     os.environ[k] = v
 
 
-NOON = time.mktime((2030, 5, 5, 12, 0, 0, 0, 0, -1))
-EARLY = time.mktime((2030, 5, 5, 7, 0, 0, 0, 0, -1))
+NOON = calendar.timegm((2030, 5, 5, 12, 0, 0, 0, 0, 0))
+EARLY = calendar.timegm((2030, 5, 5, 7, 0, 0, 0, 0, 0))
 URL = "https://discord.example.com/api/webhooks/SECRET"
 
 
@@ -11572,6 +11699,9 @@ class AsksTest(Base):
             patch = mock.patch.object(ask_block, "STALE_SECONDS", 10 ** 9)
             patch.start()
             self.addCleanup(patch.stop)
+        tz_patch = mock.patch.object(station.time, "localtime", time.gmtime)
+        tz_patch.start()
+        self.addCleanup(tz_patch.stop)
 
     def go(self, now=NOON, urgency_client=None):
         def post(url, payload):
@@ -12221,8 +12351,11 @@ class ReportDigestTest(Base):
         self.settings.report_digest = ((10, 0), (21, 0))
         self.settings.authors = list(AUTHORS)
         self.sent = []
-        # A day and its neighbours with no clock change: at() counts 24 hour days.
-        self.base = time.mktime((2030, 5, 7, 0, 0, 0, 0, 0, -1))
+        # UTC day start so at() counts exact 24-hour days regardless of host TZ.
+        self.base = calendar.timegm((2030, 5, 7, 0, 0, 0, 0, 0, 0))
+        tz_patch = mock.patch.object(station.time, "localtime", time.gmtime)
+        tz_patch.start()
+        self.addCleanup(tz_patch.stop)
 
     def at(self, hour, minute=0, days=0):
         gh = GitHub("token", transport=self.fake)
@@ -13544,6 +13677,36 @@ class BrainTest(Base):
         self.assertEqual(settings.brain_holders, ["lane-machine"])
         self.assertEqual(station.Settings.from_env({"LOOM_HOME": self.home}).brain_holders, [])
 
+    # loom#3944: a brain stopped on purpose (LOOM_BRAIN=0, the installer's
+    # own removed-job value) is not a stalled one.
+    def test_a_stopped_brain_reads_from_the_environment(self):
+        for value in ("0", "off", "false", "no", " 0 "):
+            self.assertTrue(station.Settings.from_env(
+                {"LOOM_HOME": self.home, "LOOM_BRAIN": value}).brain_stopped, value)
+        for value in ("", "1", "on", "yes"):
+            self.assertFalse(station.Settings.from_env(
+                {"LOOM_HOME": self.home, "LOOM_BRAIN": value}).brain_stopped, value)
+
+    def test_a_stopped_brain_is_told_nothing_of_a_stale_tick(self):
+        self.settings.brain_stopped = True
+        self.tick(outcome="failed", code=124, ok_age=3 * 3600)
+        self.go()
+        self.assertEqual(self.sent, [])
+
+    def test_a_stopped_brain_pages_no_backup_holder_either(self):
+        self.settings.brain_stopped = True
+        self.settings.brain_holders = ["lane-machine"]
+        self.fake.add_goal(50, [("alice-example", 600, "muse")])
+        self.go()
+        self.assertEqual(self.sent, [])
+
+    def test_a_stopped_brain_reports_its_lanes_as_usual(self):
+        self.settings.brain_stopped = True
+        self.tick(ok_age=60)
+        self.go()
+        self.assertIn("| brain | serving |", self.fake.posts[0])
+        self.assertEqual(self.sent, [])
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -13662,6 +13825,20 @@ class OperatorTest(Base):
         self.assertEqual(ack["message_reference"]["message_id"], mine)
         self.assertEqual(ack["allowed_mentions"], {"parse": []})
         self.assertEqual(ack["flags"], station.SUPPRESS_EMBEDS)
+
+    def test_a_stopped_brain_answers_plainly_and_files_nothing(self):
+        # loom#3944: while the brain is stopped on purpose, an ask gets a
+        # plain reply, not an acknowledgment the nothing works.
+        self.settings.brain_stopped = True
+        mine = self.say(1, "Please look at %s#41 today" % REPO)
+        self.go()
+        self.assertEqual(self.notes(41), [])
+        self.assertEqual(self.discord.reactions, [])
+        self.assertEqual(len(self.discord.sent), 1)
+        ack = self.discord.sent[0]
+        self.assertEqual(ack["content"], station.PAUSED_TEXT)
+        self.assertEqual(ack["message_reference"]["message_id"], mine)
+        self.assertEqual(ack["allowed_mentions"], {"parse": []})
 
     def test_a_reply_note_quotes_the_message_it_answers(self):
         self.settings.default_goal = "%s#41" % REPO
@@ -14621,8 +14798,8 @@ class CloseDoneTest(Base):
         log_path = os.path.join(log_dir, "evidence.log")
         with open(log_path, "w") as f:
             f.write("")
-        # Set the modification time to 2026-04-01
-        log_timestamp = time.mktime(time.struct_time((2026, 4, 1, 0, 0, 0, 0, 0, -1)))
+        # Set the modification time to 2026-04-01 UTC
+        log_timestamp = calendar.timegm((2026, 4, 1, 0, 0, 0, 0, 0, 0))
         os.utime(log_path, (log_timestamp, log_timestamp))
         # Update settings to use this log file
         self.settings.evidence_cmds = {REPO: log_path}
@@ -14654,8 +14831,8 @@ class CloseDoneTest(Base):
         log_path = os.path.join(log_dir, "evidence.log")
         with open(log_path, "w") as f:
             f.write("")
-        # Set the modification time to 2026-02-15 (inside the window)
-        log_timestamp = time.mktime(time.struct_time((2026, 2, 15, 0, 0, 0, 0, 0, -1)))
+        # Set the modification time to 2026-02-15 UTC (inside the window)
+        log_timestamp = calendar.timegm((2026, 2, 15, 0, 0, 0, 0, 0, 0))
         os.utime(log_path, (log_timestamp, log_timestamp))
         # Update settings to use this log file
         self.settings.evidence_cmds = {REPO: log_path}
@@ -14681,7 +14858,7 @@ class CloseDoneTest(Base):
         log_path = os.path.join(log_dir, "evidence.log")
         with open(log_path, "w") as f:
             f.write("")
-        stamp = time.mktime(time.struct_time((2026, 4, 1, 0, 0, 0, 0, 0, -1)))
+        stamp = calendar.timegm((2026, 4, 1, 0, 0, 0, 0, 0, 0))
         os.utime(log_path, (stamp, stamp))
         self.settings.evidence_cmds = {REPO: log_path}
         open_window = SHIPPED_BODY.replace(
@@ -14701,8 +14878,8 @@ class CloseDoneTest(Base):
         log_path = os.path.join(log_dir, "evidence.log")
         with open(log_path, "w") as f:
             f.write("")
-        # Set the modification time to 2026-04-01
-        log_timestamp = time.mktime(time.struct_time((2026, 4, 1, 0, 0, 0, 0, 0, -1)))
+        # Set the modification time to 2026-04-01 UTC
+        log_timestamp = calendar.timegm((2026, 4, 1, 0, 0, 0, 0, 0, 0))
         os.utime(log_path, (log_timestamp, log_timestamp))
         # Update settings to use this log file
         self.settings.evidence_cmds = {REPO: log_path}
@@ -14726,7 +14903,7 @@ class CloseDoneTest(Base):
         outside = os.path.join(os.path.dirname(self.home), "evidence.outside.log")
         with open(outside, "w") as f:
             f.write("")
-        stamp = time.mktime(time.struct_time((2026, 4, 1, 0, 0, 0, 0, 0, -1)))
+        stamp = calendar.timegm((2026, 4, 1, 0, 0, 0, 0, 0, 0))
         os.utime(outside, (stamp, stamp))
         self.settings.evidence_cmds = {REPO: outside}
 
@@ -18491,6 +18668,220 @@ class BusinessDigestTest(Base):
             fh.write(json.dumps({"at": int(this_week), "slot": "anthropic-1", "cost_usd": 7.5}) + "\n")
         self.runner().business_digest()
         self.assertIn("Weekly cap: $100.00; spent this week: $7.50.", self.digest_body())
+
+
+FACTS_TABLE = ("| fact | source | read | expires |\n"
+               "|---|---|---|---|\n"
+               "| The market is 4B USD | S1 | 2030-01-01 | %s |\n"
+               "| The contender ships in June | S1 | 2030-05-01 | 2031-01-01 |\n")
+
+
+class BusinessRefreshTest(Base):
+    """The weekly source refresh pass: re-read each cited source, compare the
+    page hash with the recorded one, open at most three refresh tickets a
+    week, and leave the rest and the expired facts to the digest."""
+
+    def setUp(self):
+        super().setUp()
+        self.settings.business_repos = [REPO]
+        self.fetch_pages = {}
+
+    def fetch(self, url):
+        sha = self.fetch_pages.get(url)
+        if sha is None:
+            return source_refresh.ReadResult(url, False, None)
+        return source_refresh.ReadResult(url, True, sha)
+
+    def runner(self, now=MONDAY):
+        gh = GitHub("token", transport=self.fake)
+        return station.Station(gh, self.settings, now=now, source_fetch=self.fetch)
+
+    def digest_number(self):
+        return self.fake.digest_issues[0]["number"]
+
+    def digest_body(self):
+        return self.fake.issues[self.digest_number()]["body"]
+
+    def refresh_tickets(self):
+        return [c for c in self.fake.created
+                if str(c.get("title", "")).startswith(
+                    ("Refresh a stale source", "Refresh an expired fact"))]
+
+    def document(self, sources):
+        rows = "\n".join(
+            "| [S%d] | https://example.com/report-%d | Example publisher | primary "
+            "| 2030-05-01 | A short source quote. |" % (n, n) for n in sources)
+        table = ("| id | url | publisher | kind | accessed date | quote |\n"
+                 "|---|---|---|---|---|---|\n" + rows + "\n")
+        return ("# The market study\n\n## Findings\n\nThe reviewed market evidence "
+                "changed in 2025 [S1].\n\n## Sources\n\n" + table)
+
+    def fixture(self, sources=(1,), facts=None):
+        self.fake.epics = [
+            {"number": 30, "title": "Which manufacturers could make product X",
+             "body": "Done-when: a decision memo is merged\n",
+             "state": "open", "labels": [{"name": "epic"}]},
+        ]
+        if sources is not None:
+            self.fake.big_files["research/market.md"] = self.document(sources)
+        if facts is not None:
+            self.fake.head_files["facts.md"] = facts
+
+    def expire_fact(self):
+        """One fact's expires date moves into the past between passes."""
+        self.fake.head_files["facts.md"] = FACTS_TABLE % "2030-01-15"
+
+    def pages(self, live):
+        """A fetch page for every source: None reads as a dead link."""
+        return {"https://example.com/report-%d" % n: sha
+                for n, sha in live.items()}
+
+    def test_a_changed_page_opens_one_ticket_naming_document_source_and_hashes(self):
+        self.fixture(sources=(1,))
+        self.fetch_pages = self.pages({1: "a" * 64})
+        self.runner().business_refresh()
+        # The first pass only records the page hash; nothing went stale yet.
+        self.assertEqual([], self.refresh_tickets())
+        self.assertEqual([], self.fake.factory_incidents)
+        self.fetch_pages = self.pages({1: "b" * 64})
+        self.runner().business_refresh()
+        tickets = self.refresh_tickets()
+        self.assertEqual(1, len(tickets))
+        self.assertIn("research/market.md", tickets[0]["title"])
+        self.assertIn("S1", tickets[0]["title"])
+        body = tickets[0]["body"]
+        self.assertIn("research/market.md", body)
+        self.assertIn("S1", body)
+        self.assertIn("a" * 64, body)
+        self.assertIn("b" * 64, body)
+        self.assertIn("Part of #30", body)
+        # A second pass opens no duplicate.
+        self.runner().business_refresh()
+        self.assertEqual(1, len(self.refresh_tickets()))
+
+    def test_at_most_three_refresh_tickets_a_week_and_the_remainder_in_the_digest(self):
+        self.fixture(sources=(1, 2, 3, 4, 5), facts=FACTS_TABLE % "2031-01-01")
+        self.fetch_pages = self.pages({n: "a" * 64 for n in range(1, 6)})
+        self.runner().business_refresh()
+        self.assertEqual([], self.refresh_tickets())
+        self.fetch_pages = self.pages({1: None, 2: None,
+                                       3: "c" * 64, 4: "d" * 64, 5: "e" * 64})
+        self.expire_fact()
+        st = self.runner()
+        st.business_refresh()
+        st.business_digest()
+        tickets = self.refresh_tickets()
+        self.assertEqual(3, len(tickets))
+        named = " ".join(t["title"] for t in tickets)
+        self.assertIn("S1", named)
+        self.assertIn("S2", named)
+        self.assertIn("S3", named)
+        self.assertNotIn("S4", named)
+        self.assertNotIn("S5", named)
+        body = self.digest_body()
+        self.assertIn("## Sources still stale", body)
+        self.assertIn("research/market.md S4 (changed)", body)
+        self.assertIn("research/market.md S5 (changed)", body)
+        self.assertIn("## Facts past their expires date", body)
+        self.assertIn("The market is 4B USD (S1) expired 2030-01-15", body)
+        self.assertNotIn("The contender ships in June", body)
+        # The refresh tickets sit under the repo's current epic.
+        self.assertIn("Part of #30", tickets[0]["body"])
+
+    def test_a_dead_source_files_a_ticket_and_never_an_incident_or_hold(self):
+        self.fixture(sources=(1,))
+        self.fetch_pages = self.pages({1: "a" * 64})
+        self.runner().business_refresh()
+        self.fetch_pages = self.pages({})
+        self.runner().business_refresh()
+        self.assertEqual(1, len(self.refresh_tickets()))
+        # A dead link is a finding, never a base-check failure: no incident
+        # is filed and no existing issue is touched.
+        self.assertEqual([], self.fake.factory_incidents)
+        self.assertEqual([], self.fake.edits)
+        self.runner().business_digest()
+        # The ticket owns the dead source, so the remainder lists nothing;
+        # the digest's epic rollup shows the ticket it opened.
+        self.assertIn("- none", self.digest_body())
+        self.assertIn("#1 Refresh a stale source: research/market.md S1 - open",
+                      self.digest_body())
+
+    def test_without_an_open_epic_the_findings_land_in_the_digest(self):
+        self.fixture(sources=(1,))
+        self.fake.epics = []
+        self.fetch_pages = self.pages({1: "a" * 64})
+        self.runner().business_refresh()
+        self.fetch_pages = self.pages({1: "b" * 64})
+        self.runner().business_refresh()
+        self.assertEqual([], self.refresh_tickets())
+        self.runner().business_digest()
+        self.assertIn("research/market.md S1 (changed)", self.digest_body())
+
+    def test_a_repo_without_documents_or_facts_runs_clean(self):
+        self.fixture(sources=None)
+        st = self.runner()
+        st.business_refresh()
+        st.business_digest()
+        self.assertEqual([], self.refresh_tickets())
+        body = self.digest_body()
+        self.assertIn("## Sources still stale", body)
+        self.assertIn("## Facts past their expires date", body)
+
+    def test_a_repo_dropped_from_the_business_repos_loses_its_ledger_entry(self):
+        self.fixture(sources=(1,))
+        self.fetch_pages = self.pages({1: "a" * 64})
+        st = self.runner()
+        path = os.path.join(st.state, station.BUSINESS_SOURCES_FILE)
+        os.makedirs(st.state, exist_ok=True)
+        with open(path, "w") as fh:
+            json.dump({"quadseven/retired-business": {"week": "1", "ticketed": [],
+                                                      "sources": {}, "findings": []}}, fh)
+        st.business_refresh()
+        with open(path) as fh:
+            ledger = json.load(fh)
+        self.assertEqual([REPO], sorted(ledger))
+
+
+class SourceReaderHostTest(unittest.TestCase):
+    """The default page reader refuses a cited URL whose host is not public
+    before any request leaves the station."""
+
+    @staticmethod
+    def addresses(*ips):
+        return lambda host, port, **kw: [(2, 1, 6, "", (ip, port)) for ip in ips]
+
+    def assert_refused_without_a_request(self, url, resolved=None):
+        patches = [mock.patch("http.client.HTTPSConnection",
+                              side_effect=AssertionError("no request may leave"))]
+        if resolved is not None:
+            patches.append(mock.patch.object(source_refresh.socket, "getaddrinfo",
+                                             side_effect=self.addresses(*resolved)))
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            result = source_refresh.read(url)
+        self.assertEqual(source_refresh.ReadResult(url, False, None), result)
+
+    def test_loopback_private_and_metadata_literals_are_refused(self):
+        for url in ("https://127.0.0.1/", "https://[fd00::5]/page",
+                    "https://169.254.169.254/latest/meta-data/",
+                    "https://[::1]/", "https://[::ffff:127.0.0.1]/"):
+            with self.subTest(url=url):
+                self.assert_refused_without_a_request(url)
+
+    def test_a_name_that_resolves_to_a_private_address_is_refused(self):
+        self.assert_refused_without_a_request(
+            "https://intranet.example.com/report", resolved=("93.184.216.34", "fd00::5"))
+
+    def test_a_name_that_resolves_only_to_public_addresses_is_allowed(self):
+        with mock.patch.object(source_refresh.socket, "getaddrinfo",
+                               side_effect=self.addresses("93.184.216.34")):
+            self.assertTrue(source_refresh.public_host("example.com", None))
+
+    def test_a_name_that_does_not_resolve_is_refused(self):
+        with mock.patch.object(source_refresh.socket, "getaddrinfo",
+                               side_effect=OSError("no such host")):
+            self.assertFalse(source_refresh.public_host("missing.example", None))
 
 
 class PinnedPinPassTest(Base):

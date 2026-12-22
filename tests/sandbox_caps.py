@@ -56,6 +56,16 @@ LOCALHOST = _connects_to_localhost()
 # Independent of LOCALHOST: a sandbox may allow TCP binds and deny AF_UNIX binds.
 UNIX_SOCKET = _binds_unix_socket()
 
+def macos_only(test):
+    """Mark a test or test class that needs macOS (sandbox-exec, codesign or the keychain).
+
+    The macOS job runs only the marked tests (.github/unittest_parallel.py); every
+    other test runs on Linux. Every skip gate on a macOS-only capability carries
+    this marker, and tests/test_unittest_macos_selection.py fails when one does not."""
+    test.loom_macos_only = True
+    return test
+
+
 NO_SEATBELT = "needs macOS sandbox-exec and the security keychain, which only the Mac lanes have"
 NO_NESTED_SANDBOX = "needs a working sandbox-exec: none on this host, or inside the lane check sandbox"
 NO_PROCESS_TABLE = "needs ps, which the lane check sandbox cannot run"

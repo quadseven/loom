@@ -133,10 +133,12 @@ def _query_rows(spec: dict[str, Any], supplied: dict[str, str]) -> list[list[Any
         connection.close()
 
 
-def _safe_items(items: list[Any]) -> tuple[list[Any], int]:
+def _safe_items(items: list[Any], limit: int = MAX_ITEMS) -> tuple[list[Any], int]:
+    if limit <= 0:
+        return [], len(items)
     accepted: list[Any] = []
     dropped = 0
-    for item in items:
+    for idx, item in enumerate(items):
         try:
             serialized = json.dumps(item, ensure_ascii=True, separators=(",", ":"))
             text.check(serialized)
@@ -146,20 +148,37 @@ def _safe_items(items: list[Any]) -> tuple[list[Any], int]:
             dropped += 1
             continue
         accepted.append(item)
+        if len(accepted) == limit:
+            dropped += len(items) - (idx + 1)
+            break
     return accepted, dropped
 
 
 def _capped_payload(key: str, items: list[Any], dropped: int, **metadata: Any) -> dict[str, Any]:
     limited = items[:MAX_ITEMS]
-    dropped += max(0, len(items) - len(limited))
+    base_dropped = dropped + max(0, len(items) - len(limited))
+    max_dropped = base_dropped + len(limited)
+    empty_bytes = len(json.dumps(
+        {key: [], "dropped": max_dropped, **metadata}, ensure_ascii=True).encode("utf-8"))
+    if empty_bytes > MAX_BYTES:
+        raise ValueError("evidence response metadata exceeds the byte cap")
+    running_bytes = empty_bytes - (len(str(max_dropped)) - len(str(base_dropped)))
+    kept: list[Any] = []
+    for item in limited:
+        added = len(json.dumps(item, ensure_ascii=True).encode("utf-8")) + (2 if kept else 0)
+        if running_bytes + added > MAX_BYTES:
+            break
+        kept.append(item)
+        running_bytes += added
+    final_dropped = base_dropped + (len(limited) - len(kept))
     while True:
-        payload = {key: limited, "dropped": dropped, **metadata}
+        payload = {key: kept, "dropped": final_dropped, **metadata}
         if len(json.dumps(payload, ensure_ascii=True).encode("utf-8")) <= MAX_BYTES:
             return payload
-        if not limited:
+        if not kept:
             raise ValueError("evidence response metadata exceeds the byte cap")
-        limited.pop()
-        dropped += 1
+        kept.pop()
+        final_dropped += 1
 
 
 class _Refused(Exception):

@@ -112,8 +112,9 @@ def setter(events: Sequence[Any], loom: Iterable[str]) -> Setter:
 def _first_line(body: str, limit: int = REASON_MAX) -> str:
     """The body's first line with words, cleaned; cut at `limit` characters
     (0: never cut)."""
+    body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
     for line in body.splitlines():
-        line = re.sub(r"<!--.*?-->", "", line).strip().lstrip("#>*- ").strip()
+        line = line.strip().lstrip("#>*- ").strip()
         if line:
             line = re.sub(r"[`@]", "", re.sub(r"\s+", " ", line))
             if limit and len(line) > limit:

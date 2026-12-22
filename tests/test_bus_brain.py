@@ -5631,6 +5631,27 @@ class HumanAndRefsTests(unittest.TestCase):
         self.assertTrue(fake.calls[2][1].endswith("/issues/6/labels/loom%3Atriage"))
         self.assertEqual(fake.calls[3][2], {"labels": ["needs:human"]})
 
+    def test_an_unreadable_person_hold_keeps_the_human_ask(self):
+        fake = Fake(reply(200, item(6)), reply(201, {}), reply(200, {}))
+        with unittest.mock.patch.object(brain.brief_check, "person_hold_settled",
+                                        side_effect=OSError("unavailable")):
+            brain.human(GitHub("t", transport=fake), REPO, 6,
+                        "Kind: hardware\nBuy a test phone.\n")
+        writes = [call for call in fake.calls if call[0] != "GET"]
+        self.assertEqual([call[2] for call in writes], [
+            {"body": brain.HUMAN_MARKER + "\nBuy a test phone.\nKind: hardware"},
+            {"labels": ["needs:human"]},
+        ])
+
+    def test_a_rate_limited_settlement_read_posts_no_ask(self):
+        fake = Fake(reply(200, item(6)), reply(201, {}), reply(200, {}))
+        with unittest.mock.patch.object(brain.brief_check, "person_hold_settled",
+                                        side_effect=brain.RateLimited("budget", 403, "", 0)):
+            with self.assertRaises(brain.RateLimited):
+                brain.human(GitHub("t", transport=fake), REPO, 6,
+                            "Kind: hardware\nBuy a test phone.\n")
+        self.assertEqual([call for call in fake.calls if call[0] != "GET"], [])
+
     def test_human_refusals_write_nothing(self):
         cases = [(item(6, labels=["loom:human"]), "Kind: money\nBuy it."),
                  (item(6), "Kind: money\nBuy it.\nDefault: Buy\nReversible: yes"),
@@ -7262,6 +7283,47 @@ class EpicFilingTests(unittest.TestCase):
         self.intake_epics(fake, [3, 14, brain.EPIC_TICKET_CAP])
         self.assertEqual(brain.intake_epic(GitHub("t", transport=fake), REPO, 1), 61)
 
+    def close_under(self, fake, epic, count, first=300):
+        for n in range(first, first + count):
+            fake.issues[n] = item(n, labels=["loom:ticket"], state="closed")
+            fake.subs[epic].append(n)
+
+    def test_intake_skips_an_epic_at_githubs_sub_issue_limit(self):
+        # #3942: two open tickets read as room against the open cap alone,
+        # but 98 closed ones put the newest epic at GitHub's limit of 100
+        # sub-issues, so linking one more earns a refusal.
+        fake = GoalRepo()
+        self.intake_epics(fake, [3, 2])
+        self.close_under(fake, 61, 98)
+        self.assertEqual(len(fake.subs[61]), 100)  # GitHub's stated limit, not the helper's count
+        self.assertEqual(brain.intake_epic(GitHub("t", transport=fake), REPO, 1), 60)
+        self.assertEqual(fake.created(), [])
+
+    def test_intake_counts_the_whole_batch_against_the_sub_issue_limit(self):
+        fake = GoalRepo()
+        self.intake_epics(fake, [3, 2])
+        self.close_under(fake, 61, 97)  # 99 sub-issues: one fits, two do not
+        self.assertEqual(len(fake.subs[61]), 99)
+        gh = GitHub("t", transport=fake)
+        self.assertEqual(brain.intake_epic(gh, REPO, 1, room=1), 61)
+        self.assertEqual(brain.intake_epic(gh, REPO, 1, room=2), 60)
+
+    def test_intake_reads_githubs_sub_issue_total_over_the_listed_tickets(self):
+        # #3942: GitHub refuses a sub-issue link past 100 sub-issues in all.
+        # The live goal walk carries that total in sub_issues_summary, so the
+        # epic below lists only its 2 open tickets yet reports the literal
+        # total GitHub would; the limit is pinned here, not derived.
+        self.assertEqual(brain.SUB_ISSUE_LIMIT, 100)
+        for total, room, want in ((100, 1, 60), (99, 1, 61), (99, 2, 60)):
+            with self.subTest(total=total, room=room):
+                fake = GoalRepo()
+                self.intake_epics(fake, [3, 2])
+                fake.issues[61]["sub_issues_summary"] = {"total": total, "completed": total - 2}
+                self.assertEqual(len(fake.subs[61]), 2)
+                gh = GitHub("t", transport=fake)
+                self.assertEqual(brain.intake_epic(gh, REPO, 1, room=room), want)
+                self.assertEqual(fake.created(), [])
+
     def test_intake_opens_a_new_epic_when_every_intake_epic_is_full(self):
         fake = GoalRepo()
         self.intake_epics(fake, [brain.EPIC_TICKET_CAP, brain.EPIC_TICKET_CAP + 4])
@@ -7648,6 +7710,23 @@ class MoveOutsideEpicTests(unittest.TestCase):
         self.assertEqual(moves, [{"sub_issue_id": 1010, "replace_parent": True},
                                  {"sub_issue_id": 1011, "replace_parent": True},
                                  {"sub_issue_id": 1012, "replace_parent": True}])
+
+    def test_a_move_pass_stops_at_githubs_sub_issue_limit(self):
+        # #3942: the epic holds 2 open and 97 closed tickets, so one loose
+        # ticket fills it to GitHub's 100 and the next needs a new epic,
+        # even though the open count stays far under the ticket cap.
+        fake = self.repo(tickets=[self.ticket(10, created_at="2030-01-01T00:00:00Z"),
+                                  self.ticket(11, created_at="2030-01-02T00:00:00Z")],
+                         epics=[(60, 2)])
+        for n in range(7000, 7097):
+            fake.issues[n] = item(n, labels=("loom:ticket",), state="closed")
+            fake.subs[60].append(n)
+        self.assertEqual(self.move(fake), (2, 0))
+        self.assertEqual(len(fake.subs[60]), 100)
+        self.assertEqual(fake.subs[60][-1], 10)
+        opened = [n for n in fake.subs[1] if n != 60]
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(fake.subs[opened[0]], [11])
 
     def test_a_goal_at_its_epic_cap_moves_nothing(self):
         fake = self.repo(tickets=[self.ticket(10), self.ticket(11), self.ticket(12)],

@@ -6,6 +6,7 @@ new site fails here whether or not a test reaches it.
 """
 
 import ast
+import functools
 import re
 import unittest
 from pathlib import Path
@@ -64,47 +65,62 @@ def _targets(node):
     return []
 
 
-def _assigned(scope):
+def _scope_assigned(scope):
+    """Name bindings in `scope`, without descending into nested functions."""
     assigned = {}
-    for node in ast.walk(scope):
+    stack = list(ast.iter_child_nodes(scope))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
         for target in _targets(node):
             if isinstance(target, ast.Name):
                 assigned.setdefault(target.id, []).append(node.value)
+        stack.extend(ast.iter_child_nodes(node))
     return assigned
 
 
-def _scopes(tree):
-    """Each function with the module's names under its own, so a body built
-    at module level is still followed."""
-    top = _assigned(tree)
-    functions = [n for n in ast.walk(tree)
-                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
-    for function in functions:
-        yield function, {**top, **_assigned(function)}
-    yield tree, top
+def _writes_state_subscript(node):
+    return any(isinstance(t, ast.Subscript) and isinstance(t.slice, ast.Constant)
+               and t.slice.value == "state" for t in _targets(node)) and _writes_body(node)
+
+
+def _is_state_mutation(node):
+    return (isinstance(node, ast.Constant) and isinstance(node.value, str)
+            and "mutation" in node.value
+            and bool(_MUTATION.search(node.value) or _GRAPHQL_STATE.search(node.value)))
+
+
+def _check_node(node, assigned, found):
+    if isinstance(node, ast.Call) and (
+            isinstance(node.func, ast.Name)
+            or (isinstance(node.func, ast.Attribute) and node.func.attr != "guard")):
+        if _sends_state(node, assigned):
+            found.add(node.lineno)
+    if _writes_state_subscript(node) or _is_state_mutation(node):
+        found.add(node.lineno)
+
+
+def _walk_scope(scope, assigned, found):
+    stack = list(ast.iter_child_nodes(scope))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _walk_scope(node, {**assigned, **_scope_assigned(node)}, found)
+            continue
+        _check_node(node, assigned, found)
+        stack.extend(ast.iter_child_nodes(node))
+
+
+def _direct_writes_tree(tree):
+    found = set()
+    _walk_scope(tree, _scope_assigned(tree), found)
+    return sorted(found)
 
 
 def direct_writes(source):
     """The lines of `source` that write a state with no bus/closing.py between."""
-    tree = ast.parse(source)
-    found = set()
-    for scope, assigned in _scopes(tree):
-        for node in ast.walk(scope):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
-                    and node.func.attr != "guard" and _sends_state(node, assigned):
-                found.add(node.lineno)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
-                    and _sends_state(node, assigned):
-                found.add(node.lineno)
-            if any(isinstance(t, ast.Subscript) and isinstance(t.slice, ast.Constant)
-                   and t.slice.value == "state" for t in _targets(node)) \
-                    and _writes_body(node):
-                found.add(node.lineno)
-            if isinstance(node, ast.Constant) and isinstance(node.value, str) \
-                    and "mutation" in node.value and (
-                        _MUTATION.search(node.value) or _GRAPHQL_STATE.search(node.value)):
-                found.add(node.lineno)
-    return sorted(found)
+    return _direct_writes_tree(ast.parse(source))
 
 
 def _sends_state(node, assigned):
@@ -144,11 +160,15 @@ def shell_writes(text):
     return found
 
 
-def said_calls(source):
-    return sum(1 for node in ast.walk(ast.parse(source))
+def _said_calls_tree(tree):
+    return sum(1 for node in ast.walk(tree)
                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                and node.func.attr in _STATE_CALLS
                and any(k.arg == "said" for k in node.keywords))
+
+
+def said_calls(source):
+    return _said_calls_tree(ast.parse(source))
 
 
 def _files():
@@ -164,6 +184,11 @@ def _python():
             yield name, path.read_text()
 
 
+@functools.lru_cache(maxsize=None)
+def _parsed_python():
+    return tuple((name, ast.parse(text, filename=name)) for name, text in _python())
+
+
 def _shell():
     for path, name in _files():
         if path.suffix == ".sh" or (not path.suffix and path.read_bytes()[:2] == b"#!"):
@@ -172,9 +197,9 @@ def _shell():
 
 class TheCodeHasNoDirectStateWrite(unittest.TestCase):
     def test_python_writes_state_only_in_the_gateway(self):
-        found = {name: lines for name, text in _python()
+        found = {name: lines for name, tree in _parsed_python()
                  if name not in (GATEWAY, SHADOW)
-                 for lines in [direct_writes(text)] if lines}
+                 for lines in [_direct_writes_tree(tree)] if lines}
         self.assertEqual(found, {}, "close or reopen through bus/closing.py")
 
     def test_the_gateway_sends_one_state_change(self):
@@ -191,9 +216,9 @@ class TheCodeHasNoDirectStateWrite(unittest.TestCase):
         self.assertEqual(closes, ["lanes/run_lane.sh"])
 
     def test_only_the_listed_callers_pass_said(self):
-        found = {name: count for name, text in _python()
+        found = {name: count for name, tree in _parsed_python()
                  if name != GATEWAY
-                 for count in [said_calls(text)] if count}
+                 for count in [_said_calls_tree(tree)] if count}
         self.assertEqual(found, SAID)
 
 
@@ -257,6 +282,11 @@ class TheScanCatches(unittest.TestCase):
     def test_a_body_from_module_level(self):
         source = 'CLOSE = {"state": "closed"}\ndef f(gh):\n    gh.rest("PATCH", "/x", CLOSE)\n'
         self.assertEqual(direct_writes(source), [3])
+
+    def test_a_body_from_an_enclosing_function(self):
+        source = ('def outer(gh):\n    body = {"state": "closed"}\n'
+                  '    def inner():\n        gh.rest("PATCH", "/x", body)\n')
+        self.assertEqual(direct_writes(source), [4])
 
     def test_a_graphql_mutation(self):
         source = 'Q = """mutation($id: ID!) { closeIssue(input: {issueId: $id}) { clientMutationId } }"""\n'

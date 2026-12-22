@@ -24,13 +24,20 @@ JOURNAL = {"created_at": "2030-01-08T11:00:00Z", "body": "\n".join([
     "- Briefed: example-owner/sample#42 to codex",  # leak-guard-allow
     "- Next: merge example-owner/sample#41 once its review is clean.",  # leak-guard-allow
     "- Cost: 40 requests, 6 minutes"])}
+LANES_COMMENT = {"created_at": "2030-01-08T11:00:00Z", "body": "\n".join([
+    "<!-- loom:lanes v1 -->",
+    "| lane | state | heartbeat (UTC) | reason |",
+    "|---|---|---|---|",
+    "| codex | limited | 11:00Z | Out of credit |",
+    "| agy | serving | 11:00Z | Accepting work |",
+])}
 PAYLOAD = {"tickets": {"example-owner/sample": [
     {"repo": "example-owner/sample", "number": 1, "state": "running", "open": True},
     {"repo": "example-owner/sample", "number": 2, "state": "queued", "open": True},
     {"repo": "example-owner/sample", "number": 3, "state": "queued", "open": True}]},
     "stale": False, "brain_step": None, "brain_step_error": "",
     "improving": {"journals": [JOURNAL]},
-    "lanes": [{"lane": "codex", "available": False}, {"lane": "agy", "available": True}]}
+    "lanes": [LANES_COMMENT]}
 SNAPSHOT = {"at": NOW - 300, "shadow_on": True,
             "repos": [{"repo": "example-owner/sample", "shadow": True},
                       {"repo": "example-owner/other", "shadow": False}],
@@ -115,6 +122,63 @@ class ChainViewTest(unittest.TestCase):
         self.assertEqual(build()["lanes"], {"running": 1, "queued": 2, "held": 1})
         self.assertIn("<li>1 ticket running</li><li>2 tickets queued</li><li>1 lane held</li>",
                       chain_view.render_chain(build()))
+
+    def test_lanes_layer_counts_off_parked_limited_and_ignores_serving(self):
+        mixed = {"created_at": "2030-01-08T11:00:00Z", "body": "\n".join([
+            "<!-- loom:lanes v1 -->",
+            "| lane | state | heartbeat (UTC) | reason |",
+            "|---|---|---|---|",
+            "| codex | off | 11:00Z | No heartbeat |",
+            "| claude | parked | 11:00Z | Held by operator |",
+            "| spark | limited | 11:00Z | Out of credit |",
+            "| agy | serving | 11:00Z | Accepting work |",
+            "| gemini | busy | 11:00Z | Run in progress |",
+        ])}
+        self.assertEqual(build(payload=dict(PAYLOAD, lanes=[mixed]))["lanes"]["held"], 3)
+        all_serving = {"created_at": "2030-01-08T11:00:00Z", "body": "\n".join([
+            "<!-- loom:lanes v1 -->",
+            "| lane | state | heartbeat (UTC) | reason |",
+            "|---|---|---|---|",
+            "| codex | serving | 11:00Z | Accepting work |",
+            "| claude | serving | 11:00Z | Accepting work |",
+            "| agy | serving | 11:00Z | Accepting work |",
+        ])}
+        built = build(payload=dict(PAYLOAD, lanes=[all_serving]))
+        self.assertEqual(built["lanes"]["held"], 0)
+        self.assertIn("<li>0 lanes held</li>", chain_view.render_chain(built))
+
+    def test_lanes_layer_uses_newest_status_comment_and_remote_heartbeats(self):
+        older = {"created_at": "2030-01-08T10:00:00Z", "body": "\n".join([
+            "<!-- loom:lanes v1 -->",
+            "| lane | state | heartbeat (UTC) | reason |",
+            "|---|---|---|---|",
+            "| codex | off | 10:00Z | No heartbeat |",
+            "| claude | parked | 10:00Z | Held by operator |",
+        ])}
+        newer_legacy = {"created_at": "2030-01-08T11:00:00Z", "body": "\n".join([
+            "<!-- loom:lanes v1 -->",
+            "| lane | available | heartbeat (UTC) |",
+            "|---|---|---|",
+            "| codex | no | 11:00Z |",
+            "| spark | yes | 11:00Z |",
+        ])}
+        heartbeat = {"created_at": "2030-01-08T11:05:00Z",
+                     "body": "<!-- loom:remote-heartbeat v1 codex 1900000000 -->"}
+        extra_remote = {"created_at": "2030-01-08T11:06:00Z",
+                        "body": "<!-- loom:remote-heartbeat v1 remote-1 1900000060 -->"}
+        built = build(payload=dict(PAYLOAD, lanes=[older, newer_legacy, heartbeat, extra_remote]))
+        self.assertEqual(built["lanes"]["held"], 0)
+        only_remote = build(payload=dict(PAYLOAD, lanes=[extra_remote]))
+        self.assertEqual(only_remote["lanes"]["held"], 0)
+
+    def test_lanes_layer_reports_no_data_for_non_status_or_malformed_comments(self):
+        for comments in (
+            [{"created_at": "2030-01-08T11:00:00Z", "body": "ordinary discussion comment"}],
+            [{"created_at": "2030-01-08T11:00:00Z", "body": "<!-- loom:lanes v1 -->\nnot a table"}],
+        ):
+            built = build(payload=dict(PAYLOAD, lanes=comments))
+            self.assertIsNone(built["lanes"]["held"])
+            self.assertIn("<li>lanes held: no data</li>", chain_view.render_chain(built))
 
     def test_a_malformed_snapshot_is_refused(self):
         for body in ({}, {"repos": "x"}, dict(SNAPSHOT, repos=[{"repo": "<b>x</b>", "shadow": True}]),
@@ -239,6 +303,7 @@ class ChainRouteTest(unittest.TestCase):
         code, body = self.get(self.state())
         self.assertEqual(code, 200)
         self.assertIn("no data from the station yet", body)
+        self.assertIn("<li>1 lane held</li>", body)
         self.assertIn('href="/chain" aria-current="page">Command chain</a>', body)
         keys = [key for key, _, _ in VIEWS]
         self.assertEqual(keys.index("chain") + 1, keys.index("brain"))

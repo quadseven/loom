@@ -29,7 +29,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 REPORT_DAYS = 14
 UNKNOWN = "unknown"
 SIZES = ("XS", "S", "M", "L", "XL")
-TABLE_HEAD = ("| size lane | model | size | taken | merged | clean merge | first pass "
+TABLE_HEAD = ("| lane | model | size | taken | merged | clean merge | first pass "
               "| median fix rounds | revert rate |")
 
 

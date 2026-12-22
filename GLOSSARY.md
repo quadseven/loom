@@ -59,7 +59,7 @@ A wayfinder map: one issue labelled `wayfinder:map` that plans an unclear piece 
 _Avoid_: roadmap, plan, spec
 
 **Ticket state**:
-Where a ticket stands, carried by the one state label on it: queued, briefed, running, pr, failed, shipped or verified.
+Where a ticket stands, carried by the one state label on it: `loom:triage`, `loom:queued`, `loom:briefed`, `loom:running`, `loom:pr`, `loom:failed`, `loom:merged`, `loom:shipped` or `loom:verified`.
 _Avoid_: status, label
 
 **Brief**:
@@ -152,7 +152,7 @@ _Avoid_: batch brain, sweeper
 ## Tenants
 
 **Tenant**:
-A walled-off owner of work and data, such as the operator's own organisation or a business; each tenant has its own Loom with its own engines, bots, secrets and state, and no tenant's Loom reads or discusses another's work.
+A walled-off owner of work and data, such as the operator's own organization or a business; each tenant has its own Loom with its own engines, bots, secrets and state, and no tenant's Loom reads or discusses another's work.
 _Avoid_: org, workspace, account, customer
 
 **Surface**:

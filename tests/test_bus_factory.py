@@ -1424,8 +1424,9 @@ class PullRequests(Base):
         self.assertIsNone(self.lock_holder)
 
     def test_a_rate_limit_takes_no_lock_even_saying_behind(self):
-        self.refused(RateLimited("merge -> 405", 405, self.BEHIND_405, 0))
-        self.assertIsNone(self.lock_holder)
+        with self.assertRaises(RateLimited):
+            self.refused(RateLimited("merge -> 405", 405, self.BEHIND_405, 0))
+        self.assertEqual([w[1] for w in self.gh.writes if w[1].endswith("/update-branch")], [])
 
     def test_a_server_error_takes_no_lock(self):
         self.refused(GitHubError("merge -> 500", 500, self.BEHIND_405))
@@ -2570,6 +2571,19 @@ class OrphanTicketEpic(Base):
         self.assertEqual(self.fixed, [])
         self.assertEqual(len([c for c in self.gh.comments[5]
                               if factory.EPIC_REPAIR_MARKER % "sha50" in c["body"]]), 1)
+
+    def test_the_epic_repair_note_edits_the_tickets_status_not_a_new_comment(self):
+        self.held([EPIC_FAIL])
+        self.go()
+        self.assertEqual(len(self.gh.comments[5]), 1)
+        self.assertTrue(status.is_status(self.gh.comments[5][0]["body"]))
+        events = [c["body"] for c in status.expand(self.gh.comments[5], [ME["login"]])]
+        self.assertTrue(any(factory.EPIC_REPAIR_MARKER % "sha50" in e for e in events))
+        # The marker stays readable in the status, so a second pass repairs
+        # nothing and posts nothing.
+        self.go()
+        self.assertEqual(self.placed, [5])
+        self.assertEqual(len(self.gh.comments[5]), 1)
 
     def test_a_ticket_with_no_epic_to_go_under_is_held_without_a_lane_round(self):
         self.held([EPIC_FAIL])
@@ -5530,6 +5544,24 @@ class SilentLane(Base):
 
 
 class Helpers(unittest.TestCase):
+    def test_unreadable_person_hold_settlement_is_treated_as_unsettled(self):
+        f = factory.Factory(FakeGitHub(), [REPO], NOW, trusted=[ME["login"]])
+        issue = {"number": 77, "labels": []}
+        for failure in (GitHubError("read refused", 502), OSError("read failed")):
+            with self.subTest(failure=type(failure).__name__), \
+                 mock.patch.object(factory.brief_check, "person_hold_settled",
+                                   side_effect=failure):
+                self.assertFalse(f._person_hold_settled(REPO, issue))
+
+    def test_a_rate_limited_settlement_read_stops_the_pass(self):
+        f = factory.Factory(FakeGitHub(), [REPO], NOW, trusted=[ME["login"]])
+        issue = {"number": 77, "labels": []}
+        limited = RateLimited("budget", 403, "", 0)
+        with mock.patch.object(factory.brief_check, "person_hold_settled",
+                               side_effect=limited):
+            with self.assertRaises(RateLimited):
+                f._person_hold_settled(REPO, issue)
+
     def test_a_finding_reposted_under_a_new_thread_id_still_counts_as_stuck(self):
         # The review bot may post the same finding again as a new thread, a
         # few lines lower after the round's edits: comparing ids alone read
@@ -6402,7 +6434,9 @@ class BranchHygiene(Base):
     (its checks still running, so it waits) unless the test says otherwise,
     so what moves is the hygiene pass."""
 
-    WAITING = (("unittest", "in_progress"), (factory.DEFAULT_REVIEW_CHECK, "in_progress"))
+    # The review check has finished on the head: hygiene never updates a
+    # head still waiting for its review (ChurnFreeHygiene).
+    WAITING = (("unittest", "in_progress"), (factory.DEFAULT_REVIEW_CHECK, "completed"))
 
     def updates(self):
         return [w[1] for w in self.gh.writes if w[1].endswith("/update-branch")]
@@ -6652,6 +6686,72 @@ class BranchHygiene(Base):
         self.go()
         self.assertEqual(self.fixed, [])
         self.assertEqual(self.merged, [])
+
+
+class ChurnFreeHygiene(Base):
+    """Hygiene updates a behind pull request only when the update unblocks
+    it. A merge commit from the base is a new head: the review bot's
+    approval on the old one is dismissed and its review runs again. A pull
+    request whose base merged other work every half hour was brought up to
+    date about twenty times in a day, each time after its review approved
+    the head, and so never had an approved head to land."""
+
+    REVIEWED = (("unittest", "in_progress"), (factory.DEFAULT_REVIEW_CHECK, "completed"))
+
+    def updates(self):
+        return [w[1] for w in self.gh.writes if w[1].endswith("/update-branch")]
+
+    def behind_pull(self, runs=REVIEWED):
+        self.gh.ticket(5, "pr")
+        self.gh.pull(50, 5, created=7200, runs=runs)
+        self.gh.behind[50] = 3
+
+    def approve(self, sha):
+        self.gh.reviews[50] = [{"id": 1, "state": "APPROVED", "commit_id": sha,
+                                "submitted_at": iso(600),
+                                "user": {"login": factory.DEFAULT_REVIEW_BOT + "[bot]",
+                                         "type": "Bot"}}]
+
+    def test_an_approved_head_is_never_updated(self):
+        self.behind_pull()
+        self.approve("sha50")
+        self.go()
+        self.assertEqual(self.updates(), [])
+
+    def test_an_approval_on_an_older_head_does_not_stop_the_update(self):
+        self.behind_pull()
+        self.approve("old")
+        self.go()
+        self.assertEqual(self.updates(), ["/repos/%s/pulls/50/update-branch" % REPO])
+
+    def test_a_head_waiting_for_its_review_is_not_updated_again(self):
+        for review in ("in_progress", "queued", None):
+            with self.subTest(review=review):
+                self.setUp()
+                runs = (("unittest", "in_progress"),)
+                if review:
+                    runs += ((factory.DEFAULT_REVIEW_CHECK, review),)
+                self.behind_pull(runs)
+                self.go()
+                self.assertEqual(self.updates(), [])
+
+    def test_a_pull_request_that_may_land_behind_is_not_updated(self):
+        # No rule requires up-to-date branches and the base changes it lacks
+        # do not touch its lines: it lands as it stands, so an update only
+        # dismisses its review.
+        self.gh.rules = [{"type": "required_status_checks",
+                          "parameters": {"strict_required_status_checks_policy": False}}]
+        self.behind_pull()
+        self.go()
+        self.assertEqual(self.updates(), [])
+
+    def test_an_overlapping_base_change_still_updates_on_a_lax_base(self):
+        self.gh.rules = [{"type": "required_status_checks",
+                          "parameters": {"strict_required_status_checks_policy": False}}]
+        self.behind_pull()
+        self.gh.compare_files[50] = [{"filename": "bus/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}]
+        self.go()
+        self.assertEqual(self.updates(), ["/repos/%s/pulls/50/update-branch" % REPO])
 
 
 class DegradedReviewHold(Base):

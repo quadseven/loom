@@ -11,20 +11,28 @@ A deliberate removal changes this file in the same pull request, so the
 removal is visible to its review.
 """
 import ast
+import functools
 import os
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+@functools.lru_cache(maxsize=None)
 def source(path):
     with open(os.path.join(ROOT, path), encoding="utf-8") as fh:
         return fh.read()
 
 
+@functools.lru_cache(maxsize=None)
+def _tree(path):
+    return ast.parse(source(path))
+
+
+@functools.lru_cache(maxsize=None)
 def defined(path):
     """Names a module defines at its top level or in its classes."""
-    tree = ast.parse(source(path))
+    tree = _tree(path)
     names = set()
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -34,15 +42,15 @@ def defined(path):
                 for leaf in ast.walk(target):
                     if isinstance(leaf, ast.Name):
                         names.add(leaf.id)
-    return names
+    return frozenset(names)
 
 
-def calls(path, caller):
-    """The attribute and plain names `caller` calls, by its own body."""
-    tree = ast.parse(source(path))
-    found = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == caller:
+@functools.lru_cache(maxsize=None)
+def _calls_by_func(path):
+    by_func = {}
+    for node in ast.walk(_tree(path)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            found = by_func.setdefault(node.name, set())
             for inner in ast.walk(node):
                 if isinstance(inner, ast.Call):
                     fn = inner.func
@@ -53,7 +61,12 @@ def calls(path, caller):
                 # A step passed as a callable (self._timed(self.step)).
                 if isinstance(inner, ast.Attribute):
                     found.add(inner.attr)
-    return found
+    return {name: frozenset(found) for name, found in by_func.items()}
+
+
+def calls(path, caller):
+    """The attribute and plain names `caller` calls, by its own body."""
+    return _calls_by_func(path).get(caller, frozenset())
 
 
 class RewriteStepsStay(unittest.TestCase):

@@ -574,7 +574,7 @@ class RejectedLoginAskTests(unittest.TestCase):
             raise RateLimited("stop here", 429, "", NOW + 60)
         station.ask_operator_login = ask
         station._publish_lanes_when_old = lambda: events.append("later")
-        station._end_pass_locally = lambda: None
+        station._end_pass_locally = lambda *, ask_about_disk=True: None
         try:
             station.run_pass()
         except RateLimited:

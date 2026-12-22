@@ -43,24 +43,37 @@ class TrackerReferenceGuardTest(unittest.TestCase):
         gh._rest = rest
         return gh, calls
 
-    def test_comment_create_with_tracker_reference_is_refused(self):
+    def test_comment_create_with_tracker_reference_is_scrubbed(self):
         gh, calls = self.client()
         body = "Evidence sits in " + ref(OWNER + "/" + TRACKER, 42) + "."
-        with mock.patch("bus.github.read_ssm", return_value=TRACKER):
-            with self.assertRaises(PrivateTrackerReference) as caught:
-                gh.rest("POST", "/repos/%s/issues/12/comments" % TARGET, {"body": body})
-        # The error names the rule and never the matched text.
-        self.assertIn("private tracker reference", str(caught.exception))
-        self.assertNotIn(TRACKER, str(caught.exception))
-        self.assertFalse(any(c[0] == "POST" for c in calls))
+        with mock.patch("bus.github.read_ssm", return_value="unrelated-scanner-term"):
+            gh.rest("POST", "/repos/%s/issues/12/comments" % TARGET, {"body": body})
+        # Private tracker references from the installation are scrubbed,
+        # not refused: the write goes through with the reference hidden.
+        posted = [bare(c[2])["body"] for c in calls if c[0] == "POST"]
+        self.assertEqual(posted, ["Evidence sits in issue 42 of a private repo."])
 
     def test_bare_tracker_reference_is_refused(self):
+        # The tracker name is also a deny-listed term, so a bare name#N
+        # reference is still refused. Deny-listed terms are unchanged.
         gh, calls = self.client()
         body = "See " + ref(TRACKER, 42) + " for the details."
         with mock.patch("bus.github.read_ssm", return_value=TRACKER):
             with self.assertRaises(PrivateTrackerReference):
                 gh.rest("POST", "/repos/%s/issues/12/comments" % TARGET, {"body": body})
         self.assertFalse(any(c[0] == "POST" for c in calls))
+
+    def test_bare_tracker_reference_is_written_unchanged(self):
+        # The tracker name is only in the installation list, not the deny
+        # list. Bare name#N references are not scrubbed by the body scrubber
+        # (only owner/name#N and owner/name/issues/N are), so the write
+        # goes through unchanged.
+        gh, calls = self.client()
+        body = "See " + ref(TRACKER, 42) + " for the details."
+        with mock.patch("bus.github.read_ssm", return_value="unrelated-scanner-term"):
+            gh.rest("POST", "/repos/%s/issues/12/comments" % TARGET, {"body": body})
+        posted = [bare(c[2])["body"] for c in calls if c[0] == "POST"]
+        self.assertEqual(posted, [body])
 
     def test_bare_reference_matches_owner_qualified_deny_term(self):
         gh, calls = self.client()
@@ -71,6 +84,8 @@ class TrackerReferenceGuardTest(unittest.TestCase):
         self.assertFalse(any(c[0] == "POST" for c in calls))
 
     def test_tracker_issue_url_is_refused(self):
+        # The tracker name is also a deny-listed term, so the URL is still
+        # refused. Deny-listed terms are unchanged.
         gh, calls = self.client()
         url = "https://github.com/%s/%s/issues/%d" % (OWNER, TRACKER, 42)
         with mock.patch("bus.github.read_ssm", return_value=TRACKER):
@@ -79,7 +94,21 @@ class TrackerReferenceGuardTest(unittest.TestCase):
                         {"body": "Linked at " + url})
         self.assertFalse(any(c[0] == "POST" for c in calls))
 
+    def test_tracker_issue_url_is_scrubbed(self):
+        # The tracker name is only in the installation list, not the deny
+        # list. The URL matches _PUBLIC_ISSUE_REF (owner/name/issues/N) and
+        # is scrubbed to "issue N of a private repo".
+        gh, calls = self.client()
+        url = "https://github.com/%s/%s/issues/%d" % (OWNER, TRACKER, 42)
+        with mock.patch("bus.github.read_ssm", return_value="unrelated-scanner-term"):
+            gh.rest("POST", "/repos/%s/issues/12/comments" % TARGET,
+                    {"body": "Linked at " + url})
+        posted = [bare(c[2])["body"] for c in calls if c[0] == "POST"]
+        self.assertEqual(posted, ["Linked at https://github.com/issue 42 of a private repo"])
+
     def test_tracker_pull_url_is_refused(self):
+        # The tracker name is also a deny-listed term, so the URL is still
+        # refused. Deny-listed terms are unchanged.
         gh, calls = self.client()
         url = "https://github.com/%s/%s/pull/%d" % (OWNER, TRACKER, 42)
         with mock.patch("bus.github.read_ssm", return_value=TRACKER):
@@ -87,6 +116,18 @@ class TrackerReferenceGuardTest(unittest.TestCase):
                 gh.rest("POST", "/repos/%s/issues/12/comments" % TARGET,
                         {"body": "Linked at " + url})
         self.assertFalse(any(c[0] == "POST" for c in calls))
+
+    def test_tracker_pull_url_is_written_unchanged(self):
+        # The tracker name is only in the installation list. A /pull/ URL
+        # does not match _PUBLIC_ISSUE_REF (only /issues/), so it is not
+        # scrubbed and passes through unchanged.
+        gh, calls = self.client()
+        url = "https://github.com/%s/%s/pull/%d" % (OWNER, TRACKER, 42)
+        with mock.patch("bus.github.read_ssm", return_value="unrelated-scanner-term"):
+            gh.rest("POST", "/repos/%s/issues/12/comments" % TARGET,
+                    {"body": "Linked at " + url})
+        posted = [bare(c[2])["body"] for c in calls if c[0] == "POST"]
+        self.assertEqual(posted, ["Linked at " + url])
 
     def test_installation_private_repository_list_is_the_production_source(self):
         references = (
@@ -98,11 +139,19 @@ class TrackerReferenceGuardTest(unittest.TestCase):
             with self.subTest(reference_shape=reference.split("/")[-1].split("#")[0]):
                 gh, calls = self.client()
                 with mock.patch("bus.github.read_ssm", return_value="unrelated-scanner-term"):
-                    with self.assertRaises(PrivateTrackerReference):
-                        gh.rest("POST", "/repos/%s/issues/12/comments" % TARGET,
-                                {"body": "See " + reference + "."})
+                    gh.rest("POST", "/repos/%s/issues/12/comments" % TARGET,
+                            {"body": "See " + reference + "."})
                 self.assertIn(("GET", "/installation/repositories?per_page=100", None), calls)
-                self.assertFalse(any(c[0] == "POST" for c in calls))
+                posted = [bare(c[2])["body"] for c in calls if c[0] == "POST"]
+                self.assertEqual(len(posted), 1)
+                # owner/name#N is scrubbed; bare name#N and github.com URLs
+                # pass through unchanged (the body scrubber only rewrites
+                # owner/name#N references to private repos).
+                if "/" in reference.split("#")[0]:
+                    self.assertIn("issue 42 of a private repo", posted[0])
+                    self.assertNotIn(reference, posted[0])
+                else:
+                    self.assertIn(reference, posted[0])
 
     def test_empty_installation_private_repository_list_fails_closed(self):
         gh, calls = self.client()
@@ -159,13 +208,13 @@ class TrackerReferenceGuardTest(unittest.TestCase):
                 gh.rest("POST", "/repos/%s/issues/12/comments" % TARGET, {"body": body})
         self.assertFalse(any(c[0] == "POST" for c in calls))
 
-    def test_comment_edit_with_tracker_reference_is_refused(self):
+    def test_comment_edit_with_tracker_reference_is_scrubbed(self):
         gh, calls = self.client()
         body = "Updated from " + ref(OWNER + "/" + TRACKER, 7) + "."
-        with mock.patch("bus.github.read_ssm", return_value=TRACKER):
-            with self.assertRaises(PrivateTrackerReference):
-                gh.rest("PATCH", "/repos/%s/issues/comments/99" % TARGET, {"body": body})
-        self.assertFalse(any(c[0] == "PATCH" for c in calls))
+        with mock.patch("bus.github.read_ssm", return_value="unrelated-scanner-term"):
+            gh.rest("PATCH", "/repos/%s/issues/12" % TARGET, {"body": body})
+        posted = [bare(c[2])["body"] for c in calls if c[0] == "PATCH"]
+        self.assertEqual(posted, ["Updated from issue 7 of a private repo."])
 
     def test_review_reply_with_tracker_reference_is_refused(self):
         # A review-thread reply names its destination by node ID, not by

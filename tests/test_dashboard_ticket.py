@@ -1,10 +1,11 @@
 """Ticket detail rendering and attempt event contracts."""
 from __future__ import annotations
 
-import sys
+import io
 import json
 import os
-import io
+import sys
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -155,35 +156,70 @@ EVENTS = [{"event": "labeled", "label": {"name": "loom:queued"}, "created_at": "
 
 
 class FakeGitHub:
-    def __init__(self):
+    def __init__(self, barriers=None, fail_on=None, comments=None, head_sha="abc123"):
         self.calls = []
+        self.barriers = dict(barriers or {})
+        self.fail_on = dict(fail_on or {})
+        self.comments = COMMENTS if comments is None else comments
+        self.head_sha = head_sha
+        self._lock = threading.Lock()
+        self._in_flight = 0
+        self.max_in_flight = 0
+
+    def _enter(self, label, key):
+        with self._lock:
+            self.calls.append(label)
+            self._in_flight += 1
+            if self._in_flight > self.max_in_flight:
+                self.max_in_flight = self._in_flight
+        try:
+            barrier = self.barriers.get(key)
+            if barrier is not None:
+                barrier.wait()
+        finally:
+            with self._lock:
+                self._in_flight -= 1
+
+    def _maybe_fail(self, key):
+        exc = self.fail_on.get(key)
+        if exc is not None:
+            raise exc
 
     def paginate(self, path):
-        self.calls.append(path)
         if path.endswith("/issues/12/comments"):
-            return COMMENTS
+            self._enter(path, "comments")
+            self._maybe_fail("comments")
+            return self.comments
         if path.endswith("/issues/12/events"):
+            self._enter(path, "events")
+            self._maybe_fail("events")
             return EVENTS
         if path.endswith("/pulls/13/files"):
+            self._enter(path, "files")
+            self._maybe_fail("files")
             return [{"filename": "bus/a.py", "additions": 24, "deletions": 5}]
         raise AssertionError(path)
 
     def rest(self, method, path):
-        self.calls.append(path)
         class Reply:
             data = None
         reply = Reply()
         if path.endswith("/pulls/13"):
+            self._enter(path, "pr")
+            self._maybe_fail("pr")
             reply.data = {"number": 13, "title": "Example change", "state": "closed",
                           "merged_at": "2026-10-14T11:00:00Z", "html_url": "https://github.com/example-owner/sample/pull/13",
-                          "head": {"sha": "abc123", "ref": "loom/12-example"}}
+                          "head": {"sha": self.head_sha, "ref": "loom/12-example"}}
         elif "/check-runs" in path:
+            self._enter(path, "checks")
+            self._maybe_fail("checks")
             reply.data = {"check_runs": [{"name": "unittest", "conclusion": "success"},
                                          {"name": "review", "conclusion": "failure"}]}
         return reply
 
     def graphql(self, query, variables):
-        self.calls.append("graphql")
+        self._enter("graphql", "threads")
+        self._maybe_fail("threads")
         return {"repository": {"pullRequest": {"reviewThreads": {"nodes": [
             {"isResolved": False, "comments": {"nodes": [
                 {"author": {"login": "review-bot"}, "createdAt": "2026-10-14T10:08:00Z",
@@ -238,6 +274,94 @@ class TicketDataTests(unittest.TestCase):
         first = len(gh.calls)
         details.get("example-owner/sample", 12)
         self.assertEqual(len(gh.calls), first)
+
+    def test_independent_github_fetches_run_in_parallel_and_beat_sequential_latency(self):
+        from dashboard import ticket_data
+        # Stage 1 (comments + label events) and stage 2 (PR + files + review threads)
+        # each synchronize on a barrier so sequential execution would time out with
+        # BrokenBarrierError, without depending on a tight wall-clock threshold.
+        stage1 = threading.Barrier(2, timeout=5.0)
+        stage2 = threading.Barrier(3, timeout=5.0)
+        gh = FakeGitHub(barriers={
+            "comments": stage1,
+            "events": stage1,
+            "pr": stage2,
+            "files": stage2,
+            "threads": stage2,
+        })
+        detail = ticket_data.TicketDetails(gh).get("example-owner/sample", 12)
+        self.assertFalse(stage1.broken)
+        self.assertFalse(stage2.broken)
+        self.assertGreaterEqual(gh.max_in_flight, 3)
+        self.assertEqual(len(gh.calls), 6)
+        self.assertEqual(detail["pr_number"], 13)
+        self.assertEqual(detail["errors"], {})
+        self.assertEqual(detail["comments"], COMMENTS)
+        self.assertEqual(detail["events"], EVENTS)
+        pr = detail["pull_request"]
+        self.assertEqual((pr["number"], pr["title"], pr["state"]), (13, "Example change", "merged"))
+        self.assertEqual(pr["html_url"], "https://github.com/example-owner/sample/pull/13")
+        self.assertEqual(pr["files"], [{"name": "bus/a.py", "add": 24, "del": 5}])
+        self.assertEqual(pr["checks"], [{"name": "unittest", "state": "success"},
+                                        {"name": "review", "state": "failure"}])
+        self.assertEqual(len(pr["threads"]), 1)
+
+    def test_partial_failures_record_deterministic_errors_without_dropping_other_parts(self):
+        from bus.github import GitHubError
+        from dashboard import ticket_data
+        gh = FakeGitHub(fail_on={
+            "events": OSError("events offline"),
+            "files": GitHubError("files unavailable"),
+            "checks": ValueError("bad check payload"),
+            "threads": GitHubError("graphql failed"),
+        })
+        detail = ticket_data.TicketDetails(gh).get("example-owner/sample", 12)
+        self.assertEqual(list(detail["errors"]),
+                         ["label events", "pull request files", "checks", "review threads"])
+        self.assertEqual(detail["errors"]["label events"], "label events could not be read: events offline")
+        self.assertEqual(detail["errors"]["pull request files"],
+                         "pull request files could not be read: files unavailable")
+        self.assertEqual(detail["errors"]["checks"], "checks could not be read: bad check payload")
+        self.assertEqual(detail["errors"]["review threads"], "review threads could not be read: graphql failed")
+        self.assertEqual(detail["comments"], COMMENTS)
+        self.assertEqual(detail["events"], [])
+        pr = detail["pull_request"]
+        self.assertEqual((pr["number"], pr["state"]), (13, "merged"))
+        self.assertEqual((pr["files"], pr["checks"], pr["threads"]), ([], [], []))
+
+    def test_pull_request_fetch_failure_returns_none_without_leaking_subcall_errors(self):
+        from bus.github import GitHubError
+        from dashboard import ticket_data
+        gh = FakeGitHub(fail_on={
+            "pr": GitHubError("pr missing"),
+            "files": GitHubError("files also failed"),
+            "threads": GitHubError("threads also failed"),
+        })
+        detail = ticket_data.TicketDetails(gh).get("example-owner/sample", 12)
+        self.assertEqual(detail["pr_number"], 13)
+        self.assertIsNone(detail["pull_request"])
+        self.assertEqual(detail["errors"], {"pull request": "pull request could not be read: pr missing"})
+
+    def test_ticket_without_pull_request_skips_pr_fetches(self):
+        from dashboard import ticket_data
+        gh = FakeGitHub(comments=[{"body": "No PR yet", "created_at": "2026-10-14T10:00:00Z"}])
+        detail = ticket_data.TicketDetails(gh).get("example-owner/sample", 12)
+        self.assertIsNone(detail["pr_number"])
+        self.assertIsNone(detail["pull_request"])
+        self.assertEqual(detail["errors"], {})
+        self.assertEqual(sorted(gh.calls), [
+            "/repos/example-owner/sample/issues/12/comments",
+            "/repos/example-owner/sample/issues/12/events",
+        ])
+
+    def test_empty_head_sha_skips_check_runs_call(self):
+        from dashboard import ticket_data
+        gh = FakeGitHub(head_sha="")
+        detail = ticket_data.TicketDetails(gh).get("example-owner/sample", 12)
+        self.assertEqual(detail["errors"], {})
+        self.assertEqual(detail["pull_request"]["checks"], [])
+        self.assertEqual(len(gh.calls), 5)
+        self.assertFalse(any("/check-runs" in call for call in gh.calls))
 
 
 class TicketPageTests(unittest.TestCase):
@@ -405,6 +529,36 @@ class TicketPageTests(unittest.TestCase):
         self.assertEqual(handler.result[0], 200)
         self.assertIn("PR #13", handler.result[1])
         self.assertIn("Lane codex claimed it.", handler.result[1])
+
+    def test_state_strip_exposes_group_role_and_preserves_state_names(self):
+        body = render(RECORD, [], None, [])
+        self.assertIn('<div class="state-strip" role="group" aria-label="Ticket states">', body)
+        strip = body.split('<div class="state-strip" role="group" aria-label="Ticket states">', 1)[1]
+        for state_name in ("queued", "briefed", "running", "pr", "merged", "shipped", "verified"):
+            self.assertIn("<b>%s</b>" % state_name, strip)
+
+    def test_ticket_page_shows_inline_notice_when_transcript_store_is_unconfigured(self):
+        class State:
+            data = {"example-owner/sample": [dict(RECORD)]}
+            transcripts = None
+            gh = FakeGitHub()
+            stale = False
+
+            def response(self):
+                return {"tickets": {}, "pull_requests": []}
+
+        class Handler:
+            path = "/t/example-owner/sample/12"
+
+            def send_page(self, body, code=200):
+                self.result = (code, body)
+
+        handler = Handler()
+        with patch("dashboard.server._transcript_store", return_value=None):
+            _dispatch_get(handler, State())
+        self.assertEqual(handler.result[0], 200)
+        self.assertIn("Transcript storage is not configured", handler.result[1])
+        self.assertNotIn("No transcript yet:", handler.result[1])
 
 
 if __name__ == "__main__":

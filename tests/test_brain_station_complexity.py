@@ -4,6 +4,7 @@ The review bot caps a function at cyclomatic complexity 15. Keep the
 refactored functions under that cap so the warnings stay resolved.
 """
 import ast
+import functools
 import pathlib
 import unittest
 
@@ -76,8 +77,9 @@ def complexity(function: ast.AST) -> int:
     return count
 
 
+@functools.lru_cache(maxsize=None)
 def qualified_names(path: str):
-    """Yield (qualified name, node) for every function in the file."""
+    """Return (qualified name, node) pairs for every function in the file."""
     tree = ast.parse((ROOT / path).read_text(), filename=path)
     found = []
 
@@ -92,7 +94,7 @@ def qualified_names(path: str):
                 visit(child, prefix)
 
     visit(tree, "")
-    return found
+    return tuple(found)
 
 
 class BrainStationComplexityTest(unittest.TestCase):
@@ -105,7 +107,7 @@ class BrainStationComplexityTest(unittest.TestCase):
 
     def test_every_target_still_exists(self):
         names = {path: {name for name, _ in qualified_names(path)}
-                 for path, _ in TARGETS}
+                 for path in {path for path, _ in TARGETS}}
         for path, want in TARGETS:
             self.assertIn(want, names[path], "%s no longer defines %s" % (path, want))
 

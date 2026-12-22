@@ -333,6 +333,8 @@ class AgentSandboxTest(unittest.TestCase):
         result = self.bash('sandbox_profile "$1" bash check', lane="agy", codesign="plain")
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(shutil.which("codesign"), "needs codesign")
     def test_the_real_codesign_tells_a_hardened_binary_from_a_plain_one(self):
         agy = self.fake_agy()
@@ -346,6 +348,8 @@ class AgentSandboxTest(unittest.TestCase):
         refused = self.agy_profile_result(agy, codesign="real", **self.agent_env)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("hardened runtime", refused.stderr)
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_inside_the_agy_profile_a_command_cannot_read_the_oauth_token(self):
@@ -373,6 +377,8 @@ class AgentSandboxTest(unittest.TestCase):
                           "keychain=denied", "agy=read"])
         self.assertEqual(store.read_text(), "not-a-real-secret\n")
         self.assertEqual(state.read_text(), "not-a-real-secret\n")
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_inside_the_agy_profile_the_binary_at_agys_own_path_reads_the_token(self):
@@ -415,6 +421,8 @@ class AgentSandboxTest(unittest.TestCase):
         self.assertEqual(store.read_text(), "not-a-real-secret\n")
         self.assertEqual(state.read_text(), "not-a-real-secret\n")
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_inside_the_agy_profile_connections_and_security_stay_confined(self):
         result = self.bash(
@@ -456,6 +464,8 @@ class AgentSandboxTest(unittest.TestCase):
         self.assertNotIn(str(cache), api)
         self.assertNotIn(str(python), api)
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_inside_the_check_profile_only_the_repos_uv_cache_takes_writes(self):
         cache, python = self.shared_uv()
@@ -483,6 +493,8 @@ class AgentSandboxTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, "")
         self.assertIn("refusing sandbox: unknown mode agent", result.stderr)
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     @unittest.skipUnless(sandbox_caps.LOCALHOST, sandbox_caps.NO_LOCALHOST)

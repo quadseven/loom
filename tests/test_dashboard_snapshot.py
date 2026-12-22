@@ -17,24 +17,17 @@ REPOS = ["example-owner/one", "example-owner/two", "example-owner/three"]
 
 
 class SlowGitHub:
-    def __init__(self, failing=None, delay=0.04):
+    def __init__(self, failing=None, delay=0.0, overlap=None):
         self.rate = {}
         self.failing = failing
         self.delay = delay
-        self.active = 0
-        self.max_active = 0
-        self.request_time = 0.0
-        self.first_started = self.last_finished = None
-        self.lock = threading.Lock()
+        self.overlap = overlap
 
     def paginate(self, path):
-        started = time.monotonic()
-        with self.lock:
-            self.first_started = self.first_started or started
-            self.active += 1
-            self.max_active = max(self.max_active, self.active)
-        try:
-            time.sleep(self.delay)
+        gate = self.overlap.request() if self.overlap is not None else contextlib.nullcontext()
+        with gate:
+            if self.delay:
+                time.sleep(self.delay)
             repo = next(repo for repo in REPOS if "/" + repo + "/" in path)
             if self.failing and repo in self.failing and "labels=loom%3Aticket" in path:
                 raise GitHubError("ticket read failed")
@@ -48,11 +41,6 @@ class SlowGitHub:
             if "/pulls/comments?" in path:
                 return [{"id": REPOS.index(repo) + 31}]
             return []
-        finally:
-            with self.lock:
-                self.active -= 1
-                self.last_finished = time.monotonic()
-                self.request_time += self.last_finished - started
 
     def paginate_parallel(self, path, workers=8):
         return self.paginate(path)
@@ -173,55 +161,35 @@ class SnapshotTest(unittest.TestCase):
 
     def test_pull_request_pages_overlap_within_a_repo_and_keep_page_order(self):
         repo = REPOS[0]
-        active = 0
-        max_active = 0
-        first_started = None
-        last_finished = None
-        request_time = 0.0
-        lock = threading.Lock()
+        clock = Overlap()
 
         def transport(method, url, headers, body):
-            nonlocal active, max_active, first_started, last_finished, request_time
             path = urlsplit(url).path
             if path != "/repos/%s/pulls" % repo:
                 return 200, {}, b"[]"
             page = int(parse_qs(urlsplit(url).query).get("page", ["1"])[0])
-            started = time.monotonic()
-            with lock:
-                first_started = first_started or started
-                active += 1
-                max_active = max(max_active, active)
-            try:
-                time.sleep(0.08)
+            with clock.request(wait=page > 1):
                 links = "" if page == 8 else (
                     '<https://api.github.com/repos/%s/pulls?state=all&per_page=100&page=%d>; rel="next", '
                     '<https://api.github.com/repos/%s/pulls?state=all&per_page=100&page=8>; rel="last"'
                     % (repo, page + 1, repo))
                 return 200, {"Link": links}, json.dumps([{"number": page}]).encode()
-            finally:
-                with lock:
-                    active -= 1
-                    last_finished = time.monotonic()
-                    request_time += last_finished - started
 
         gh = GitHub("", transport=transport)
         with patch.dict(os.environ, {}, clear=True):
             store = TicketStore([repo], gh=gh)
             store.refresh()
-        self.assertGreater(max_active, 1)
-        self.assertLess(last_finished - first_started, request_time * 0.7)
+        clock.assert_overlapped(self)
         self.assertEqual([row["number"] for row in store.response()["pull_requests"]],
                          [1, 2, 3, 4, 5, 6, 7, 8])
 
     def test_repo_reads_overlap_and_keep_input_order(self):
-        gh = SlowGitHub()
+        overlap = Overlap()
+        gh = SlowGitHub(overlap=overlap)
         with patch.dict(os.environ, {}, clear=True):
             store = TicketStore(REPOS, gh=gh)
-            started = time.monotonic()
             store.refresh()
-            elapsed = time.monotonic() - started
-        self.assertLess(elapsed, gh.request_time * 0.7)
-        self.assertGreater(gh.max_active, 1)
+        overlap.assert_overlapped(self)
         self.assertEqual(list(store.data), REPOS)
         self.assertEqual([row["repo"] for row in store.response()["issue_comments"]], REPOS)
 
@@ -291,16 +259,13 @@ class SnapshotTest(unittest.TestCase):
                 return [{"number": REPOS.index(repo) + 1, "title": repo},
                         {"number": 99, "pull_request": {}}] if "issues?state=open" in path else found
 
-        gh = OpenIssues(delay=0.05)
+        overlap = Overlap()
+        gh = OpenIssues(overlap=overlap)
         with patch.dict(os.environ, {}, clear=True):
             store = TicketStore(REPOS, gh=gh)
             store.open_issues[REPOS[1]] = [{"number": 7}]
             store._read_open_issues(10000.0)
-        self.assertGreater(gh.max_active, 1)
-        # The span of the reads themselves, not the call's wall clock: the
-        # pool's start and stop on a busy runner is a large share of three
-        # 50 ms reads and failed this on CI with the reads overlapping.
-        self.assertLess(gh.last_finished - gh.first_started, gh.request_time * 0.7)
+        overlap.assert_overlapped(self)
         self.assertEqual({repo: [row["number"] for row in rows] for repo, rows in store.open_issues.items()},
                          {REPOS[0]: [1], REPOS[1]: [7], REPOS[2]: [3]})
         self.assertEqual(list(store.open_issues), REPOS)
@@ -318,7 +283,7 @@ class SnapshotTest(unittest.TestCase):
             if path != "/repos/%s/issues/comments" % repo:
                 return 200, {}, b"[]"
             page = int(parse_qs(urlsplit(url).query).get("page", ["1"])[0])
-            with clock.request():
+            with clock.request(wait=page > 1):
                 links = "" if page == 6 else (
                     '<https://api.github.com%s?per_page=100&page=%d>; rel="next", '
                     '<https://api.github.com%s?per_page=100&page=6>; rel="last"' % (path, page + 1, path))
@@ -565,34 +530,62 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(titles, {})
         self.assertEqual(parents, {})
 
+    def test_one_repo_error_marks_snapshot_stale_above_budget_floor(self):
+        with patch.dict(os.environ, {}, clear=True):
+            store = TicketStore(REPOS, gh=SlowGitHub(failing=REPOS[1]), budget_floor=500)
+            store._waits_refreshed_at = float("inf")
+            store._last_remaining = 4000
+            store.refresh()
+            payload = store.response()
+        self.assertFalse(store._below_floor())
+        self.assertTrue(store.stale)
+        self.assertTrue(payload["stale"])
+        self.assertEqual(payload["errors"], {REPOS[1]: "ticket read failed"})
+        self.assertEqual(payload["stale_reason"], "GitHub could not refresh ticket data")
+
+    def test_repeated_failures_error_survives_read_dashboard(self):
+        gh = HomeGitHub()
+        with patch.dict(os.environ, {"LOOM_STATUS_REPO": REPOS[0]}, clear=True):
+            store = TicketStore(REPOS, gh=gh, budget_floor=500)
+            store._waits_refreshed_at = float("inf")
+            with patch.object(store, "_read_repeated_failures",
+                              side_effect=GitHubError("invariant read failed")):
+                store.refresh()
+            payload = store.response()
+        self.assertTrue(
+            any("repeated failure invariants: invariant read failed" in item
+                for item in payload["dashboard_errors"]),
+            payload["dashboard_errors"],
+        )
+
 
 class Overlap:
-    """Counts requests that sleep, and how many ran at once."""
+    """Synchronizes concurrent requests and records peak concurrency."""
 
-    def __init__(self, delay=0.05):
-        self.delay = delay
-        self.lock = threading.Lock()
+    def __init__(self, expected=2, timeout=5.0):
+        self.expected = expected
+        self.timeout = timeout
+        self.cond = threading.Condition(threading.Lock())
         self.active = self.max_active = self.count = 0
-        self.first_started = self.last_finished = None
-        self.request_time = 0.0
+        self.reached = False
 
     @contextlib.contextmanager
-    def request(self):
-        started = time.monotonic()
-        with self.lock:
-            self.first_started = self.first_started or started
+    def request(self, wait=True):
+        with self.cond:
             self.count += 1
             self.active += 1
             self.max_active = max(self.max_active, self.active)
+            if self.active >= self.expected:
+                self.reached = True
+                self.cond.notify_all()
+            elif wait and not self.reached:
+                self.cond.wait_for(lambda: self.reached, timeout=self.timeout)
         try:
-            time.sleep(self.delay)
             yield
         finally:
-            with self.lock:
+            with self.cond:
                 self.active -= 1
-                self.last_finished = time.monotonic()
-                self.request_time += self.last_finished - started
 
     def assert_overlapped(self, test):
-        test.assertGreater(self.max_active, 1)
-        test.assertLess(self.last_finished - self.first_started, self.request_time * 0.7)
+        test.assertTrue(self.reached)
+        test.assertGreaterEqual(self.max_active, self.expected)

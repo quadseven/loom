@@ -25,7 +25,7 @@ Ticket = Tuple[str, int]
 EXTERNAL_HOLD_PREFIX = "Hold: do not merge. External precondition: "
 
 _TICKET = r"(?:[\w.-]+/[\w.-]+)?#\d+"
-_TICKET_REFS = re.compile(r"\b(?:refs|part of)\s+({0}(?:\s*,\s*{0})*)".format(_TICKET), re.I)
+_TICKET_REFS = re.compile(r"\b(?:refs|part of):?\s+({0}(?:\s*,\s*{0})*)".format(_TICKET), re.I)
 _TICKET_ONE = re.compile(r"(?:([\w.-]+/[\w.-]+))?#(\d+)")
 _UNTICKED_BOX = re.compile(r"^\s*[-*+]\s+\[ \]\s+(.+)$", re.M)
 _STRONG_HOLD = re.compile(

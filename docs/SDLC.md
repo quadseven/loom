@@ -28,24 +28,25 @@ If the lane succeeds, the branch is pushed and the ticket moves to `loom:pr`. If
 
 ### PR
 
-The `PR` stage is triggered when a lane pushes a branch. The brain detects the new branch and creates a pull request, labeling it `loom:pr`.
+The `PR` stage starts when a lane runner (`lanes/run_lane.sh`) pushes a branch and opens a pull request; the station then moves the ticket to `loom:pr`.
 
 **Code involved:**
-- `bus/brain.py` - `pr` function creates PRs from lane branches
-- `bus/factory.py` - factory controls PR state transitions
+- `lanes/run_lane.sh` - lane runner pushes the branch and opens the pull request
+- `bus/station.py` - reports lane outcomes and reconciles `loom:pr` ticket state
+- `bus/factory.py` - `Factory.pull_request` tracks PR state transitions and checks merge readiness
 - `bus/handoff.py` - logs `merge` stage handoff with revision reference
 
 The PR carries the fix and links back to the original ticket. Once created, the ticket enters the `review` stage.
 
 ### review
 
-The `review` stage involves automated and/or human review of the pull request. The brain uses `bus/brain.py` to monitor review threads and apply fixes.
+The `review` stage involves automated and/or human review of the pull request. The brain, station, and factory monitor review threads, reply to findings, and send failing PRs back to a lane for fix rounds.
 
 **Code involved:**
-- `bus/brain.py` - `review` function monitors PR comments and review threads
-- `bus/station.py` - review bot integration (`/grug improve` trigger)
-- `bus/factory.py` - asks the review bot to judge an answered thread (`/grug improve` trigger)
-- `bus/handoff.py` - logs `merge` stage handoff before moving to PR
+- `bus/brain.py` - `trusted_review_threads`, `reply_to_review`, and `fix` inspect trusted review threads, post replies, and send a PR back for a fix round
+- `bus/factory.py` - `trusted_threads`, `answered_threads`, and `review_again` track open review threads and ask the review bot to judge an answered thread (`/grug improve` trigger)
+- `bus/station.py` - `Station.hand_back` and `Station.run_factory` return PRs with failed checks or open findings and drive the factory pass
+- `bus/handoff.py` - logs `merge` stage handoff before moving to `merge`
 
 The review stage ends when all review comments are addressed and the PR is approved.
 
@@ -62,34 +63,36 @@ After merge, the ticket transitions to `after merge` stage.
 
 ### after merge
 
-The `after merge` stage verifies that the merge succeeded and the branch is protected. The brain ensures the default branch is tested.
+The `after merge` stage watches the default branch and post-merge deploy signals to confirm the merge did not break CI or rollout.
 
 **Code involved:**
-- `bus/brain.py` - `after_merge` function checks merge status
-- `bus/station.py` - triggers CI verification for default branch
+- `bus/revert.py` - `Reverts` and `bisect` watch default branch CI and file a revert ticket when a lane merge turns it red
+- `bus/deploy_watch.py` - `Watch` monitors post-merge deploy signals and opens a revert on a failed deploy
+- `bus/station.py` - `Station.watch_default_branches` and `Station.watch_deploys` run post-merge CI and deploy-watch passes
 - `bus/handoff.py` - logs `deploy` stage handoff
 
-If CI is red, the merge is auto-reverted per the system's deploy health vigilance.
+If default branch CI or a watched deploy turns red, the merge is reverted per the system's deploy health vigilance.
 
 ### deploy
 
-The `deploy` stage pushes the change to the target environment (typically via a deploy workflow triggered by the merge).
+The `deploy` stage rolls the merged change out to the target environment and moves the ticket from `loom:merged` to `loom:shipped`.
 
 **Code involved:**
-- `bus/brain.py` - `deploy` function monitors deploy workflows
-- `bus/station.py` - detects deploy workflow status via `gh` CLI
-- `bus/proof.py` - begins collecting runtime verification proof
+- `bus/station.py` - `Station.ship_deployed`, `Station.ship_merged`, and `Station.ship_workflows` move merged tickets to `loom:shipped` once deployed
+- `bus/deploy_watch.py` - `Watch` and `outcome` track deploy workflow and live signals after auto-merge
+- `bus/proof.py` - defines the proof record checked before verification and closure
 
 The deploy stage ends when the change is live in the target environment.
 
 ### verify
 
-The `verify` stage confirms the change meets acceptance criteria in production. The brain's `verify` function collects proof (runtime metrics, logs, or docs revision) and posts it on the ticket.
+The `verify` stage confirms the change meets acceptance criteria in production. The brain and station check live criteria, record proof (runtime metrics, logs, or docs revision), and post it on the ticket before closing.
 
 **Code involved:**
-- `bus/brain.py` - `verify` function calls `bus/proof.py` to generate proof record
-- `bus/proof.py` - checks the proof record and posts the `<!-- loom:proof v1 -->` comment
-- `bus/labels.py` - sets `loom:verified` label to close ticket
+- `bus/brain.py` - `verify_due`, `audit_proof`, and `close` list shipped tickets due for verification, audit proofs, and close verified tickets
+- `bus/proof.py` - `check` and `render` validate the proof record and format the `<!-- loom:proof v1 -->` comment
+- `bus/criteria_gate.py` - `run` and `unverified` execute runnable live checks and track acceptance criteria still needing evidence
+- `bus/labels.py` - defines the `loom:verified` label
 
 Once verified, the ticket is closed and marked `loom:verified`. If verification fails, the ticket re-enters the lifecycle.
 
@@ -111,7 +114,7 @@ yet and cites the open ticket that tracks it.
 - **A stale brief never reaches a build lane, and a health ticket names its cause**. `bus/brief_check.py` sends stale briefs and health tickets with missing causes to the brain. A cited merge predating a body edit is context for the new brief. `bus/operator_hold.py` holds a lane change to the health read or a threshold (#1504).
 - **Each lane and model keeps a scorecard, and a lane that ships bad work is demoted**: `bus/scorecard.py` records review outcomes, send-backs, merges, reverts, failed deploys and audit verdicts per lane and model, and a lane whose bad outcomes reach `LOOM_LANE_DEMOTE_AT` and `LOOM_LANE_DEMOTE_RATE` of its pull requests in the window takes no build ticket until the operator clears it (#1505).
 - **A blind settled difficulty is kept beside the brief's guess**: after a lane pull request merges, `bus/difficulty.py` scores its difficulty from the merged diff, fix rounds and review findings without reading the ticket's `Difficulty:` line, and the lane status comment shows agreement and bias per lane, model and kind over the last 14 days (#1778).
-- **Review rounds measure revision cost, not routing**: `bus/scorecard.py` merged lane records also keep `rounds` and `score`. Each distinct head with a completed, substantive failed Elder check counts once; repeated checks on that head do not add rounds. Neutral, cancelled, timed-out and degraded reviewer results do not count. A successful Elder check with a bot changes-requested review does not count as a failed head. Each distinct human changes-requested review adds one. The numeric difficulty is easy=1, medium=2, hard=3; the score subtracts rounds and floors at zero. The 14-day difficulty table reports total rounds and mean score per lane, model and kind using only successfully read review histories. Failed reads stay unknown (`-`) and are retried, including existing settled records. Full commit, review, and check pagination keeps large histories in the metric; rate limits or read failures leave no partial score. This metric does not change routing or demotion (#1846).
+- **Review rounds measure revision cost, not routing**: `bus/scorecard.py` merged lane records also keep `rounds` and `score`. Each distinct head with a completed, substantive failed Elder check counts once; repeated checks on that head do not add rounds. Neutral, canceled, timed-out and degraded reviewer results do not count. A successful Elder check with a bot changes-requested review does not count as a failed head. Each distinct human changes-requested review adds one. The numeric difficulty is easy=1, medium=2, hard=3; the score subtracts rounds and floors at zero. The 14-day difficulty table reports total rounds and mean score per lane, model and kind using only successfully read review histories. Failed reads stay unknown (`-`) and are retried, including existing settled records. Full commit, review, and check pagination keeps large histories in the metric; rate limits or read failures leave no partial score. This metric does not change routing or demotion (#1846).
 - **A goal home's `Trunk:` line names the branch its briefs and pull requests target**: `bus/brain.py` reads the line, targets it, and warns when work is headed somewhere else (#230).
 - **One watcher per component log**: `bus/watch.py` reduces the lines a log gained into signatures and files one ticket per new repeated error (#231). An agent's sandbox refusal is counted on its run, not signed, and files one standing issue per lane, tool and denied path only when it hurt a run or keeps coming back (#1265).
 - **The factory checks its own invariants**: `bus/invariants.py` reads what the station already has each pass and files one `loom:invariant` issue per breach on the factory's goal home, reopening it when a fixed breach comes back (#320); the kinds that restate visible state (stalled lane pull requests, failed plan checks, epic shape) are one tracking issue per kind and repo, its list edited in place (#2099).

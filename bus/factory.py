@@ -215,7 +215,7 @@ from urllib.parse import quote
 
 from . import bug_refs, human_claims, no_change
 from . import already_done, answer, bench, brain, brain_hold, brief_check, change_class, claimed, closing, comment_findings, converge, criteria_gate, fixrounds, flake, history, hold_boxes, hunk_overlap, hunt_plan, labels, landing, merge_tier, merge_verdict, naming, notify, operator_hold, pr_repair, scope_fit, split, stale_claims, status, tickets, vacuous
-from .github import GitHub, GitHubError, GitHubOutage, RateLimited, ShadowHeld, rest_login
+from .github import GitHub, GitHubError, RateLimited, ShadowHeld, rest_login
 from .labels import HUMAN_LABELS, NEEDS_HUMAN, REMOTE_LANES, needs_human
 from . import ready_wait, runners
 from .tickets import FIX_MARKER, PRIORITIES, priority_of
@@ -2188,6 +2188,8 @@ class Factory:
             try:
                 data = self.gh.rest("GET", "/repos/%s/issues/%d" % (repo, number)).data
                 self._depends[key] = data if isinstance(data, dict) else None
+            except RateLimited:
+                raise
             except GitHubError as err:
                 _say("could not read %s: %s" % (key, err))
                 self._depends[key] = None
@@ -2641,6 +2643,8 @@ class Factory:
         read settles nothing."""
         try:
             threads = self._threads(repo, pr_number)
+        except RateLimited:
+            raise
         except (GitHubError, ValueError):
             return []
         found: Dict[Tuple[str, str], str] = {}
@@ -2676,6 +2680,8 @@ class Factory:
             if not branch or not isinstance(data, dict) or not data.get("content"):
                 return None
             text = base64.b64decode(str(data["content"])).decode("utf-8", "replace")
+        except RateLimited:
+            raise
         except (GitHubError, ValueError, TypeError, KeyError, AttributeError):
             return None
         return self.lint_run(rule, path, text)
@@ -2812,7 +2818,7 @@ class Factory:
                       note=GAVE_UP + " (%s; ran on %s). "
                            "The brain rewrites this brief smaller, or asks the "
                            "operator one exact question." % (why, ", ".join(ran) or "none"))
-        _say("%s#%d is past the last rung; left failed for the brain" % (repo, number))
+            _say("%s#%d is past the last rung; left failed for the brain" % (repo, number))
 
     def _trusted_open(self, repo: str, pr: Dict[str, Any],
                       open_threads: Sequence[str]) -> List[Dict[str, Any]]:
@@ -3144,11 +3150,13 @@ class Factory:
             return False
         number = int(issue["number"])
         names = ", ".join("`%s`" % n for n in stalled)
-        self.human(self.gh, repo, number,
-                   "Kind: decision\n%d fix rounds in a row made no change for the failing %s "
-                   "%s, so another round would do the same. Decide whether the check is stale "
-                   "or what the lane should change." % (NO_CHANGE_LIMIT, "check" if len(stalled) == 1
-                                                         else "checks", names))
+        posted = self.human(self.gh, repo, number,
+                            "Kind: decision\n%d fix rounds in a row made no change for the failing %s "
+                            "%s, so another round would do the same. Decide whether the check is stale "
+                            "or what the lane should change." % (NO_CHANGE_LIMIT, "check" if len(stalled) == 1
+                                                                  else "checks", names))
+        if posted is False:
+            return True
         self.actions += 1
         _say("%s#%d has gone to a person: no change for %s" % (repo, number, names))
         return True
@@ -3474,6 +3482,8 @@ class Factory:
         on a guess."""
         try:
             entries = operator_hold.pull_files(self.gh, repo, number)
+        except RateLimited:
+            raise
         except GitHubError as err:
             _say("%s#%d is approved but its files could not be read for the landing check (%s)"
                  % (repo, number, err))
@@ -3544,6 +3554,8 @@ class Factory:
         # Advisory linking failure cannot stop independent PR judgment.
         try:
             self._link_stack_for(repo, full)
+        except RateLimited:
+            raise
         except GitHubError as err:
             self._note_stack_failure(repo, number, issue, err)
 
@@ -3558,6 +3570,8 @@ class Factory:
                        for c in self._comments(repo, int(issue["number"]))):
                 self._status_note(repo, int(issue["number"]), note)
                 _say("%s: %s" % (note, err))
+        except RateLimited:
+            raise
         except GitHubError as report_error:
             _say("%s; stack error: %s; status unavailable: %s" % (note, err, report_error))
 
@@ -3787,6 +3801,8 @@ class Factory:
         found: the filing still goes ahead, under the issue it names."""
         try:
             return brain.placement_epic(self.gh, repo, named, room)
+        except RateLimited:
+            raise
         except (GitHubError, ValueError) as err:
             _say("%s: no epic with room beside #%d, filing under it: %s" % (repo, named, err))
             return None
@@ -3796,6 +3812,8 @@ class Factory:
         effort: its Part of line already names the epic."""
         try:
             brain.file_under_epic(self.gh, repo, epic, dict(made, body=text))
+        except RateLimited:
+            raise
         except GitHubError as err:
             _say("%s#%s: not linked to epic #%d: %s" % (repo, made.get("number"), epic, err))
 
@@ -3851,6 +3869,8 @@ class Factory:
         for run in failed:
             try:
                 log = brain._job_log(self.gh, repo, int(run["id"]))
+            except RateLimited:
+                raise
             except (GitHubError, KeyError, TypeError, ValueError):
                 return False
             found = body_leak_hits(log or [])
@@ -3888,6 +3908,8 @@ class Factory:
         for run in failed:
             try:
                 log = brain._job_log(self.gh, repo, int(run["id"]))
+            except RateLimited:
+                raise
             except (GitHubError, KeyError, TypeError, ValueError):
                 return False
             hits = body_leak_hits(log or [])
@@ -3933,15 +3955,19 @@ class Factory:
             return True
         try:
             epic = int(self.place(self.gh, repo, issue))
+        except RateLimited:
+            raise
         except (GitHubError, ValueError) as err:
             _say("%s#%d: ticket #%d could not be put under an epic (%s); held, no lane round"
                  % (repo, number, ticket, err))
             return True
-        notify.post(self.gh, repo, ticket,
-                    "%s\n%s failed on pull request #%d only because this ticket belonged to no "
-                    "epic, which a lane cannot fix, so the factory put it under epic #%d instead "
-                    "of sending the pull request back." % (marker, self.plan_check, number, epic),
-                    notify.REPAIR)
+        # A routine successful repair, like the plan-body repair below: an
+        # event on the ticket's status, not a fresh comment (loom#3855).
+        # The marker stays readable there, so the once-per-head guard holds.
+        self._status_note(repo, ticket,
+                          "%s\n%s failed on pull request #%d only because this ticket belonged to no "
+                          "epic, which a lane cannot fix, so the factory put it under epic #%d instead "
+                          "of sending the pull request back." % (marker, self.plan_check, number, epic))
         self.actions += 1
         _say("put %s#%d under epic #%d after %s held #%d" % (repo, ticket, epic, self.plan_check, number))
         return True
@@ -4305,9 +4331,11 @@ class Factory:
         self._record_conflict_recovery(repo, number, issue, handoff, stale, retry_marker)
 
     def _prepare_conflict_ticket(self, repo: str, issue: Dict[str, Any],
-                                 labels: Sequence[str], handoff: bool,
+                                 current_labels: Sequence[str], handoff: bool,
                                  stale: bool) -> Optional[str]:
         """Move an aged ticket to a free lane and clear its prior model pin."""
+        if labels.BUILD_WAIT_LABELS.intersection(current_labels):
+            return None
         original_body = str(issue.get("body") or "")
         if not handoff and not stale:
             return original_body
@@ -4315,7 +4343,7 @@ class Factory:
                                allow_remote=False)
         if lane is None:
             return None
-        kept = [label for label in labels
+        kept = [label for label in current_labels
                 if label != HANDOFF_LABEL and not label.startswith("lane:")
                 and label not in ("loom:queued", "loom:briefed", "loom:failed", "loom:pr")]
         body = without_model(original_body)
@@ -4406,7 +4434,10 @@ class Factory:
         re-runs and fix rounds are the cheaper answer there, and an update
         would discard them), and at most HYGIENE_UPDATES_PER_REPO a repo a
         pass. The keep-current cooldown is shared, so a pull request the
-        held path just brought up to date is not updated again here."""
+        held path just brought up to date is not updated again here. Nor is
+        one an update would not unblock (_update_unneeded): its head still
+        waits for its review, the review bot approved it, or it may land
+        behind."""
         if _state(issue) not in ("pr", "answered", "briefed", "failed"):
             return
         sha = str((full.get("head") or {}).get("sha") or "")
@@ -4436,6 +4467,10 @@ class Factory:
             return
         if self.now - _KEPT_AT.get((repo, number), float("-inf")) < KEEP_CURRENT_COOLDOWN:
             return  # brought up to date less than the cooldown ago
+        unneeded = self._update_unneeded(repo, number, full, sha, runs)
+        if unneeded:
+            _say("hygiene: %s#%d is behind and not updated: %s" % (repo, number, unneeded))
+            return
         if self._hold_stands(repo, number, sha, _author(full)):
             return
         done = self.gh.rest("PUT", "/repos/%s/pulls/%d/update-branch" % (repo, number),
@@ -4448,6 +4483,42 @@ class Factory:
         self.hygiene_updates[repo] = self.hygiene_updates.get(repo, 0) + 1
         self.actions += 1
         _say("hygiene: brought %s#%d up to date with its base" % (repo, number))
+
+    def _update_unneeded(self, repo: str, number: int, full: Dict[str, Any], sha: str,
+                         runs: Sequence[Dict[str, Any]]) -> str:
+        """Why a behind, conflict-free pull request is better left behind,
+        or "" when an update unblocks it. An update is a new head: the
+        review bot's approval of the old one is dismissed and its review
+        runs again, so a busy base that moves every half hour kept one
+        pull request chasing it for a day and never let it land with an
+        approved head. Hygiene leaves it when its head still waits for its
+        review (the last update's review has not finished), when the review
+        bot approved this head (the landing path brings it up to date only
+        if it must, under the landing lock), and when it may land as it
+        stands (_may_land_behind: no rule requires up-to-date branches and
+        the base changes it lacks do not touch its lines)."""
+        check = self.check_for(repo)
+        if not any(r.get("name") == check and r.get("status") == "completed" for r in runs):
+            return "its head still waits for %s" % check
+        if self._bot_approved(repo, number, sha):
+            return "the review bot approved its head"
+        if self._may_land_behind(repo, full, number):
+            return "it may land as it stands"
+        return ""
+
+    def _bot_approved(self, repo: str, number: int, sha: str) -> bool:
+        """Whether the review bot's newest verdict on head commit `sha` is an
+        approval."""
+        bot = {self.review_bot.lower(), self.review_bot.lower() + "[bot]"}
+        verdicts = [r for r in self.gh.paginate("/repos/%s/pulls/%d/reviews" % (repo, number))
+                    if str(r.get("commit_id") or "") == sha
+                    and (r.get("user") or {}).get("type") == "Bot"
+                    and str((r.get("user") or {}).get("login") or "").lower() in bot
+                    and r.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")]
+        if not verdicts:
+            return False
+        newest = max(verdicts, key=lambda r: _ts(r.get("submitted_at")))
+        return newest.get("state") == "APPROVED"
 
     def _hygiene_skip(self, repo: str, reason: str, line: str) -> None:
         """Say a hygiene skip once a repo a pass, however many pull
@@ -4493,6 +4564,8 @@ class Factory:
         adds the review and hourly-cap rules for the tiers it may merge."""
         try:
             entries = operator_hold.pull_files(self.gh, repo, number)
+        except RateLimited:
+            raise
         except GitHubError as err:
             # No file list, no tier: it waits for the next pass, unmerged.
             _say("%s#%d waits: its changed files could not be read for the risk tier (%s)"
@@ -4581,7 +4654,7 @@ class Factory:
                          (repo, number, type(err).__name__))
                     continue
             elif answer.is_hold(found) and answer.held_pr(_last_ask(comments)) is not None:
-                if not needs_human(_labels(issue)):
+                if not needs_human(_labels(issue)) and not self._person_hold_settled(repo, issue):
                     self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
                                  {"labels": [NEEDS_HUMAN]})
                 _say("%s#%d: the operator %s answered hold; it keeps waiting on a person"
@@ -4625,9 +4698,22 @@ class Factory:
         if not any(str(c.get("body") or "").startswith(marker) for c in comments):
             notify.post(self.gh, repo, int(issue['number']), marker + "\nSend back was not applied: " +
                         reason + ". Review the current pull request and answer again.", notify.RECORD)
-        if not needs_human(_labels(issue)):
+        if not needs_human(_labels(issue)) and not self._person_hold_settled(repo, issue):
             self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, int(issue['number'])),
                          {"labels": [NEEDS_HUMAN]})
+
+    def _person_hold_settled(self, repo: str, issue: Dict[str, Any]) -> bool:
+        """Keep an unreadable settlement from aborting a factory pass."""
+        try:
+            return brief_check.person_hold_settled(self.gh, repo, issue, sorted(self.trusted))
+        except RateLimited:
+            # A rate limit is not "unsettled": stop the pass and retry next beat
+            # instead of labelling a hold that may already be settled.
+            raise
+        except (GitHubError, OSError):
+            _say("could not read the settled person hold for %s#%s; treating it as unsettled"
+                 % (repo, issue.get("number", "?")))
+            return False
 
     def _file_criterion_follow_up(self, repo: str, number: int,
                                   issue: Dict[str, Any], full: Dict[str, Any]) -> None:
@@ -4739,7 +4825,7 @@ class Factory:
             names = flake.flaky_names(self.gh, repo, runs, (self.check_for(repo), self.plan_check))
             if not names or not flake.rerun_once(self.gh, repo, runs, names):
                 return False
-        except GitHubOutage:
+        except RateLimited:
             raise
         except GitHubError as err:
             _say("could not re-run infra-failed jobs on %s#%d (%s); judged as usual"
@@ -4854,6 +4940,8 @@ class Factory:
             return None
         try:
             comments = self.gh.paginate("/repos/%s/issues/%d/comments" % (repo, number))
+        except RateLimited:
+            raise
         except (GitHubError, OSError) as err:
             return ("pull request comments unreadable, so a blocking comment cannot be "
                     "ruled out (%s)" % err)
@@ -4861,6 +4949,8 @@ class Factory:
             found = comment_findings.open_findings(
                 [c for c in comments if isinstance(c, dict)], sorted(self.trusted),
                 brain.pr_commit_reader(self.gh, repo, number))
+        except RateLimited:
+            raise
         except (GitHubError, OSError) as err:
             return brain.COMMITS_UNREADABLE % err
         return comment_findings.blocker(found) if found else None
@@ -4937,6 +5027,8 @@ class Factory:
             return False
         try:
             overlap = hunk_overlap.pr_overlaps_base(self.gh, repo, number, base, head)
+        except RateLimited:
+            raise
         except GitHubError as err:
             _say("could not read the hunk overlap of %s#%d, so it is updated "
                  "first: %s" % (repo, number, err))
@@ -4956,6 +5048,8 @@ class Factory:
         try:
             return (self._rules_are_strict(repo, branch)
                     or self._classic_is_strict(repo, branch))
+        except RateLimited:
+            raise
         except GitHubError as err:
             _say("could not read the protection on %s %s, so it counts as strict: %s"
                  % (repo, base, err))
@@ -5003,6 +5097,8 @@ class Factory:
             return False
         try:
             commit = self.gh.rest("GET", "/repos/%s/commits/%s" % (repo, sha)).data or {}
+        except RateLimited:
+            raise
         except GitHubError as err:
             _say("%s#%d is not updated: its head cannot be read to rule out a hold: %s"
                  % (repo, number, err))
@@ -5103,11 +5199,15 @@ class Factory:
         try:
             try:
                 self.merge(self.gh, repo, number, ticket)
+            except RateLimited:
+                raise
             except GitHubError as err:
                 if (brain.merge_completed(err) or err.status != 405
                         or not self._dismiss_bot_change_requests(repo, number, sha)):
                     raise
                 self.merge(self.gh, repo, number, ticket)
+        except RateLimited:
+            raise
         except (ValueError, GitHubError) as err:
             if brain.merge_completed(err):
                 self.actions += 1
@@ -5836,8 +5936,11 @@ class Factory:
             key = "%s#%s" % (repo, issue["number"])
             if key in self.held or key in self.cap_held:
                 continue
-            if labels.no_lane_runs(_labels(issue)):
+            names = _labels(issue)
+            if labels.no_lane_runs(names):
                 continue  # no lane may run it, so its slot is free
+            if _state(issue) != "running" and labels.BUILD_WAIT_LABELS.intersection(names):
+                continue
             if (_state(issue) in ("briefed", "running")
                     or (_state(issue) == "queued" and _lane(issue) in REMOTE_LANES
                         and self._takes_work(_lane(issue)))):
@@ -5922,7 +6025,7 @@ class Factory:
     def _assign_queued_ticket(self, repo: str, issue: Dict[str, Any]) -> str:
         """Give one queued ticket a lane: "" when it got one, else why it waits."""
         ref = "%s#%s" % (repo, issue["number"])
-        if labels.RUN_OUTCOME_HOLDS.intersection(_labels(issue)):
+        if (labels.RUN_OUTCOME_HOLDS | labels.BUILD_WAIT_LABELS).intersection(_labels(issue)):
             return "%s is held" % ref
         if brain.has_open_rewrite(self.gh, repo, issue, sorted(self.trusted)):
             return "%s has an open rewrite ticket" % ref
@@ -6323,7 +6426,8 @@ class Factory:
         if needs_human(_labels(issue)):
             return True
         try:
-            self.human(self.gh, repo, int(issue["number"]), operator_hold.host_only_ask(criteria))
+            if self.human(self.gh, repo, int(issue["number"]), operator_hold.host_only_ask(criteria)) is False:
+                return True
         except ValueError as err:
             # The ask was refused (its quoted criteria, say); the ticket still
             # gets no lane, and the log says why it waits with no ask.
@@ -6624,12 +6728,16 @@ class Factory:
             counts = report[repo] = brain_hold.counts()
             try:
                 by_number = {int(i["number"]): i for i in self._tickets(repo).values()}
+            except RateLimited:
+                raise
             except GitHubError as err:
                 _say("could not read the held tickets of %s: %s" % (repo, err))
                 continue
             try:
                 for issue in brain_hold.triaged(self.gh, repo):
                     by_number.setdefault(int(issue["number"]), issue)
+            except RateLimited:
+                raise
             except GitHubError as err:
                 _say("could not read the triage issues of %s: %s" % (repo, err))
             held = [i for i in by_number.values() if brain_hold.LABEL in _labels(i)]
@@ -6638,6 +6746,8 @@ class Factory:
                 try:
                     found = brain_hold.setter(self.gh.paginate(
                         "/repos/%s/issues/%d/events" % (repo, number)), loom)
+                except RateLimited:
+                    raise
                 except GitHubError as err:
                     _say("could not read who held %s#%d: %s" % (repo, number, err))
                     found = brain_hold.Setter(brain_hold.UNKNOWN, "", 0.0)
@@ -6648,6 +6758,8 @@ class Factory:
                 counts[found.kind] += 1
                 names = _labels(issue)
                 triage = labels.in_triage(names)
+                if labels.BUILD_WAIT_LABELS.intersection(names):
+                    continue
                 if triage and labels.waiting_on_person(names):
                     continue
                 if found.kind == brain_hold.LOOM:
@@ -6697,6 +6809,8 @@ class Factory:
         if (issue.get("state") != "open" or not required.issubset(names)
                 or "loom:ticket" in names or labels.waiting_on_person(names)
                 or any(name.startswith("blocked:") for name in names)):
+            return
+        if self._person_hold_settled(repo, issue):
             return
         comments = brain.trusted_comments(self.gh.paginate("/repos/%s/issues/%d/comments" % (repo, number)),
                                            sorted(status.logins(self.gh, self.trusted)))
@@ -6770,9 +6884,11 @@ class Factory:
         key = brain_hold.STALL_MARKER % sha
         if not sha or any(key in str(c.get("body") or "") for c in self._comments(repo, number)):
             return
+        if self._person_hold_settled(repo, issue):
+            return
         notify.post(self.gh, repo, number, brain_hold.stall_ask(
             repo, number, int(pr["number"]), sha, (self.now - found.at) / 3600), notify.ASK)
-        if "loom:human" not in _labels(issue):
+        if not needs_human(_labels(issue)):
             self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
                          {"labels": ["loom:human"]})
         self.actions += 1
@@ -6898,13 +7014,17 @@ class Factory:
                  "running": self.running, "merged": self.settle_merged,
                  "shipped": self.settle_merged, "verified": self.settle_merged}
         for issue in list(tickets.values()):
-            step = steps.get(_state(issue))
+            state = _state(issue)
+            step = steps.get(state)
             if self.actions >= MAX_ACTIONS:
                 return
-            if HANDOFF_LABEL in _labels(issue) and _state(issue) in (
+            names = _labels(issue)
+            if state in ("briefed", "running", "failed") and labels.BUILD_WAIT_LABELS.intersection(names):
+                continue
+            if HANDOFF_LABEL in names and state in (
                     "queued", "briefed", "running", "failed"):
                 continue  # the second operator's session has it (docs/BRAIN.md)
-            if person_claim(issue) and _state(issue) in ("briefed", "failed"):
+            if person_claim(issue) and state in ("briefed", "failed"):
                 # A person claimed it (loom#2003): no rung move, no stall
                 # move, no runaway hold on work no lane will take.
                 continue
@@ -6913,10 +7033,10 @@ class Factory:
 
     @staticmethod
     def _guarded(step: Callable[..., None], repo: str, item: Dict[str, Any], *rest: Any) -> bool:
-        """Log item failures and return False. A GitHub outage stops the pass."""
+        """Log item failures and return False. A rate limit or outage stops the pass."""
         try:
             step(repo, item, *rest)
-        except GitHubOutage:
+        except RateLimited:
             raise
         except (GitHubError, ValueError, KeyError, TypeError) as err:
             _say("%s on %s#%s failed: %s" % (getattr(step, "__name__", "step"), repo,

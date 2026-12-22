@@ -1146,8 +1146,11 @@ or Follow-ups heading, or on a line that says the ticket was filed for later
 count; a `Refs` or `Part of` line always counts (loom#1856). A merge predating
 a body edit is context for the new brief. A stale ticket goes back to
 `loom:queued` with `needs-brain` and a note naming the evidence so the brain
-can review what shipped and rewrite any remaining work. Explicit event waits
-keep their wait path. Existing person-ask settlements still apply.
+can review what shipped and rewrite any remaining work. Tickets labeled
+`blocked` or `awaiting-live-check` skip build routing and the stale-brief
+check. An operator decision or a Blocked on section without a person settles
+person holds. When an operator removes a person label, that settlement lasts
+until the issue body is edited, even if new evidence appears.
 The audit of 2026-10-22 found a rewrite of an issue whose leak-scan
 caller and deny-list layer had shipped weeks before; the lane read "out of
 scope" as "must be absent" and deleted the working deny-list layer, in two
@@ -1666,6 +1669,12 @@ pull request's review thread is not a new issue comment and is not scanned.
 | `evidence` | Evidence a scan adds to the issue it files. |
 | `status` | The first status comment of a ticket (later events edit it). |
 | `record` | A marker comment Loom reads back (a claim, a heartbeat, a handoff packet). |
+
+### Terminal kinds and the daily journal
+
+Only the kinds in `TERMINAL_KINDS` (`bus/notify.py`) may reach the operator by email: `merged`, `shipped` and `verified` (a pull request merged and moving through its states), `closed`, `ask` (needs-human), and the blocked outcomes `held`, `failure`, `runaway` and `proof-refused`. A pull request opened is not one of them; it is a status event, and it reaches a person only when it needs one. Every other kind is non-terminal: routine events edit the ticket's status comment, and a free-standing non-terminal event is appended to the holder's daily journal by edit (`journal.record_event`), never posted as a new comment. Lane behaviours that assume the journal is read instead of mail: brain ticks, goal reports and the daily digest read the journal; ticket subscribers still get the terminal comments above.
+
+Recommended per-repo watch settings for the operator: Participating and @mentions on each fleet repository, so mail is terminal comments on threads the operator joined plus mentions, while pushes, inline review replies and status edits stay in the journal and digests. GitHub-side watching is the operator's own setting; Loom cannot change it.
 
 ## Polling budget
 
@@ -2526,6 +2535,20 @@ added to `LOOM_REPOS` after the list was narrowed is not in it: add it to
 mode sentence from `python3 -m bus.shadow prompt`, the same scope the gates
 read, so it names the repos still in shadow and lets the brain merge through
 `bus.brain merge` in every other repo (loom#1960).
+
+One merge shape is narrower than graduation. `LOOM_SHADOW_MERGE_REPOS`
+lists repos whose pull request merges the bus client sends while the
+repo stays in shadow for everything else: the REST merge of one pull
+request (classify() folds the merge-async spelling into the same shape,
+and it passes with it), and nothing else the gate holds (the branch-merge API, a ref
+or contents write, and a GraphQL merge all stay recorded; a GraphQL
+request names no repo, so it cannot be scoped to the list). The list
+fails closed like the switch: unset, empty or malformed admits nothing.
+The admitted merge is recorded in `acted.jsonl` like any other
+irreversible request the gate lets through. `bus.brain merge` and the
+tick prompt read the shadow scope alone, so they go on recording
+merges in a listed repo; the admission is the API choke point's, for a
+caller whose environment names the repo.
 
 Graduation is the operator's act, never Loom's. A repo leaves shadow only
 when the operator removes it from `LOOM_SHADOW_REPOS` (on the station and on

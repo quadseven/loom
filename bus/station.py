@@ -33,7 +33,7 @@ import urllib.request
 from functools import partial
 from pathlib import Path
 from urllib.parse import quote
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 from . import answer
 from . import provenance
@@ -78,6 +78,7 @@ from . import brief_check
 from . import label_pass
 from .labels import HUMAN_LABELS, NEEDS_HUMAN, OVERFLOW_CLAIM, needs_human
 from . import factory
+from . import source_refresh
 from . import merge_verdict
 from . import history
 from . import incident_probe
@@ -314,6 +315,9 @@ DIGEST_MARKER = "<!-- loom:digest v1 -->"
 BUSINESS_DIGEST_LABEL = "loom:business-digest"
 BUSINESS_DIGEST_TITLE = "Weekly business digest"
 BUSINESS_DIGEST_MARKER = "<!-- loom:business-digest v1 -->"
+# The weekly source refresh pass (docs/BUSINESS-MODE.md, section 8): its
+# ledger of recorded page hashes and this week's findings, under state/.
+BUSINESS_SOURCES_FILE = "business_sources.json"
 # Room kept for the mention, which _send adds in front.
 MENTION_ROOM = 40
 # The hourly grug:idle search: GitHub search serves at most 100 per page and
@@ -692,6 +696,15 @@ LANE_MODELS = {
 # brain"). The channel and the goal homes are read at most this often.
 OPERATOR_MARKER = "<!-- loom:operator v1 discord=%s -->"
 OPERATOR_CHECK = 30
+# LOOM_BRAIN=0 is a brain stopped on purpose (the installer removes its job
+# with that value): the Discord front end then answers an ask with a plain
+# reply that Loom is paused and files nothing, and the stall pager stays
+# quiet, for a stopped brain is not a stalled one (loom#3944).
+BRAIN_STOPPED_ENV = "LOOM_BRAIN"
+BRAIN_STOPPED_VALUES = ("0", "off", "false", "no")
+# The plain reply while the brain is stopped: no note is filed, and the
+# fleet, not Loom, does the work.
+PAUSED_TEXT = "Loom is paused; work goes through the Rex fleet."
 # The first read of the channel relays only messages this recent.
 OPERATOR_FIRST_LOOKBACK = 600
 # Replies are read since the last read less this overlap; forwarded comment
@@ -935,7 +948,7 @@ STATELESS_TEXT = ("Queued: this ticket carried no state label, so nothing would 
 # tickets back to lanes that had nothing left to build, 2026-11-07).
 _HOLD_LABELS = {"loom:" + state for state in brain.STATES} | {
     "loom:triage", "loom:held", "loom:ready", "loom:awaiting-evidence",
-    "loom:closed-unmerged", "needs-brain", "blocked", brain.LIVE_CHECK_LABEL, *HUMAN_LABELS}
+    "loom:closed-unmerged", "needs-brain", *labels.BUILD_WAIT_LABELS, *HUMAN_LABELS}
 
 
 def _holds_ticket(name: str) -> bool:
@@ -1279,6 +1292,7 @@ class Settings:
                  intake_per_run: int = READY_PER_RUN,
                  intake_all: bool = False,
                  brain_holders: Sequence[str] = (),
+                 brain_stopped: bool = False,
                  claim_referee: str = "off",
                  engine_claims: Sequence[str] = claim_referee.ENGINE_CLAIMS,
                  agy_workdir: str = "",
@@ -1418,6 +1432,9 @@ class Settings:
         # ticks, so a live brain elsewhere does not hide one that stopped
         # (Station.watch_brain_holders, loom#2141). Empty is off.
         self.brain_holders = list(brain_holders)
+        # LOOM_BRAIN=0: the brain is stopped on purpose, so the front end
+        # answers as paused and nothing pages it (loom#3944).
+        self.brain_stopped = bool(brain_stopped)
         self.mention = mention
         self.digest_hour = digest_hour
         self.business_repos = list(business_repos)
@@ -1566,6 +1583,8 @@ class Settings:
                    intake_all=env.get("LOOM_INTAKE_ALL", "").strip().lower() not in ("0", "off", "no"),
                    brain_holders=[h for h in words("LOOM_BRAIN_BACKUP_HOLDERS")
                                   if BRAIN_HOLDER_RE.fullmatch(h)],
+                   brain_stopped=(env.get(BRAIN_STOPPED_ENV, "").strip().lower()
+                                  in BRAIN_STOPPED_VALUES),
                    claim_referee=claim_referee.mode(env.get("LOOM_CLAIM_REFEREE", "")),
                    engine_claims=claim_referee.engines(env.get("LOOM_ENGINE_CLAIMS", "")),
                    agy_workdir=_agy_workdir(env),
@@ -2050,9 +2069,30 @@ def _with_chat_provenance(body: Any) -> Any:
     The webhook post and the bot call are the only two ways the station sends
     Discord text, so this is the one place that makes forgetting it impossible."""
     if isinstance(body, dict) and isinstance(body.get("content"), str) and body["content"].strip():
-        return dict(body, content=provenance.chat(body["content"], {"lane": "station"},
+        return dict(body, content=provenance.chat(body["content"], STATION_PROVENANCE,
                                                   limit=DISCORD_MAX))
     return body
+
+
+# The station runs no model: its posts say so, never `unknown` (loom#3988).
+STATION_PROVENANCE = {"engine": provenance.DETERMINISTIC, "model": provenance.NONE,
+                      "lane": "station"}
+
+
+def pass_run_id(started: float) -> str:
+    """The run a station pass's posts name: the pass's UTC start, to the
+    second, in the form the station log's timestamps can be matched against."""
+    return time.strftime("pass-%Y%m%dT%H%M%SZ", time.gmtime(started))
+
+
+def station_provenance(known: Dict[str, str], started: float) -> Dict[str, str]:
+    """`known`, a GitHub client's provenance, filled in for one station pass:
+    deterministic, no model, lane station, and this pass's run. A field the
+    caller already set is kept."""
+    for name, value in STATION_PROVENANCE.items():
+        known.setdefault(name, value)
+    known.setdefault("run", pass_run_id(started))
+    return known
 
 
 def post_webhook(url: str, payload: Dict[str, Any]) -> None:
@@ -2608,9 +2648,13 @@ class Station:
                  head: Optional[Callable[[], str]] = None,
                  fetch: Optional[Fetcher] = None,
                  urgency_client: Optional[urgency.Client] = None,
-                 operator_reader: Optional[Callable[..., Any]] = None) -> None:
+                 operator_reader: Optional[Callable[..., Any]] = None,
+                 source_fetch: Optional[Callable[[str], Any]] = None) -> None:
         self.gh = gh
         self.operator_reader = operator_reader
+        # The source refresh pass's page reader; the fetch broker takes the
+        # seam over when it lands (bus/source_refresh.py).
+        self._source_fetch = source_fetch or source_refresh.read
         # The urgency model's client; None reads the key from SSM when a score
         # is first wanted (Station._urgency_client).
         self._urgency_injected = urgency_client
@@ -3316,6 +3360,8 @@ class Station:
             return False
         try:
             resp = self.gh.rest("GET", "/repos/%s/compare/%s...%s" % (repo, base, branch), ok=(404,))
+        except RateLimited:
+            raise
         except GitHubError as err:
             _say("could not compare %s with %s in %s: %s" % (branch, base, repo, err))
             return False
@@ -3619,6 +3665,7 @@ class Station:
         names = _label_names(issue)
         return (issue.get("state") == "open" and "pull_request" not in issue
                 and BRIEFED in names and "lane:" + lane in names
+                and not labels.BUILD_WAIT_LABELS.intersection(names)
                 and _lane_of(issue) == lane)
 
     def finish_claims(self) -> None:
@@ -4329,7 +4376,8 @@ class Station:
         limit = brain.unverified_limit()
         lanes: set = set()
         for issue in issues:
-            if "loom:queued" not in _label_names(issue):
+            names = _label_names(issue)
+            if "loom:queued" not in names or labels.BUILD_WAIT_LABELS.intersection(names):
                 continue
             if self._unproven_gate(repo, issue, limit, counts) is not None:
                 continue
@@ -4735,8 +4783,7 @@ class Station:
             _say("shipped wait stamp carried over to the next pass: %s" % err)
             return
         except RateLimited:
-            _say("shipped wait stamp waits for the GitHub rate-limit reset")
-            return
+            raise
         except (GitHubError, OSError, TypeError, ValueError) as err:
             _say("could not refresh shipped wait stamp: %s" % err)
             return
@@ -5161,6 +5208,8 @@ class Station:
         request = review_sweep_mod.review_request(lane, sha, summary, blocking, notes)
         try:
             self._send_sweep_review(gh, repo, number, request)
+        except RateLimited:
+            raise
         except GitHubError as err:
             _say("review sweep: %s could not post its review on %s#%d: %s"
                  % (slug, repo, number, err))
@@ -5179,6 +5228,8 @@ class Station:
             gh.rest("POST", path, request)
         except ShadowHeld:
             notify.post(gh, repo, number, request["body"], notify.RECORD)
+        except RateLimited:
+            raise
         except GitHubError as err:
             if err.status != 422 or "comments" not in request:
                 raise
@@ -5215,6 +5266,8 @@ class Station:
             if not isinstance(pr, dict) or not self._verify_link_fields(pr):
                 raise ValueError("unreadable linked pull request")
             if _covers_pr(issue, repo, pr):
+                if pr.get("state") == "closed" and pr.get("merged_at") is None:
+                    continue
                 merged, complete = self._closed_page([pr])
                 if not merged or not complete:
                     raise ValueError("linked pull request has no confirmed merge")
@@ -6153,10 +6206,13 @@ class Station:
         for dep in released:
             if str(dep.number) in said:
                 continue
-            notify.post(self.gh, repo, number,
-                        "<!-- loom:after-release %d -->\nNot held by After: any more: "
-                        "%s was closed as not planned, so this ticket no longer waits "
-                        "for it." % (dep.number, dep.short), notify.RECORD)
+            # Routine progress: an event on the ticket's status, not a fresh
+            # comment (loom#3855). The client expands the status back into
+            # events, so the marker lookup above still reads it.
+            status.add(self.gh, repo, number,
+                       "<!-- loom:after-release %d -->\nNot held by After: any more: "
+                       "%s was closed as not planned, so this ticket no longer waits "
+                       "for it." % (dep.number, dep.short), self.now, self.s.authors)
             _say("%s#%d is no longer held by %s, closed as not planned"
                  % (repo, number, dep.short))
 
@@ -6205,7 +6261,8 @@ class Station:
 
     def _try_ticket(self, repo: str, lane: str, issue: Dict[str, Any],
                     free: List[str]) -> bool:
-        if _no_lane_runs(_label_names(issue)):
+        names = _label_names(issue)
+        if _no_lane_runs(names) or labels.BUILD_WAIT_LABELS.intersection(names):
             return False  # no lane may run it (bus/labels.py NO_LANE_RUNS)
         if self._owned_elsewhere(repo, issue, for_dispatch=True):
             return False
@@ -6446,6 +6503,8 @@ class Station:
         """Read an external PR, ignoring only a timeline reference that is gone."""
         try:
             result = self.gh.rest("GET", "/repos/%s/pulls/%d" % (repo, number)).data
+        except RateLimited:
+            raise
         except GitHubError as err:
             if err.status == 404:
                 return None
@@ -6690,34 +6749,28 @@ class Station:
                 name, "unread" if count is None else count, cap))
         return lines
 
-    def _stated_brief_wait(self, issue: Dict[str, Any],
-                           health: Optional[brief_check.Verdict]) -> bool:
-        """Explicit waits need no remote reads, writes or repeated hold logs."""
-        return health is None and brief_check.settled_brief_wait(issue, self.s.authors)
-
     def _brief_holds(self, repo: str, issue: Dict[str, Any], comments: List[Any]) -> bool:
         """Whether the ticket goes to no build lane (bus/brief_check.py): a
         health ticket whose cause is missing or names only the measurement
         goes back to the queue with needs-brain; a stale or already-shipped
-        one goes back to the queue with needs-brain, unless its
-        body and labels state a non-person wait. A labelled ticket stays held
-        before remote reads. A stale event wait without the label gets blocked
-        once, making its hold visible without another person ask.
+        one goes back to the queue with needs-brain. Blocked tickets and
+        tickets awaiting live checks stay held before remote reads. A stale
+        event wait without the label gets blocked once.
         A read the check needs that fails holds the ticket for the next pass.
         Otherwise a regression or revert ticket is checked for its cause only: its merged
         pull request is why it exists."""
-        if self._has_open_rewrite(repo, issue):
+        names = _label_names(issue)
+        if labels.BUILD_WAIT_LABELS.intersection(names) or self._has_open_rewrite(repo, issue):
             return True
         number = int(issue["number"])
-        names = _label_names(issue)
         body = str(issue.get("body") or "")
         found = brief_check.health_verdict(body)
-        if self._stated_brief_wait(issue, found):
-            return True
         exempt = bool(set(names) & {REGRESSION, factory.REVERT_LABEL})
         if found is None and not exempt:
             try:
                 found = brief_check.area_verdict(issue, self._area_labels(repo))
+            except RateLimited:
+                raise
             except GitHubError as err:
                 _say("%s#%d waits: the area check could not read the repo's labels (%s)"
                      % (repo, number, err))
@@ -6733,7 +6786,7 @@ class Station:
                 return True
         if found is None:
             return False
-        if self._label_stale_brief_wait(repo, issue, found):
+        if self._label_stale_brief_wait(repo, issue, found, comments):
             return True
         if self._move_ticked_merged(repo, issue, found):
             return True
@@ -6759,6 +6812,8 @@ class Station:
         try:
             self.gh.rest("PUT", "/repos/%s/issues/%d/labels" % (repo, number),
                          {"labels": labels})
+        except RateLimited:
+            raise
         except GitHubError as err:
             _say("%s#%d: moving it to merged failed (%s); the hold runs"
                  % (repo, number, err))
@@ -6770,15 +6825,18 @@ class Station:
         return True
 
     def _label_stale_brief_wait(self, repo: str, issue: Dict[str, Any],
-                               found: brief_check.Verdict) -> bool:
+                               found: brief_check.Verdict,
+                               comments: Sequence[Mapping[str, Any]]) -> bool:
         """Give a stale non-person wait one visible label, then use the read-free path."""
-        if found.kind != brief_check.STALE or not brief_check.settled_brief_wait(
-                issue, self.s.authors, stale=True):
+        if found.kind != brief_check.STALE or not brief_check.non_person_event_wait(
+                self.gh, repo, issue, comments, self.s.authors):
             return False
         number = int(issue["number"])
         try:
             self.gh.rest("POST", "/repos/%s/issues/%d/labels" % (repo, number),
                          {"labels": ["blocked"]})
+        except RateLimited:
+            raise
         except GitHubError as err:
             _say("%s#%d waits: recording its non-person blocked label failed (%s)"
                  % (repo, number, err))
@@ -7504,7 +7562,7 @@ class Station:
                      # tickets sit under an epic.
                      self.move_outside_tickets, self.check_invariants,
                      self.release_factory_held, self.apply_decision_defaults,
-                     self.business_digest)
+                     self.business_refresh, self.business_digest)
 
     def _run_rotation(self) -> None:
         """Run the step rotation from where the last pass stopped, until the
@@ -7647,6 +7705,8 @@ class Station:
             self.note_stale_shipped()
         except TargetReached as err:
             _say("note_stale_shipped carried over to the next pass: %s" % err)
+        except RateLimited:
+            raise
         except (GitHubError, OSError, ValueError) as err:
             _say("note_stale_shipped failed: %s" % err)
 
@@ -7681,6 +7741,8 @@ class Station:
                 _say("step check_invariants ran (overdue by %ds)" % waited)
                 self.check_invariants()
         except TargetReached:
+            raise
+        except RateLimited:
             raise
         except (GitHubError, OSError, ValueError) as err:
             _say("check_invariants (overdue) failed: %s" % err)
@@ -8501,6 +8563,8 @@ class Station:
                     continue
                 seen: List[Dict[str, Any]] = []
                 latest = self._merged_pulls(repo, merged, seen)
+            except RateLimited:
+                raise
             except GitHubError as err:
                 _say("could not ship merged tickets of %s: %s" % (repo, err))
                 continue
@@ -8527,6 +8591,8 @@ class Station:
                 continue
             try:
                 self._ship_workflow(repo, workflow)
+            except RateLimited:
+                raise
             except GitHubError as err:
                 _say("could not ship %s on workflow %s: %s" % (repo, workflow, err))
 
@@ -9734,9 +9800,17 @@ class Station:
                     f"it deletes or mostly replaces {paths}, which its ticket names for removal"
                 ])
                 ask += f"\n\n{accept_block}"
-                brain.human(self.gh, repo, number, ask)
-                _say("%s#%d: only removed-guarded-path on named paths; moved to needs:human for accept-removal"
-                     % (repo, number))
+                try:
+                    posted = brain.human(self.gh, repo, number, ask, trusted=self.s.authors)
+                except RateLimited:
+                    raise
+                except (ValueError, GitHubError, OSError) as err:
+                    _say("could not ask about the removed guarded path on %s#%d: %s"
+                         % (repo, number, type(err).__name__))
+                    return
+                if posted:
+                    _say("%s#%d: only removed-guarded-path on named paths; moved to needs:human for accept-removal"
+                         % (repo, number))
                 return
         # An infra timeout (bus/flake.py) is no lane's to fix: it is re-run
         # once before any round, whatever else fails, and never reads as a
@@ -9816,7 +9890,7 @@ class Station:
             done = flake.rerun_once(self.gh, repo, runs, flaky)
             if not done:
                 return False
-        except GitHubOutage:
+        except RateLimited:
             raise
         except GitHubError as err:
             self._cannot_re_run(repo, err)
@@ -9936,7 +10010,7 @@ class Station:
                     break
                 entries = entries + more
                 page += 1
-        except GitHubOutage:
+        except RateLimited:
             raise
         except (GitHubError, ValueError, TypeError, AssertionError) as err:
             _say("weakened-test pre-check: could not read %s#%d files (%s)"
@@ -10002,14 +10076,14 @@ class Station:
             goal = brain._goal_home_for_ticket(self.gh, repo, issue)
             if isinstance(goal, dict):
                 trunk = str(brain.goal_trunk(goal) or "")
-        except GitHubOutage:
+        except RateLimited:
             raise
         except (GitHubError, ValueError, TypeError):
             trunk = ""
         if not trunk:
             try:
                 trunk = self._default_branch(repo)
-            except GitHubOutage:
+            except RateLimited:
                 raise
             except (GitHubError, ValueError, TypeError):
                 trunk = ""
@@ -10022,7 +10096,7 @@ class Station:
         evidence. A GitHub outage pauses evaluation."""
         try:
             listing = self.gh.rest("GET", "/repos/%s/contents/.github/workflows" % repo).data
-        except GitHubOutage:
+        except RateLimited:
             raise
         except (GitHubError, ValueError, TypeError, AssertionError):
             return False
@@ -10036,7 +10110,7 @@ class Station:
                 continue
             try:
                 workflow = self._contents_text(repo, path)
-            except GitHubOutage:
+            except RateLimited:
                 raise
             except (GitHubError, ValueError, TypeError, AssertionError):
                 continue
@@ -10051,7 +10125,7 @@ class Station:
         try:
             data = self.gh.rest("GET", "/repos/%s/commits/%s/check-runs?per_page=100"
                                 % (repo, sha)).data or {}
-        except GitHubOutage:
+        except RateLimited:
             raise
         except (GitHubError, ValueError, TypeError, AssertionError):
             return False
@@ -10141,6 +10215,9 @@ class Station:
         failed on the infrastructure (bus/flake.py) and is never read as a
         failure the last round left."""
         if "needs-brain" in names:
+            return
+        if not str((detail.get("head") or {}).get("ref") or "").startswith("loom/"):
+            _say("%s#%d: pull request head is not a loom branch" % (repo, number))
             return
         authors = {author.lower() for author in self.s.authors}
         failing = [name for name, _ in failed]
@@ -10324,6 +10401,8 @@ class Station:
                 rows = base_flake_tracker.read_events(path)
                 grouped.setdefault(repo, []).extend(dict(row, lane=lane) for row in rows
                                                     if isinstance(row, dict))
+            except RateLimited:
+                raise
             except (OSError, GitHubError) as err:
                 _say("could not read base flakes for %s: %s" % (name, err))
         for repo, rows in grouped.items():
@@ -10506,7 +10585,7 @@ class Station:
         if WAIT + "incident" in names and stale_claims.own_claims(fresh, self.s.authors):
             return
         kept = self._drop_claim(n for n in names if n != RUNNING and not n.startswith("lane:"))
-        if not ticket_move.STATE_LABELS.intersection(kept):
+        if not (ticket_move.STATE_LABELS | labels.BUILD_WAIT_LABELS).intersection(kept):
             kept.append("loom:queued")
         self.gh.rest("PUT", "/repos/%s/issues/%d/labels" % (repo, number), {"labels": kept})
         _say("cleared stale running labels on %s#%d" % (repo, number))
@@ -10640,14 +10719,30 @@ class Station:
         return True
 
     def _report_operator_park(self, repo: str, number: int, lane: str) -> None:
-        names = _label_names(self._issue(repo, number))
+        issue = self._issue(repo, number)
+        names = _label_names(issue)
         if RUNNING not in names or "lane:" + lane not in names:
             return
-        if not needs_human(names):
-            names.append(NEEDS_HUMAN)
+        reason = "decision needs an operator"
+        if labels.BUILD_WAIT_LABELS.intersection(names):
+            reason = "ticket is blocked or awaiting a live check"
+        elif not needs_human(names):
+            try:
+                settled = brief_check.person_hold_settled(self.gh, repo, issue, self.s.authors)
+            except RateLimited:
+                raise
+            except (GitHubError, OSError):
+                _say("could not read the settled person hold for %s#%d; keeping the person ask"
+                     % (repo, number))
+                settled = False
+            if settled:
+                if "needs-brain" not in names:
+                    names.append("needs-brain")
+                reason = "the person hold is settled for this body"
+            else:
+                names.append(NEEDS_HUMAN)
         self._end_run(repo, number, names, "loom:queued")
-        # The runner already scanned and posted the question and answers.
-        self._stopped(repo, number, lane, "operator", "decision needs an operator")
+        self._stopped(repo, number, lane, "operator", reason)
 
     def _retry_factory_check(self, repo: str, number: int, lane: str, reason: str) -> None:
         note = self._retry(repo, number, lane, "transient", reason)
@@ -11023,6 +11118,8 @@ class Station:
         so the round is briefed as before and the runner's own check stands."""
         try:
             data = self.gh.rest("GET", "/repos/%s/pulls/%d" % (repo, pr)).data
+        except RateLimited:
+            raise
         except GitHubError:
             return False
         return isinstance(data, dict) and bool(data.get("merged_at"))
@@ -11149,16 +11246,17 @@ class Station:
             self._no_change_running(issue) and not undoes) else []
         decide = criteria_gate.open_decisions(str(issue.get("body") or ""))
         if merged and decide:
-            # The merged work does not settle a decision only an operator
-            # makes: the ticket waits on a person, not on ship and verify.
+            # Keep the decision box open for review after the run ends.
             self._relabel(repo, number, "loom:answered")
-            self._routine(repo, number, "%s\n\nPull request #%d already carries this "
-                          "ticket's work, but the ticket has a decision box only an "
-                          "operator ticks, so it waits on a person, not loom:merged."
-                          % (said, int(merged[0]["number"])))
-            if HUMAN not in _label_names(self._issue(repo, number)):
-                brain.human(self.gh, repo, number, DECISION_ASK % "; ".join(
-                    " ".join(t.split())[:criteria_gate.ASK_WIDTH] for t in decide))
+            waiting = needs_human(names) or brain.human(
+                self.gh, repo, number,
+                DECISION_ASK % "; ".join(" ".join(t.split())[:criteria_gate.ASK_WIDTH] for t in decide),
+                trusted=self.s.authors)
+            decision_wait = ("the ticket has a decision box only an operator ticks, "
+                             "so it waits on a person, not loom:merged." if waiting else
+                             "a decision box is still open, so the brain reviews it.")
+            self._routine(repo, number, "%s\n\nPull request #%d already carries this ticket's work, "
+                          "but %s" % (said, int(merged[0]["number"]), decision_wait))
             return
         if merged:
             pr = merged[0]
@@ -11255,7 +11353,7 @@ class Station:
                     self._nothing_to_fix(repo, int(number), step["fix"], lane, name, brief)
                 else:
                     self._settle_no_change(repo, int(number), lane, name, brief)
-            except GitHubOutage:
+            except RateLimited:
                 self._restore_no_change_retry_stamp(ticket, run, previous_stamp)
                 raise
             except (GitHubError, OSError, StateError) as err:
@@ -11529,6 +11627,8 @@ class Station:
         for number, title in cited:
             try:
                 pr = self.gh.rest("GET", "/repos/%s/pulls/%d" % (repo, number)).data
+            except RateLimited:
+                raise
             except GitHubError:
                 continue
             if (isinstance(pr, dict) and pr.get("merged_at") and pr.get("merge_commit_sha")
@@ -11772,11 +11872,13 @@ class Station:
         round to the lane that built the pull request (Factory._open_round)
         and to count the rung a failed run was on (factory.current_rung)."""
         lane = "" if new == "loom:queued" else None
-        labels = ticket_move.next_labels(names, new, lane=lane, wait=wait,
-                                         own_logins=self.s.authors,
-                                         clear_needs_brain=False)
+        next_names = ticket_move.next_labels(names, new, lane=lane, wait=wait,
+                                             own_logins=self.s.authors,
+                                             clear_needs_brain=False)
+        if new in ("loom:queued", BRIEFED) and labels.BUILD_WAIT_LABELS.intersection(names):
+            next_names = [n for n in next_names if n != new and not n.startswith("lane:")]
         self.gh.rest("PUT", "/repos/%s/issues/%d/labels" % (repo, number),
-                     {"labels": labels})
+                     {"labels": next_names})
 
     def _set_wait(self, repo: str, issue: Dict[str, Any], reason: str) -> None:
         """Make wait:<reason> the ticket's only wait label, from the labels
@@ -12023,6 +12125,8 @@ class Station:
             try:
                 found = self.gh.rest("GET", "/repos/%s/issues?state=open&labels=loom:running,lane:%s"
                                      % (repo, lane)).data
+            except RateLimited:
+                raise
             except GitHubError as err:
                 why = unreadable(err)
                 if why is None:
@@ -12416,6 +12520,8 @@ class Station:
             return None
         try:
             resp = self.gh.rest("GET", "/repos/%s/issues/%d" % (repo, number), ok=(404,))
+        except RateLimited:
+            raise
         except GitHubError:
             return issue
         live = resp.data
@@ -12727,6 +12833,137 @@ class Station:
             del sent["pending"]
             _write_json(path, sent)
 
+    def business_refresh(self) -> None:
+        """Once a week on Monday, re-read each cited source of every business
+        repo's documents through the fetch seam, compare its page hash with
+        the one recorded, and file what went stale (docs/BUSINESS-MODE.md,
+        section 8): at most three refresh tickets a week under the repo's
+        current epic, the rest to the digest. A dead link or a changed page
+        is never a base-check failure: this pass holds nothing and files no
+        incident."""
+        if self._deferred():
+            return
+        if not self._business_digest_due():
+            return
+        for repo in self.s.business_repos:
+            try:
+                self._business_refresh_repo(repo)
+            except RateLimited:
+                raise
+            except (GitHubError, OSError) as err:
+                _say("source refresh failed: %s" % err)
+
+    def _business_refresh_repo(self, repo: str) -> None:
+        """One repo's weekly pass: survey its cited sources and facts.md,
+        open the tickets the week's cap allows, and record the findings and
+        the page hashes for the digest and the next pass."""
+        today = datetime.fromtimestamp(self.now, tz=timezone.utc).date()
+        sources = self._business_cited_sources(repo)
+        facts_text = self._contents_text(repo, source_refresh.FACTS_PATH) or ""
+        # Not strict: a lost or half-written ledger costs a re-survey, and
+        # the open-ticket guard still keeps one ticket per stale item.
+        ledger = _read_json(os.path.join(self.state, BUSINESS_SOURCES_FILE),
+                            {}, strict=False)
+        ledger = ledger if isinstance(ledger, dict) else {}
+        week = str(int(self._business_week_start()))
+        record = ledger.get(repo) if isinstance(ledger.get(repo), dict) else {}
+        ticketed = record.get("ticketed") if isinstance(record.get("ticketed"), list) else []
+        if record.get("week") != week:
+            ticketed = []
+        recorded = record.get("sources") if isinstance(record.get("sources"), dict) else {}
+        found = source_refresh.survey(sources, recorded, self._source_fetch,
+                                      facts_text, today, int(self.now))
+        held = self._open_refresh_keys(repo)
+        room = source_refresh.MAX_REFRESH_TICKETS - len(ticketed)
+        for finding in found.findings:
+            if room <= 0:
+                break
+            if finding.key in ticketed or finding.key in held:
+                continue
+            if self._open_refresh_ticket(repo, finding):
+                ticketed.append(finding.key)
+                room -= 1
+        # Keep only the repos still configured: a repo dropped from
+        # LOOM_BUSINESS_REPOS loses its hashes and findings on the next write.
+        ledger = {key: value for key, value in ledger.items()
+                  if key in self.s.business_repos}
+        ledger[repo] = {"week": week, "ticketed": ticketed,
+                        "sources": found.recorded,
+                        "findings": [finding.as_dict() for finding in found.findings]}
+        _write_json(os.path.join(self.state, BUSINESS_SOURCES_FILE), ledger)
+
+    def _business_cited_sources(self, repo: str) -> List[source_refresh.Source]:
+        """Every source the repo's documents on the default branch cite;
+        none when the tree or a document cannot be read."""
+        try:
+            data = self.gh.rest("GET",
+                                "/repos/%s/git/trees/HEAD?recursive=1" % repo).data
+        except RateLimited:
+            raise
+        except GitHubError:
+            return []
+        if (not isinstance(data, dict) or data.get("truncated")
+                or not isinstance(data.get("tree"), list)):
+            return []
+        sources: List[source_refresh.Source] = []
+        for path, sha in source_refresh.document_paths(data["tree"]):
+            text = self._blob_text(repo, sha)
+            if text is None:
+                continue
+            sources.extend(source_refresh.parse_sources(text, path))
+        return sources
+
+    def _open_refresh_keys(self, repo: str) -> Set[str]:
+        """The stale items an open refresh ticket already holds, so a pass
+        opens no second ticket for one."""
+        found = self._paginate("/repos/%s/issues?labels=loom:ticket&state=open"
+                               "&per_page=100" % repo)
+        keys: Set[str] = set()
+        for issue in found:
+            if isinstance(issue, dict) and "pull_request" not in issue:
+                keys.update(source_refresh.refresh_keys(str(issue.get("body") or "")))
+        return keys
+
+    def _open_refresh_ticket(self, repo: str, finding: source_refresh.Finding) -> bool:
+        """Open one refresh ticket for a stale item, under the repo's current
+        epic; False when the repo has no open epic to file it under, so the
+        digest lists the item instead."""
+        epics = self._business_open_epics(repo)
+        if not epics:
+            return False
+        epic = min(epics, key=lambda item: int(item.get("number") or 0))
+        made = self.gh.rest("POST", "/repos/%s/issues" % repo, {
+            "title": source_refresh.ticket_title(finding),
+            "labels": ["loom:ticket"],
+            "body": source_refresh.ticket_body(finding, int(epic.get("number") or 0))}).data
+        if not isinstance(made, dict) or "number" not in made:
+            raise GitHubError("no refresh ticket was created in %s" % repo)
+        return True
+
+    def _business_refresh_remainder(self, repo: str) -> List[str]:
+        """The digest lines for this week's stale items no ticket was opened
+        for: the week's cap held, or the repo has no epic to file under."""
+        lines = ["## Sources still stale", ""]
+        ledger = _read_json(os.path.join(self.state, BUSINESS_SOURCES_FILE),
+                            {}, strict=False)
+        record = ledger.get(repo) if isinstance(ledger, dict) and isinstance(
+            ledger.get(repo), dict) else {}
+        week = str(int(self._business_week_start()))
+        findings: List[source_refresh.Finding] = []
+        if record.get("week") == week and isinstance(record.get("findings"), list):
+            findings = [source_refresh.Finding.from_dict(item)
+                        for item in record["findings"] if isinstance(item, dict)]
+        ticketed = record.get("ticketed") if isinstance(record.get("ticketed"), list) else []
+        held = self._open_refresh_keys(repo)
+        rest = [finding for finding in findings
+                if finding.key not in ticketed and finding.key not in held]
+        sources, facts = source_refresh.remainder_lines(rest)
+        lines += sources or ["- none"]
+        lines += ["", "## Facts past their expires date", ""]
+        lines += facts or ["- none"]
+        lines.append("")
+        return lines
+
     def business_digest(self) -> None:
         """Once a week on Monday, edit one loom:business-digest issue per
         business repo, in place (docs/BUSINESS-MODE.md, section 14)."""
@@ -12773,6 +13010,7 @@ class Station:
         out += self._business_open_disagreements(repo)
         out += self._business_fact_check_failures(repo)
         out += self._business_sources_dead(repo)
+        out += self._business_refresh_remainder(repo)
         out += self._business_spend_cap(since)
         out += self._business_next_epic_questions(repo)
         return "\n".join(out).rstrip() + "\n"
@@ -14175,8 +14413,8 @@ class Station:
         if not repos:
             return
         try:
-            brain.human(self.gh, repos[0], self._proof_due_issue(repos[0]),
-                        evidence_close.stop_ask(why))
+            posted = brain.human(self.gh, repos[0], self._proof_due_issue(repos[0]),
+                                 evidence_close.stop_ask(why), trusted=self.s.authors)
         except RateLimited:
             raise
         except GitHubError as err:
@@ -14184,6 +14422,9 @@ class Station:
             return
         except ValueError as err:
             _say("evidence close stop: no new ask: %s" % err)
+        else:
+            if not posted:
+                _say("evidence close stop: existing person hold is settled")
         state["stop_asked"] = True
 
     def _say_paused(self, state: Dict[str, Any], why: str) -> None:
@@ -14751,7 +14992,9 @@ class Station:
         if self._asked_already(repo, number, body) or not self._live_ask_room():
             return
         try:
-            brain.human(self.gh, repo, number, criteria_gate.ask(criteria))
+            if not brain.human(self.gh, repo, number, criteria_gate.ask(criteria),
+                               trusted=self.s.authors):
+                return
         except RateLimited:
             raise
         except (ValueError, GitHubError) as err:
@@ -14994,6 +15237,8 @@ class Station:
                     break
                 try:
                     found = self._paginate("/repos/%s/issues?labels=loom:ticket&state=open&per_page=100" % repo)
+                except RateLimited:
+                    raise
                 except GitHubError as err:
                     _say("could not read the tickets of %s: %s" % (repo, err))
                     continue
@@ -15701,6 +15946,8 @@ class Station:
         login = getattr(self.gh, "app_login", None)
         try:
             named = login() if callable(login) else None
+        except RateLimited:
+            raise
         except GitHubError:
             named = None
         if isinstance(named, str) and named:
@@ -16132,8 +16379,10 @@ class Station:
         for problem in problems:
             _say("ignoring a LOOM_HEALTH_URLS entry: %s" % problem)
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now))
-        health.Intake(self.gh, state, self.now, stamp, _say).run(sources)
-        _write_json(path, state)
+        try:
+            health.Intake(self.gh, state, self.now, stamp, _say).run(sources)
+        finally:
+            _write_json(path, state)
 
     # -- close audit -------------------------------------------------------
     def audit_closes(self) -> None:
@@ -18057,7 +18306,7 @@ class Station:
         say so or a journal on any goal is at most BRAIN_STALE old. Each
         holder in LOOM_BRAIN_BACKUP_HOLDERS is also judged on its own
         (watch_brain_holders)."""
-        if not self.s.webhook_ssm:
+        if not self.s.webhook_ssm or self.s.brain_stopped:
             return
         self.watch_brain_holders()
         brain = self._brain()
@@ -18323,6 +18572,13 @@ class Station:
         ledger moves, so the message is tried again next pass; the
         acknowledgements are best effort once the note is posted."""
         chan = self.s.channel_id
+        if self.s.brain_stopped:
+            self._bot(token, "POST", "/channels/%s/messages" % chan, {
+                "content": PAUSED_TEXT,
+                "message_reference": {"message_id": msg_id, "fail_if_not_exists": False},
+                "allowed_mentions": {"parse": []}})
+            _say("operator message %s answered paused; the brain is stopped" % msg_id)
+            return
         goal = self._goal_for(text)
         if goal is None:
             self._bot(token, "POST", "/channels/%s/messages" % chan, {
@@ -18780,6 +19036,8 @@ class Station:
         repos = [r for r in self.s.repos if tickets.REPO_RE.fullmatch(r)]
         try:
             failed = audit.held(self.gh, self._verify_repos(), self.s.authors, self.now)
+        except RateLimited:
+            raise
         except GitHubError as err:
             _say("scorecard: the failed proof audits could not be read: %s" % err)
             failed = {}
@@ -19648,9 +19906,12 @@ class Station:
         else:
             # Create new ask
             try:
-                brain_human(self.gh, repo, number, ask_body)
+                posted = brain_human(self.gh, repo, number, ask_body, trusted=self.s.authors)
                 _write_json(ask_state_path, {"number": number, "repo": repo, "at": self.now})
-                _say("disk guard: opened needs:human ask on %s#%d" % (repo, number))
+                if posted:
+                    _say("disk guard: opened needs:human ask on %s#%d" % (repo, number))
+                else:
+                    _say("disk guard: existing person hold is settled on %s#%d" % (repo, number))
             except ValueError as err:
                 if "already needs:human" in str(err):
                     # Ask already exists, record it and edit
@@ -19673,6 +19934,8 @@ class Station:
                 self.gh.rest("DELETE", "/repos/%s/issues/%d/labels/needs:human" % (repo, number))
                 _write_json(ask_state_path, {})
                 _say("disk guard: closed needs:human ask on %s#%d" % (repo, number))
+            except RateLimited:
+                raise
             except (GitHubError, OSError) as err:
                 _say("disk guard: failed to close ask: %s" % err)
 
@@ -20531,7 +20794,7 @@ class Station:
             except (GitHubError, OSError) as err:
                 _say("watch_logs failed: %s" % err)
             self._refresh_shipped_priority_stamp()
-        except GitHubOutage:
+        except RateLimited:
             paused = True
             raise
         finally:
@@ -20608,13 +20871,17 @@ class Station:
                 local()
             except OSError as err:
                 _say("%s failed: %s" % (local.__name__, err))
-        if ask_about_disk:
-            try:
-                self._check_disk_guard_ask()
-            except (GitHubError, OSError) as err:
-                _say("disk guard ask failed: %s" % err)
-        # Lane meters and heartbeats can advance during a long pass.
-        self._tend_usage(now=time.time())
+        try:
+            if ask_about_disk:
+                try:
+                    self._check_disk_guard_ask()
+                except RateLimited:
+                    raise
+                except (GitHubError, OSError) as err:
+                    _say("disk guard ask failed: %s" % err)
+        finally:
+            # Lane meters and heartbeats can advance during a long pass.
+            self._tend_usage(now=time.time())
 
     def _tend_usage(self, *, now: Optional[float] = None) -> None:
         now = self.now if now is None else now
@@ -20870,7 +21137,7 @@ def _locked_pass(settings: Settings, state: str, gh: Optional[GitHub],
         from .github import app_auth_from_env
         gh = GitHub(app_auth_from_env())
         gh.status_in_body = True
-        getattr(gh, "provenance", {}).setdefault("lane", "station")
+        station_provenance(getattr(gh, "provenance", {}), time.time())
         # The operator budget is read only with an operator credential the
         # environment names. An App-only station has none, and each read
         # failed and logged a line every retry (loom#3304).
@@ -20917,7 +21184,10 @@ def _locked_pass(settings: Settings, state: str, gh: Optional[GitHub],
         paused = True
         outcome["github_outage"] = True
         _say("GitHub outage: %s; the pass paused, nothing parked or failed" % err)
-    except (RateLimited, TargetReached) as err:
+    except RateLimited as err:
+        paused = True
+        _say("%s; the pass stopped there" % err)
+    except TargetReached as err:
         _say("%s; the pass stopped there" % err)
     except (StateError, station_lease.LeaseLost) as err:
         _say("stopping: %s" % err)
@@ -20928,10 +21198,12 @@ def _locked_pass(settings: Settings, state: str, gh: Optional[GitHub],
                 st.end_pass()
             finally:
                 # Renew after a slow pass even when local cleanup fails.
-                # An outage ends GitHub work for this pass.
+                # An outage or rate limit ends GitHub work for this pass.
                 if beat is not None and not paused:
                     try:
                         beat.renew()
                     except GitHubOutage as err:
                         _say("GitHub outage: %s; could not renew the station beat" % err)
+                    except RateLimited as err:
+                        _say("GitHub rate limited: %s; could not renew the station beat" % err)
     return 0

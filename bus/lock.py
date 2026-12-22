@@ -442,18 +442,24 @@ def release(gh: GitHub, repo: str, holder: str,
     _check_holder(holder)
 
     def build() -> Tuple[Optional[str], Optional[str], bool]:
-        current = _read_lock(gh, repo)
-        if (current is None or current[0] != holder or current[1] is None
-                or current[1] <= datetime.now(timezone.utc)):
-            return None, None, False
-        # Keep the lock ref as the durable last-tick record. Expire it now so the
-        # next holder can replace it immediately through attempt's stale-lock path.
         sha = _head(gh, repo)
         if sha is None:
             return None, None, False
-        previous = gh.rest("GET", "/repos/%s/git/commits/%s" % (repo, sha)).data
-        message = re.sub(r"expires=\S+", "expires=" + datetime.now(timezone.utc).strftime(TIME_FORMAT),
-                         previous.get("message", ""))
+        commit_resp = gh.rest("GET", "/repos/%s/git/commits/%s" % (repo, sha), ok=(404,))
+        if commit_resp.status == 404:
+            return None, None, False
+        previous = commit_resp.data
+        raw = str(previous.get("message") or "")
+        current = _holder_from(raw)
+        now = datetime.now(timezone.utc)
+        if current.name != holder or current.expires is None or current.expires <= now:
+            return None, None, False
+        # Keep the lock ref as the durable last-tick record. Expire it now so the
+        # next holder can replace it immediately through attempt's stale-lock path.
+        first, sep, rest = raw.partition("\n")
+        first = re.sub(r"(^|\s)expires=\S+", r"\1expires=" + now.strftime(TIME_FORMAT),
+                       first, count=1)
+        message = first + sep + rest
         commit = gh.rest("POST", "/repos/%s/git/commits" % repo, {
             "message": message, "tree": previous["tree"]["sha"], "parents": [sha]})
         return sha, commit.data["sha"], True

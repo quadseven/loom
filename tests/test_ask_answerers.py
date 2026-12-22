@@ -398,6 +398,18 @@ class Powers(unittest.TestCase):
             self.assertTrue(decision_claim.person_comment(said(DATED, by=PERSON)))
 
 
+def _segment(lines, node):
+    start = node.lineno - 1
+    end = node.end_lineno - 1
+    if start == end:
+        return lines[start][node.col_offset:node.end_col_offset]
+    return "".join([
+        lines[start][node.col_offset:],
+        *lines[start + 1:end],
+        lines[end][:node.end_col_offset],
+    ])
+
+
 class Reach(unittest.TestCase):
     """The setting has one reader and three users, so no later reader of
     `trusted` or of the environment can take it up by accident."""
@@ -421,9 +433,10 @@ class Reach(unittest.TestCase):
 
     def test_the_station_passes_them_only_to_the_ask_judges(self):
         text = (ROOT / "bus" / "station.py").read_text()
+        lines = text.splitlines(keepends=True)
         users = {node.name for node in ast.walk(ast.parse(text))
                  if isinstance(node, ast.FunctionDef)
-                 and "answerers" in ast.get_source_segment(text, node)}
+                 and "answerers" in _segment(lines, node)}
         self.assertEqual({"__init__", "from_env", "_ask_inputs", "_clean_labels_repo"}, users)
 
     def test_decision_claim_and_the_dashboard_never_name_it(self):

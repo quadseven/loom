@@ -280,3 +280,21 @@ class NoAutomaticReviewDecision(unittest.TestCase):
             with self.subTest(choice=choice), self.assertRaises(ValueError):
                 answer.decision_default(operator_hold.ask(18, ['review']) +
                                         '\nReversible: yes\nDefault: ' + choice)
+
+
+class ReviewQueueUnavailableSource(unittest.TestCase):
+    def test_review_queue_warns_when_backlog_source_is_unavailable(self):
+        from unittest import mock
+        from dashboard import server
+
+        class State:
+            repos = ["example-owner/sample"]
+            operator_items = []
+            stale = False
+
+            def response(self):
+                return {"tickets": {}, "operator_claims": {}}
+
+        with mock.patch.object(server, "_backlog_raw", return_value=None):
+            page_html = server._review_queue(State())
+        self.assertIn("Backlog source unavailable", page_html)

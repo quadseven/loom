@@ -310,13 +310,69 @@ def branch_of_ref(ref: str):
     return ref
 
 
-def _run_git(globals_: list, *args):
+URL_REWRITE_KEY = re.compile(r"^url\.(.+)\.(push)?insteadof$", re.IGNORECASE)
+
+
+def _run_git_proc(globals_: list, *args):
     git = os.environ.get("CLAIM_GUARD_GIT") or "git"
     try:
-        r = subprocess.run([git, *globals_, *args], capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+        return subprocess.run([git, *globals_, *args], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise GuardError("git %s did not run: %s" % (" ".join(args[:2]), e)) from e
+
+
+def _run_git(globals_: list, *args):
+    r = _run_git_proc(globals_, *args)
     return r.stdout.strip() if r.returncode == 0 else None
+
+
+def _url_rewrite_rules(globals_: list):
+    """(push_instead_of, instead_of) as lists of (base, prefix) from effective git config."""
+    r = _run_git_proc(globals_, "config", "--get-regexp", "-z", r"^url\..*\.(push)?insteadOf$")
+    if r.returncode == 1 and not r.stderr.strip():
+        return [], []
+    if r.returncode != 0:
+        detail = (r.stderr or r.stdout).strip()[:300] or ("exit %d" % r.returncode)
+        raise GuardError("git config url rewrites failed: %s" % detail)
+    push_rules, instead_rules = [], []
+    for entry in r.stdout.split("\0"):
+        if not entry:
+            continue
+        key, sep, prefix = entry.partition("\n")
+        m = URL_REWRITE_KEY.fullmatch(key) if sep else None
+        if not m:
+            raise GuardError("could not parse git url rewrite %r" % key)
+        (push_rules if m.group(2) else instead_rules).append((m.group(1), prefix))
+    return push_rules, instead_rules
+
+
+def _apply_rewrite(url: str, rules: list):
+    """Rewrite URL with the longest matching prefix in RULES, or None if none match."""
+    best = None
+    best_len = -1
+    for base, prefix in rules:
+        if url.startswith(prefix) and len(prefix) > best_len:
+            best = base + url[len(prefix):]
+            best_len = len(prefix)
+    return best
+
+
+def _resolve_push_urls(globals_: list, remote: str) -> list:
+    """Effective push URL(s) for REMOTE, applying url.<base>.pushInsteadOf / insteadOf."""
+    if "/" in remote or ":" in remote:
+        push_rules, instead_rules = _url_rewrite_rules(globals_)
+        rewritten = _apply_rewrite(remote, push_rules)
+        if rewritten is None:
+            rewritten = _apply_rewrite(remote, instead_rules)
+        return [rewritten if rewritten is not None else remote]
+    r = _run_git_proc(globals_, "remote", "get-url", "--push", "--all", remote)
+    if r.returncode != 0:
+        detail = (r.stderr or r.stdout).strip()[:300] or ("exit %d" % r.returncode)
+        raise GuardError("git remote get-url --push %s failed: %s" % (remote, detail))
+    urls = [line.strip() for line in r.stdout.splitlines() if line.strip()]
+    if not urls:
+        raise GuardError("git remote get-url --push %s returned no URL" % remote)
+    return urls
 
 
 def _verdict(results) -> int:
@@ -426,12 +482,24 @@ def run_git(argv: list, identity: str) -> int:
         print("claim guard: git push %s refused: name the branches to push, so each one's "
               "claim can be checked." % push["all"], file=sys.stderr)
         return 1
-    remote, branches = _push_targets(globals_, push)
-    url = remote if ("/" in remote or ":" in remote) else _run_git(globals_, "remote", "get-url", "--push", remote)
-    repo = repo_of_url(url or "")
-    if not repo:
+    remote = None
+    try:
+        remote, branches = _push_targets(globals_, push)
+        urls = _resolve_push_urls(globals_, remote)
+    except GuardError as e:
+        what = ("the push URL for %r" % remote) if remote is not None else "the push target"
+        print("claim guard: git push refused: %s could not be resolved (%s). "
+              "The guard fails closed." % (what, e), file=sys.stderr)
+        return 1
+    repos = []
+    for url in urls:
+        repo = repo_of_url(url)
+        if repo and repo not in repos:
+            repos.append(repo)
+    if not repos:
         return 0
-    return _verdict([check(repo, identity, "push to %s" % b, branch=b) for b in branches])
+    return _verdict([check(repo, identity, "push to %s" % b, branch=b)
+                     for repo in repos for b in branches])
 
 
 def _push_targets(globals_: list, push: dict):

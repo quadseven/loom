@@ -221,7 +221,7 @@ Required structure and the acceptance criteria a ticket of the kind states:
 | Research brief | Summary (150 words at most); Question and scope; Findings; Estimates and assumptions; Confidence; Not verified; Sources; Next questions | 3 or more sources, at least 1 primary; every findings paragraph tagged; every number tagged; confidence stated with a reason; Not verified is non-empty; the file is at the ticket's path |
 | Competitor or brand study | Summary; Subject and why it matters; Offer, positioning and pricing (each observation with page and date read); Channels and messaging (quotes of 25 words or fewer); Strengths and gaps against us; Confidence; Not verified; Sources | every price has currency, date read and URL; every quote is verbatim and in the fetched page; no claim about a person's private life; at least 3 distinct pages read |
 | Decision memo | Decision needed; Options (2 to 4); Criteria; Evidence per option; Recommendation with confidence; Risks; Disagreements; Not verified; Sources; Owner decision (left empty) | each option cites evidence; a Disagreements table exists and every critique id is answered; `status` is `proposed`; Owner decision is empty |
-| Outreach draft | Why this recipient (cited); Message (the exact text in one fenced block); What we ask for; Facts used in the message (each cited); Notes for the sender (consent, local rules); Follow-up plan; Not verified | recipient and purpose in front matter; `approval` empty; every factual statement in the message is in Facts used and cited; no placeholder in the text; no attachment unless the path exists |
+| Outreach draft | Why this recipient (cited); Message (the exact text in one fenced block); What we ask for; Facts used in the message (each cited); Notes for the sender (consent, local rules); Follow-up plan; Sources; Not verified | recipient and purpose in front matter; `approval` empty; every factual statement in the message is in Facts used and cited; no placeholder in the text; no attachment unless the path exists |
 | Plan (marketing or other) | Goal and metric; Audience; Channels and tactics; Budget (estimates tagged); Timeline; Risks; Assumptions to test; What we will not do; Sources; Not verified | a metric with a target and a date; every budget line tagged `(estimate)` or cited; assumptions listed with how to test each |
 
 Sizing guide for tickets, so a lane finishes within its budget: XS is a single
@@ -282,8 +282,12 @@ Time and the base check. Freshness rules (a source older than a year, a fact
 past its `expires` date, a link that no longer loads) are warnings in the
 check, never failures: a red base check files an incident and holds every
 ticket of the repo, and a document that went stale overnight must not do that.
-A weekly pass lists stale items in the digest; turning them into refresh
-tickets is phase 2 (section 18).
+The weekly refresh pass (#3078) re-reads each cited source on Mondays,
+compares the page hash with the one its previous pass recorded, and opens at
+most three refresh tickets a week under the repo's current epic for the
+sources that no longer load or changed and the facts past their `expires`
+date; the digest lists the rest. It lives in `bus/station.py` and
+`bus/source_refresh.py`.
 
 What replaces "failing test first". A new document has no failing test; its
 evidence is the Sources table and the check output in the pull request body. A
@@ -517,9 +521,10 @@ the cost of a station-side stand-in for `Grug - Chief`.
 - **A weekly digest issue.** One issue labelled `loom:business-digest`, edited
   in place each Monday (#3073): documents merged with kind and confidence; pull
   requests and outreach drafts waiting for the owner; open disagreements; claims
-  the fact check failed; sources that no longer load; spend against the weekly
-  cap; the next questions. A copy goes to `digests/`. The owner's login is
-  allowed in mentions for that issue only.
+  the fact check failed; sources that no longer load; the stale sources and
+  expired facts the weekly refresh pass left past its three-ticket cap (#3078);
+  spend against the weekly cap; the next questions. A copy goes to `digests/`.
+  The owner's login is allowed in mentions for that issue only.
 - **Steering verbs.** Relabel or reorder tickets; comment `Priority:` changes;
   close an epic as not planned; write `Operator answer` lines on asks; add a
   line to `facts.md`; edit `AGENTS.md` to change house rules.
@@ -547,7 +552,7 @@ reset by the pilot.
 - **Web:** the broker's limits in section 9; one search provider key, held by
   the operator, with its own daily cap.
 - **Cadence:** the brain's normal tick; the digest weekly; the source recheck
-  weekly in phase 2.
+  weekly (#3078).
 
 ## 16. Enrolling a private business repo owned by another account
 
@@ -712,7 +717,7 @@ step with its own design review (#3079). Both wait for the pilot (`Not before`
 | Page text steers the agent | Broker returns data only; no send capability exists; check flags agent-addressed text |
 | An outreach draft is sent without the owner | No send credential, `outbox/` never merged by the factory, approval is a person's field |
 | The owner is flooded | Open PR cap 4, weekly spend cap, one digest, held classes limited to outbox, regulatory and kit |
-| Stale facts turn the base red and stop all work | Freshness rules are warnings; a weekly pass lists them |
+| Stale facts turn the base red and stop all work | Freshness rules are warnings; the weekly pass tickets them, at most three a week, and the digest lists the rest |
 | A document is quietly rewritten | Append-only rule and the rewrite hold |
 | The operator can read the owner's data | Disclosed and agreed in writing, or the owner runs their own station |
 | Costs run away | Per run, per ticket and per week caps; the station stops dispatch at the cap |

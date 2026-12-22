@@ -641,6 +641,52 @@ class ZeroDoneDemotion(unittest.TestCase):
         self.assertEqual((total, done, limit), (2, 1, 1))
 
 
+class BriefModelIdentity(unittest.TestCase):
+    def test_scan_records_the_brief_header_model_and_nothing_from_the_body(self):
+        with tempfile.TemporaryDirectory() as home:
+            root = Path(home)
+            done = root / "briefs" / "spark" / "done"
+            failed = root / "briefs" / "spark" / "failed"
+            logs = root / "logs" / "spark"
+            for path in (done, failed, logs):
+                path.mkdir(parents=True)
+            briefs = {
+                failed / "t7.md": ("# Brief: t7\n\nLane: spark\nModel: some-model\n\n"
+                                   "# T7: A ticket\n\nModel: decoy-model\n"),
+                done / "t8.md": ("# Brief: t8\n\nLane: spark\nModel: done-model\n\n"
+                                 "# T8: Another ticket\n"),
+                failed / "t9.md": ("# Brief: t9\n\nLane: spark\n\n"
+                                   "# T9: An unpinned ticket\n\nModel: decoy-model\n"),
+                failed / "t10.md": ("# Brief: t10\n\nLane: spark\nModel: ignored-model\n\n"
+                                    "# T10: A ticket whose lane picks its own model\n"),
+            }
+            for path, text in briefs.items():
+                path.write_text(text)
+                os.utime(path, (NOW, NOW))
+            for name in ("t7", "t9"):
+                (logs / (name + ".log")).write_text(
+                    "[%s] %s failed: [work] validation failed: syntax error\n"
+                    % (iso(NOW), name))
+            (logs / "t10.log").write_text(
+                "[%s] t10 ignores the brief's Model: ignored-model: "
+                "lane spark picks free models first\n"
+                "[%s] t10 failed: [work] validation failed: syntax error\n"
+                % (iso(NOW), iso(NOW)))
+            sc = card()
+            sc.scan_briefs(home)
+
+            self.assertEqual(sc.data["briefs"]["spark/t7"]["outcome"], "model_error")
+            self.assertEqual(sc.data["briefs"]["spark/t7"]["model"], "some-model")
+            self.assertEqual(sc.data["briefs"]["spark/t8"]["model"], "done-model")
+            self.assertEqual(sc.data["briefs"]["spark/t9"]["model"], "")
+            self.assertEqual(sc.data["briefs"]["spark/t10"]["model"], "")
+
+            (logs / "t7.log").unlink()
+            quiet(sc.scan_briefs, home)
+            self.assertEqual(sc.data["briefs"]["spark/t7"]["outcome"], "model_error")
+            self.assertEqual(sc.data["briefs"]["spark/t7"]["model"], "some-model")
+
+
 class FailClosed(unittest.TestCase):
     def test_a_scorecard_file_that_cannot_be_read_demotes_every_lane(self):
         from bus import station

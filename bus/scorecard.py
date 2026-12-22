@@ -124,6 +124,11 @@ ROW_RE = re.compile(r"^\| (?!scorecard lane)([a-z0-9_.-]+) \| ([^|]*) \|((?: [0-
                     % len(COLUMNS))
 # The terminal line written by run_lane.sh and by the cluster report collector.
 LANE_FAILED_RE = re.compile(r"^\[[^\]]*\] (\S+) failed: (\[[A-Za-z-]+\] .*)$")
+# A brief's header pin, in the runner's model-id shape (bus/tickets.py
+# MODEL_RE), and the line where the ticket's own text begins: a Model: line
+# below it is ticket prose, never the pin.
+BRIEF_MODEL_RE = re.compile(r"^Model: ([A-Za-z0-9._:][A-Za-z0-9._:/@-]*)$")
+BRIEF_BODY_RE = re.compile(r"^# T[0-9]+:")
 
 
 def _model_bound(record: Mapping[str, Any]) -> bool:
@@ -269,9 +274,43 @@ def _scan_lane_dir(dir_path: str, since: float) -> List[Tuple[str, float]]:
     return out
 
 
+def _brief_model(brief_file: str, log_file: str, ticket: str) -> str:
+    """The model a finished brief's header pins, or "" when it pins none.
+
+    Only the header block counts, before the ticket's own text. A pin the
+    runner log says it ignored or refused (a lane that picks its own model,
+    or runs one family only) did not run the brief, so it records "" too
+    rather than charging the outcome to a model that never saw it. A brief
+    or log that cannot be read names no model beyond the pin itself."""
+    model = ""
+    try:
+        with open(brief_file, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.rstrip("\r\n")
+                if BRIEF_BODY_RE.match(line):
+                    break
+                match = BRIEF_MODEL_RE.match(line)
+                if match is not None:
+                    model = match[1]
+                    break
+    except OSError:
+        return ""
+    if not model:
+        return ""
+    dropped = ("] %s ignores the brief's Model: %s:" % (ticket, model),
+               "] %s REFUSED the brief's Model: %s:" % (ticket, model))
+    try:
+        with open(log_file, "r", encoding="utf-8", errors="replace") as fh:
+            if any(mark in line for line in fh for mark in dropped):
+                return ""
+    except OSError:
+        pass  # A pruned log says nothing against the pin.
+    return model
+
+
 def _scan_lane_briefs(briefs_dir: str, logs_dir: str, lane: str,
-                      since: float) -> List[Tuple[str, str, bool, float]]:
-    """Each (ticket, outcome, limit, mtime) for a lane's finished briefs."""
+                      since: float) -> List[Tuple[str, str, bool, float, str]]:
+    """Each (ticket, outcome, limit, mtime, model) for a lane's finished briefs."""
     lane_path = os.path.join(briefs_dir, lane)
     if not os.path.isdir(lane_path):
         return []
@@ -280,7 +319,9 @@ def _scan_lane_briefs(briefs_dir: str, logs_dir: str, lane: str,
         for ticket, mtime in _scan_lane_dir(os.path.join(lane_path, kind), since):
             log_file = os.path.join(logs_dir, lane, ticket + ".log")
             outcome, limit = ("done", False) if kind == "done" else _brief_failure(log_file, ticket)
-            out.append((ticket, outcome, limit, mtime))
+            model = _brief_model(os.path.join(lane_path, kind, ticket + ".md"),
+                                 log_file, ticket)
+            out.append((ticket, outcome, limit, mtime, model))
     return out
 
 
@@ -654,8 +695,10 @@ class Scorecard:
                          if _model_bound(r)})
 
     def record_brief(self, lane: str, ticket: str, done: bool, limit: bool = False,
-                     at: Optional[float] = None, *, outcome: Optional[str] = None) -> None:
-        """Record a finished brief outcome for a lane."""
+                     at: Optional[float] = None, *, outcome: Optional[str] = None,
+                     model: str = "") -> None:
+        """Record a finished brief outcome for a lane, with the model its
+        header pinned ("" when none is known; older records lack the key)."""
         at = self.now if at is None else at
         briefs = self.data["briefs"]
         key = "%s/%s" % (lane, ticket)
@@ -668,6 +711,7 @@ class Scorecard:
         briefs[key] = {
             "lane": lane, "ticket": ticket, "done": bool(done),
             "limit": bool(limit), "at": float(at), "outcome": outcome,
+            "model": model,
         }
 
     def scan_briefs(self, home_dir: Optional[str] = None) -> None:
@@ -684,9 +728,10 @@ class Scorecard:
         except OSError:
             return
         for lane in lanes:
-            for ticket, outcome, limit, mtime in _scan_lane_briefs(briefs_dir, logs_dir, lane, since):
+            for ticket, outcome, limit, mtime, model in _scan_lane_briefs(
+                    briefs_dir, logs_dir, lane, since):
                 self.record_brief(lane, ticket, done=outcome == "done", limit=limit,
-                                  at=mtime, outcome=outcome)
+                                  at=mtime, outcome=outcome, model=model)
 
     def brief_counts(self, lane: str) -> Tuple[int, int, int]:
         """(done plus model failures, done, limits) since the window and last clear."""

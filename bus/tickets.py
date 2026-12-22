@@ -986,6 +986,106 @@ def needs_buildable_deliverable(body: str) -> bool:
             _GENERIC_PROOF_RE.fullmatch(" ".join(remaining[0].split())))))
 
 
+_OMITTED_BRIEF_HEADERS = ("Not before", "After", "Priority", "Foundational", "Claim")
+
+
+def _fix_header_lines(fix: Fix, operator_review: bool) -> List[str]:
+    """Header lines carried by a fix brief: Fix-PR, optional Operator-Review, and findings."""
+    lines = ["Fix-PR: %d" % fix.pr]
+    if operator_review:
+        lines.append("Operator-Review: yes")
+    for f in fix.findings_list:
+        # Flatten review text so it cannot introduce a brief header or section.
+        # The Finding-<id> prefix also prevents a field() match in the runner.
+        summary = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", f.text).split())[:200]
+        lines.append("Finding-%s: %s" % (f.id, summary))
+    return lines
+
+
+def _brief_header_lines(repo: str, number: int, title: str, lane: str, attempt: int,
+                        headers: Dict[str, str], *, fix: Optional[Fix],
+                        demoted_models: str, claim: str, operator_review: bool) -> List[str]:
+    """The brief's leading header block and ticket title heading."""
+    out: List[str] = [
+        "# Brief: %s" % ticket_name(repo, number, attempt),
+        "",
+        "Repo: %s" % repo,
+        "Branch: %s" % (fix.branch if fix else branch_for(number, title, attempt)),
+        "Lane: %s" % lane,
+        "Issue: %s#%d" % (repo, number),
+    ]
+    if fix:
+        out.extend(_fix_header_lines(fix, operator_review))
+    if demoted_models:
+        out.append("Demoted-Models: %s" % demoted_models)
+    if claim:
+        # The runner's claim identity (lanes/github_auth.sh github_auth_claim):
+        # its push and gh writes are refused on a pull request another agent claimed.
+        out.append("Claim: %s" % claim)
+    out += ["%s: %s" % (k, v) for k, v in headers.items()
+            if k not in _OMITTED_BRIEF_HEADERS]
+    if "Model" not in headers and headers.get("Difficulty") == "hard":
+        # A hard ticket runs the lane's strongest model, not its default.
+        from .factory import HARD_MODELS  # factory imports this module
+        if lane in HARD_MODELS:
+            out.append("Model: %s" % HARD_MODELS[lane])
+    out += ["", "# T%d: %s" % (number, title), ""]
+    return out
+
+
+def _ci_checks_section(ci_checks: Optional[List[Tuple[str, str]]], has_contract: bool) -> str:
+    """The brief's Checks CI runs section when the repo has no validation contract."""
+    if has_contract or not ci_checks:
+        return ""
+    lines = ["## Checks CI runs\n\nRun these checks before opening the pull request:\n\n"]
+    lines.extend("- `%s` (from %s)\n" % (command, source) for source, command in ci_checks)
+    lines.append("\n")
+    return "".join(lines)
+
+
+def _buildable_and_proof_sections(headers: Dict[str, str], body: str,
+                                  fix: Optional[Fix]) -> str:
+    """The brief's Buildable deliverable and Proof checks sections for build runs."""
+    if fix is not None:
+        return ""
+    text = ""
+    buildable = headers.get("Deliverable") != "answer" and needs_buildable_deliverable(body)
+    if buildable:
+        text += "\n" + BUILDABLE_DELIVERABLE
+    checks = proof_checks(body)
+    if checks:
+        text += "\n## Proof checks\n\n" + PROOF_CHECKS_NOTE
+        if buildable:
+            text += ' Leave live criteria unticked and write "not built: checked after merge" for each.'
+        text += "\n\n"
+        text += "".join("- %s - proved by %s.\n" % (criterion, check)
+                        for criterion, check in checks)
+    return text
+
+
+def _defaults_section(defaults: Sequence[str]) -> str:
+    """The brief's Automated decision default section."""
+    if not defaults:
+        return ""
+    header = ("\n## Automated decision default\n\nThis reversible choice followed the declared "
+              "timeout policy, not human approval. It cannot authorize merges, access or other "
+              "operator-only actions. A later operator answer supersedes it.\n")
+    quoted = "".join("> %s\n" % _CONTROL_RE.sub(" ", str(note)).replace("\n", " ")[:NOTE_CHARS]
+                     for note in defaults)
+    return header + quoted
+
+
+def _fix_section(fix: Optional[Fix]) -> str:
+    """The brief's Fix section for review-finding follow-up rounds."""
+    if not fix:
+        return ""
+    return ("\n## Fix\n\nThis ticket already has pull request #%d on branch %s. "
+            "Fix what is listed below on that branch: change only what the findings "
+            "need and keep the rest of the work.\n\n%s\n\n"
+            "%s\n\n%s\n"
+            % (fix.pr, fix.branch, ANSWER_NOTE, REPLIES_NOTE, fix.findings))
+
+
 def render_brief(repo: str, issue: Dict[str, Any], lane: str, attempt: int = 1,
                   fix: Optional[Fix] = None,
                   ci_checks: Optional[List[Tuple[str, str]]] = None,
@@ -996,74 +1096,23 @@ def render_brief(repo: str, issue: Dict[str, Any], lane: str, attempt: int = 1,
     number = int(issue["number"])
     title = " ".join(str(issue.get("title") or "").split())
     headers, body = parse(issue.get("body"))
-    out: List[str] = [
-        "# Brief: %s" % ticket_name(repo, number, attempt),
-        "",
-        "Repo: %s" % repo,
-        "Branch: %s" % (fix.branch if fix else branch_for(number, title, attempt)),
-        "Lane: %s" % lane,
-        "Issue: %s#%d" % (repo, number),
-    ]
-    if fix:
-        out.append("Fix-PR: %d" % fix.pr)
-        if operator_review:
-            out.append("Operator-Review: yes")
-        for f in fix.findings_list:
-            # Flatten review text so it cannot introduce a brief header or section.
-            # The Finding-<id> prefix also prevents a field() match in the runner.
-            summary = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", f.text).split())[:200]
-            out.append("Finding-%s: %s" % (f.id, summary))
-    if demoted_models:
-        out.append("Demoted-Models: %s" % demoted_models)
-    if claim:
-        # The runner's claim identity (lanes/github_auth.sh github_auth_claim):
-        # its push and gh writes are refused on a pull request another agent claimed.
-        out.append("Claim: %s" % claim)
-    out += ["%s: %s" % (k, v) for k, v in headers.items()
-            if k not in ("Not before", "After", "Priority", "Foundational", "Claim")]
-    if "Model" not in headers and headers.get("Difficulty") == "hard":
-        # A hard ticket runs the lane's strongest model, not its default.
-        from .factory import HARD_MODELS  # factory imports this module
-        if lane in HARD_MODELS:
-            out.append("Model: %s" % HARD_MODELS[lane])
-    out += ["", "# T%d: %s" % (number, title), ""]
+    out = _brief_header_lines(
+        repo, number, title, lane, attempt, headers,
+        fix=fix, demoted_models=demoted_models, claim=claim,
+        operator_review=operator_review,
+    )
     text = "\n".join(out) + "\n" + this_run(issue, lane, claim)
-    if not has_contract and ci_checks:
-        text += "## Checks CI runs\n\nRun these checks before opening the pull request:\n\n"
-        for source, command in ci_checks:
-            text += "- `%s` (from %s)\n" % (command, source)
-        text += "\n"
+    text += _ci_checks_section(ci_checks, has_contract)
     if body:
         text += body + "\n"
-    if fix is None:
-        buildable = headers.get("Deliverable") != "answer" and needs_buildable_deliverable(body)
-        if buildable:
-            text += "\n" + BUILDABLE_DELIVERABLE
-        checks = proof_checks(body)
-        if checks:
-            text += "\n## Proof checks\n\n" + PROOF_CHECKS_NOTE
-            if buildable:
-                text += ' Leave live criteria unticked and write "not built: checked after merge" for each.'
-            text += "\n\n"
-            text += "".join("- %s - proved by %s.\n" % (criterion, check)
-                            for criterion, check in checks)
+    text += _buildable_and_proof_sections(headers, body, fix)
     if reads_stored_rows(body):
         text += "\n" + FIXTURE_NOTE + "\n"
     text += _context_text(notes, linked)
-    if defaults:
-        text += ("\n## Automated decision default\n\nThis reversible choice followed the declared "
-                 "timeout policy, not human approval. It cannot authorize merges, access or other "
-                 "operator-only actions. A later operator answer supersedes it.\n")
-        text += "".join("> %s\n" % _CONTROL_RE.sub(" ", str(note)).replace("\n", " ")[:NOTE_CHARS]
-                        for note in defaults)
+    text += _defaults_section(defaults)
     if resume:
         text += _earlier_attempt(resume if isinstance(resume, KeptBranch) else KeptBranch(resume))
-    if fix:
-        text += ("\n## Fix\n\nThis ticket already has pull request #%d on branch %s. "
-                 "Fix what is listed below on that branch: change only what the findings "
-                 "need and keep the rest of the work.\n\n%s\n\n"
-                 "%s\n\n%s\n"
-                 % (fix.pr, fix.branch, ANSWER_NOTE, REPLIES_NOTE, fix.findings))
+    text += _fix_section(fix)
     return text
 
 

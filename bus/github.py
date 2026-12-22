@@ -33,12 +33,12 @@ import time
 import urllib.error
 import urllib.request
 import zlib
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
-from . import fixrounds, notify, proof, provenance, shadow, status, text as _text
+from . import fixrounds, notify, proof, provenance, shadow, status, text
 from .github_lite import GitHubError, rest_login  # noqa: F401 - re-exported: callers import them from here
 
 DEFAULT_API = "https://api.github.com"
@@ -60,10 +60,29 @@ APP_KEY_FILE = "LOOM_GITHUB_APP_KEY_FILE"
 Transport = Callable[[str, str, Dict[str, str], Optional[bytes]],
                      Tuple[int, Dict[str, str], bytes]]
 
+# Valid owner or repository name segment in a GitHub API path (no slashes,
+# whitespace, percent-escapes, or dot traversal).
+_REPO_SEGMENT = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _validate_repo(repo: str) -> str:
+    """Validate a GitHub 'owner/name' repository identifier, rejecting dot
+    segments, path traversal, extra slashes, or disallowed characters."""
+    if not isinstance(repo, str):
+        raise ValueError("invalid repo: %r" % (repo,))
+    parts = repo.split("/")
+    if len(parts) != 2:
+        raise ValueError("invalid repo (expected owner/name): %r" % (repo,))
+    for seg in parts:
+        if not _REPO_SEGMENT.fullmatch(seg) or seg in (".", "..") or ".." in seg:
+            raise ValueError("invalid repo: %r" % (repo,))
+    return repo
+
+
 # A PATCH to one of these that sets state=closed is an issue close; every
 # programmatic close in the factory funnels through GitHub.rest, so this is
 # the choke point the close-completeness gate watches.
-_ISSUE_PATH = re.compile(r"^/repos/[^/]+/[^/]+/issues/[0-9]+$")
+_ISSUE_PATH = re.compile(r"^/repos/([^/]+/[^/]+)/issues/([0-9]+)$")
 # The repo and issue number of an issue-comment list path.
 _COMMENTS_OF = re.compile(r"/repos/([^/]+/[^/]+)/issues/([0-9]+)/comments(?:\?|$)")
 # A POST that makes a new comment, which GitHub emails: on an issue or pull
@@ -105,7 +124,7 @@ class ShadowHeld(GitHubError, ValueError):
 def public_deny_terms() -> List[str]:
     """The shared leak-scan deny-list every public write is checked against:
     the bus write guard (loom#3843) and the gh-path text check
-    (bus/check_text.py, loom#3845) both read it here, so the two cannot
+    (bus/checktext.py, loom#3845) both read it here, so the two cannot
     drift. LOOM_LEAK_DENY_SSM names the parameter. An unreadable or empty
     list raises GitHubError, so a caller refuses the write rather than
     checking against nothing; the error never carries the list."""
@@ -113,7 +132,7 @@ def public_deny_terms() -> List[str]:
     region = os.environ.get("LOOM_AWS_REGION", "us-east-1").strip() or "us-east-1"
     try:
         raw = read_ssm(parameter, region)
-        terms = _text.parse_deny_terms(raw)
+        terms = text.parse_deny_terms(raw)
     except AwsCliUnavailable as err:
         raise GitHubError("refusing public write: %s" % err) from err
     except Exception as err:
@@ -779,10 +798,23 @@ class GitHub:
             if not path.startswith(self.api + "/"):
                 raise GitHubError("refusing to send the token outside %s: %s"
                                   % (self.api, path.split("?")[0]))
-            return path
-        if not path.startswith("/"):
-            raise GitHubError("API paths start with /: %s" % path)
-        return self.api + path
+            rel = path[len(self.api):]
+            url = path
+        else:
+            if not path.startswith("/"):
+                raise GitHubError("API paths start with /: %s" % path)
+            rel = path
+            url = self.api + path
+        raw_path = rel.split("?", 1)[0].split("#", 1)[0]
+        segments = raw_path.split("/")
+        if any(unquote(seg) in (".", "..") for seg in segments):
+            raise ValueError("path traversal segment in API path: %s" % raw_path)
+        if raw_path.startswith("/repos/"):
+            rest = segments[2:]
+            if len(rest) < 2:
+                raise ValueError("invalid /repos/ path (expected owner/name): %s" % raw_path)
+            _validate_repo("%s/%s" % (rest[0], rest[1]))
+        return url
 
     def rest(self, method: str, path: str, body: Any = None,
              etag: Optional[str] = None, ok: Tuple[int, ...] = (),
@@ -892,7 +924,7 @@ class GitHub:
         if repo not in self._repo_private_cache:
             try:
                 data = self.rest("GET", "/repos/%s" % repo, ok=(403, 404)).data
-            except GitHubOutage:
+            except RateLimited:
                 raise
             except GitHubError:
                 data = None
@@ -956,7 +988,7 @@ class GitHub:
             cleaned = {}
             for key, item in value.items():
                 if key == "body" and isinstance(item, str):
-                    cleaned[key] = _text.scrub_public_body(
+                    cleaned[key] = text.scrub_public_body(
                         item, target_repo, private_repos, deny_terms)
                 else:
                     cleaned[key] = self._scrub_public_payload(
@@ -982,12 +1014,12 @@ class GitHub:
             raise GitHubError("refusing push: could not determine target repository visibility")
         terms = self._deny_terms_for_public_post()
         for sha, message in commits:
-            hidden = {ref.group("repo") for ref in _text._PUBLIC_ISSUE_REF.finditer(message)
+            hidden = {ref.group("repo") for ref in text._PUBLIC_ISSUE_REF.finditer(message)
                       if ref.group("repo").lower() != repo.lower()
                       and self._repo_is_private_for_post(ref.group("repo")) is not False}
-            if _text.scrub_public_body(message, repo, hidden, []) != message:
+            if text.scrub_public_body(message, repo, hidden, []) != message:
                 rule = "private repo reference or private host"
-            elif _text.scrub_public_body(message, repo, [], terms) != message:
+            elif text.scrub_public_body(message, repo, [], terms) != message:
                 rule = "deny-listed identifier"
             else:
                 continue
@@ -1019,10 +1051,10 @@ class GitHub:
         deny_terms = self._deny_terms_for_public_post()
         tracker_terms = self._private_tracker_terms_for_public_post()
         self._refuse_tracker_references(
-            self._body_texts(body, ("body", "title")), deny_terms + tracker_terms)
-        private_repos = set()
+            self._body_texts(body, ("body", "title")), deny_terms)
+        private_repos = set(tracker_terms)
         for value in self._body_texts(body):
-            for ref in _text._PUBLIC_ISSUE_REF.finditer(value):
+            for ref in text._PUBLIC_ISSUE_REF.finditer(value):
                 repo = ref.group("repo")
                 if repo.lower() == target_repo.lower():
                     continue
@@ -1039,7 +1071,7 @@ class GitHub:
         history, so the only safe outcome is no write at all. The error
         names the rule only, never the matched text."""
         for value in texts:
-            if _text.has_tracker_reference(value, deny_terms):
+            if text.has_tracker_reference(value, deny_terms):
                 raise PrivateTrackerReference(
                     "refusing public write: private tracker reference in the text")
 
@@ -1063,7 +1095,7 @@ class GitHub:
             data = self.rest("POST", "/graphql",
                              {"query": lookup, "variables": {"id": thread_id}}).data
             repo = data["data"]["node"]["pullRequest"]["repository"]["nameWithOwner"]
-        except GitHubOutage:
+        except RateLimited:
             raise
         except (GitHubError, KeyError, TypeError) as err:
             raise GitHubError(
@@ -1078,7 +1110,7 @@ class GitHub:
             raise GitHubError("refusing review reply: could not determine target repository visibility")
 
         private_repos = set()
-        for ref in _text._PUBLIC_ISSUE_REF.finditer(body):
+        for ref in text._PUBLIC_ISSUE_REF.finditer(body):
             referenced = ref.group("repo")
             if referenced.lower() == repo.lower():
                 continue
@@ -1086,7 +1118,7 @@ class GitHub:
                 private_repos.add(referenced)
         deny_terms = self._deny_terms_for_public_post()
         self._refuse_tracker_references([body], deny_terms)
-        cleaned = _text.scrub_public_body(body, repo, private_repos, deny_terms)
+        cleaned = text.scrub_public_body(body, repo, private_repos, deny_terms)
         return dict(variables, body=cleaned)
 
     @staticmethod
@@ -1102,7 +1134,7 @@ class GitHub:
         found = body
         for holder in (body, body.get("variables")):
             if isinstance(holder, dict) and isinstance(holder.get("body"), str):
-                clean = _text.scrub_mentions(holder["body"])
+                clean = text.scrub_mentions(holder["body"])
                 if clean != holder["body"]:
                     if found is body:
                         found = copy.copy(body)
@@ -1128,6 +1160,8 @@ class GitHub:
             issue_path = "/repos/%s/issues/%s" % found.groups()
             issue = (read(issue_path) if read is not None
                      else self._rest("GET", issue_path)).data
+        except RateLimited:
+            raise
         except GitHubError as err:
             if err.status == 404:
                 return items  # the issue is gone or moved: no section to read
@@ -1148,12 +1182,32 @@ class GitHub:
                           "updated_at": at, status.EXPANDED: True, status.FROM_BODY: True})
         return status.resort(list(items) + extra)
 
+    def _migrate_body_events(self, repo: str, number: int, allowed: set,
+                             events: List[Tuple[str, str]]) -> None:
+        """Move live body status events to a status comment when a body PATCH
+        cannot fit them. Lets GitHubError and RateLimited propagate."""
+        _validate_repo(repo)
+        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+            raise ValueError("invalid issue number: %r" % (number,))
+        found = status.find(self, repo, number, allowed)
+        if found is None:
+            notify.post(self, repo, number, status.render(events), notify.STATUS)
+            return
+        ident, existing = found
+        merged = sorted(status.merge_events(events, existing),
+                        key=lambda e: e[0], reverse=True)
+        # self.rest() enforces TIMEOUT inside urllib_transport (no timeout kwarg).
+        self.rest("PATCH", "/repos/%s/issues/comments/%d" % (repo, ident),
+                  {"body": status.render(merged)})
+
     def _keep_status_section(self, method: str, path: str, body: Any) -> Any:
         """A PATCH that sets an issue's body keeps the status section the issue
         has now: the caller read the body some time ago, and the station may
         have added events since (loom#1341). The status writer's own PATCH
-        (status.OwnBody) is left as it is."""
-        if (method != "PATCH" or not _ISSUE_PATH.match(path) or not isinstance(body, dict)
+        (status.OwnBody) is left as it is. When the new body has no room for
+        the section, migrate the live events to a status comment instead."""
+        match = _ISSUE_PATH.match(path) if method == "PATCH" else None
+        if (not match or not isinstance(body, dict)
                 or isinstance(body, status.OwnBody) or "body" not in body):
             return body
         allowed = self._status_logins() if self.status_in_body else set()
@@ -1169,7 +1223,8 @@ class GitHub:
         try:
             kept = status.with_body_events(str(body.get("body") or ""), events)
         except ValueError:
-            return body
+            self._migrate_body_events(match.group(1), int(match.group(2)), allowed, events)
+            return dict(body, body=status.strip_body(body.get("body")))
         return dict(body, body=kept)
 
     def _rest(self, method: str, path: str, body: Any = None,
@@ -1227,6 +1282,8 @@ class GitHub:
             self.graphql("mutation($id: ID!) { updateSubscription(input: "
                          "{subscribableId: $id, state: UNSUBSCRIBED}) "
                          "{ subscribable { viewerSubscription } } }", {"id": node})
+        except RateLimited:
+            raise
         except (GitHubError, ValueError, TypeError, AttributeError) as err:
             self.unsubscribe_failures.append("%s: %s" % (path, err))
 
@@ -1275,6 +1332,8 @@ class GitHub:
             return found
         if shadow.evidence_close_passes(found):
             return found
+        if shadow.merge_passes(found):
+            return found
         held = shadow.held_after_read(found, self._shadow_item(found))
         if held is None:
             return found
@@ -1293,7 +1352,7 @@ class GitHub:
             return None
         try:
             return self._rest("GET", "/repos/%s/issues/%d" % (found.repo, found.number)).data
-        except GitHubOutage:
+        except RateLimited:
             raise
         except Exception:  # noqa: BLE001 - any failed read holds the action
             return None
@@ -1361,7 +1420,7 @@ class GitHub:
         if self.app is not None:
             try:
                 login = self.app_login()
-            except GitHubOutage:
+            except RateLimited:
                 raise
             except GitHubError:
                 login = None
@@ -1424,13 +1483,14 @@ class GitHub:
         try:
             status, raw_headers, raw = self._transport_with_retry(
                 method, url, headers, payload, track_rate=track_rate)
+        except RateLimited:
+            raise
         except GitHubError as err:
-            if (self.outage_aware and err.status == 0
-                    and not isinstance(err, (RateLimited, ShadowHeld))):
+            if self.outage_aware and err.status == 0 and not isinstance(err, ShadowHeld):
                 detail = "" if signed_log else ": %s" % err
                 raise GitHubOutage("%s %s: GitHub unreachable%s" % (method, path, detail),
                                    0, "", int(time.time())) from None
-            if signed_log and not isinstance(err, (RateLimited, ShadowHeld)):
+            if signed_log and not isinstance(err, ShadowHeld):
                 raise GitHubError("Actions log download failed", err.status) from None
             raise
         if track_rate:
@@ -1478,6 +1538,8 @@ class GitHub:
                     self.requests += 1
             try:
                 status, raw_headers, raw = self.transport(method, url, headers, payload)
+            except RateLimited:
+                raise
             except GitHubError as err:
                 if err.status != 0 or attempt == len(delays):
                     raise

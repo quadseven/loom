@@ -1,5 +1,9 @@
 # Loom overview
 
+Note: the launchd factory described in this overview was retired on 2026-12-04.
+Loom now runs on Rex (`station`, `brain`, `lane` -- see `GLOSSARY.md` and
+`README.md`).
+
 Moved from README.md on 2026-11-01 and not rechecked, apart from the Merge and
 Verify steps and the brain's cadence, which were corrected that day.
 
@@ -23,8 +27,9 @@ Verify steps and the brain's cadence, which were corrected that day.
    evidence, and lists its unproven live boxes in a Proof due issue. An
    unticked operator or decision box still keeps a ticket open.
 
-Labels on the ticket show where it is: `loom:queued`, `briefed`, `running`,
-`pr`, `merged`, `shipped`, `verified`.
+Labels on the ticket show where it is: `loom:triage`, `loom:queued`,
+`loom:briefed`, `loom:running`, `loom:pr`, `loom:failed`, `loom:merged`,
+`loom:shipped`, `loom:verified`.
 
 ## Terms
 

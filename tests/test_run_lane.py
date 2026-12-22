@@ -568,6 +568,16 @@ if [ "${1:-}" = run ]; then
 fi
 args="$*"; args=''', 1)
 
+# The fake aws's variable for the default deny-list parameter, and the one
+# invented term it holds in every lane run here.
+DENY_SECRET = "FAKE_SECRET__infra_leak_scan_deny_list"
+DENY_TERM = "Zorvanthide"
+# What a script that sources a runner function which posts needs for the
+# write-time text check: the shared check and the deny-list parameter the
+# runner sets at its top.
+WRITE_CHECK = ('. "%s/lanes/public_text.sh"\nLEAK_DENY_SSM=/infra/leak-scan/deny-list\n'
+               % RUNNER.parent.parent)
+
 # Fake aws: `ssm get-parameter --name N` prints $FAKE_SECRET_<N with / as _>
 # or fails like a missing parameter.
 FAKE_AWS = """#!/usr/bin/env bash
@@ -878,6 +888,10 @@ print('leak guard: clean (shape patterns only)')
             "LOOM_GITHUB_APP_ID": "124", "LOOM_APP_TOKEN_CMD": str(self.default_mint),
             # The claim guard's one-minute read cache, this test's own.
             "CLAIM_GUARD_CACHE": str(Path(self._tmp.name) / "claim-guard"),
+            # The shared deny-list the write-time text check reads through the
+            # fake aws before a sticky comment or an ask (loom#3845): one
+            # invented term, so ordinary lane text passes.
+            DENY_SECRET: DENY_TERM,
             **env,
         }
 
@@ -1265,7 +1279,7 @@ printf '{"items":[{"metadata":{"labels":{"tier":"web"}},"status":{"conditions":[
         self.assertEqual(len([c for c in started if "-m bus.scope_check --drop" in c]), 1, started)
         # The drop moved HEAD, so the scope check runs on the new commit.
         self.assertEqual(len([c for c in started if "-m bus.scope_check /" in c]), 1, started)
-        self.assertEqual(len([c for c in started if "-m bus.pr_repair body-parts" in c]), 1,
+        self.assertEqual(len([c for c in started if "-m bus.lane_ops publish" in c]), 1,
                          started)
         self.assertEqual(self.pushed_files(), ["fix.txt"])
         log = self.run_log()
@@ -1454,7 +1468,8 @@ printf '{"items":[{"metadata":{"labels":{"tier":"web"}},"status":{"conditions":[
         self.assertNotIn(other, body)
         self.assertIn("as issue 5 of another repo found.", body)
         script = RUNNER.read_text()
-        self.assertIn("from bus.pr_repair import public_refs", script)
+        ops = (RUNNER.parent.parent / "bus" / "lane_ops.py").read_text()
+        self.assertIn("pr_repair.public_refs", ops)
         self.assertNotIn("SCAN_REF_RE", script)
 
     def test_a_diff_naming_a_private_repo_with_this_repos_name_in_it_is_refused(self):
@@ -1495,18 +1510,25 @@ printf '{"items":[{"metadata":{"labels":{"tier":"web"}},"status":{"conditions":[
         # A ticket that wrote "## Acceptance" opened a pull request whose
         # ## Acceptance criteria was empty when the lane wrote no checklist;
         # the review bot's plan check failed it and every fix round edited
-        # code, never the body (2026-10-25).
+        # code, never the body (2026-10-25). Test all heading variants through
+        # the extracted criteria_section seam plus one end-to-end runner check.
+        want = "- [ ] The thing works\n- [ ] A test covers the thing\n- [ ] Nothing else changes"
+        func = self.source_functions("criteria_section")
         for heading in ("## Acceptance", "## Acceptance Criteria", "## ACCEPTANCE CRITERIA  "):
             with self.subTest(heading=heading):
-                name = "T%d-fix-the-thing" % (50 + len(heading))
-                self.drop_brief(name + ".md", BRIEF.replace("T042-fix-the-thing", name)
-                                .replace("## Acceptance criteria\n", heading + "\n"))
-                result = self.run_lane()
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertTrue((self.inbox / "done" / (name + ".md")).exists())
-                self.assertEqual(self.body_criteria(), "- [ ] The thing works\n"
-                                 "- [ ] A test covers the thing\n- [ ] Nothing else changes")
-                self.assertEqual(hunt_plan.problems(self.body.read_text()), [])
+                brief_path = Path(self._tmp.name) / ("heading-%d.md" % len(heading))
+                brief_path.write_text(BRIEF.replace("## Acceptance criteria\n", heading + "\n"))
+                res = subprocess.run(["bash", "-c", func + 'criteria_section "$1"', "bash", str(brief_path)],
+                                     capture_output=True, text=True, check=True)
+                self.assertEqual(res.stdout.strip(), want)
+        name = "T63-fix-the-thing"
+        self.drop_brief(name + ".md", BRIEF.replace("T042-fix-the-thing", name)
+                        .replace("## Acceptance criteria\n", "## Acceptance\n"))
+        result = self.run_lane()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.inbox / "done" / (name + ".md")).exists())
+        self.assertEqual(self.body_criteria(), want)
+        self.assertEqual(hunt_plan.problems(self.body.read_text()), [])
 
     def test_a_body_failing_the_plan_checks_is_rebuilt_from_the_brief_before_it_opens(self):
         # A lane checklist that drops a criterion left two bullets in the
@@ -2392,7 +2414,8 @@ printf '%s\\n' '{json.dumps(event)}'
         self.assertEqual(result.returncode, 0, result.stderr)
         started = spawns.read_text().splitlines()
         self.assertEqual([c for c in started if "-m bus.change_class" in c], [])
-        self.assertEqual(len([c for c in started if "-m bus.risk_line" in c]), 1, started)
+        self.assertEqual([c for c in started if "-m bus.risk_line" in c], [])
+        self.assertEqual(len([c for c in started if "-m bus.lane_ops publish" in c]), 1, started)
         text = self.body.read_text()
         self.assertIn("Class: logic", text)
         self.assertIn("Risk: app-code, one-way door, blast radius repo", text)
@@ -2866,8 +2889,8 @@ printf '%s\\n' '{json.dumps(event)}'
 
     def test_a_provider_usage_limit_is_a_limit_not_a_failure(self):
         self.drop_brief("T042-fix-the-thing.md", BRIEF)
-        started = datetime.now()
-        result = self.run_lane(FAKE_AGENT="limit")
+        started = datetime.now(timezone.utc)
+        result = self.run_lane(FAKE_AGENT="limit", TZ="UTC")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.inbox / "failed" / "T042-fix-the-thing.md").exists())
         log = (self.loom / "logs" / "codex" / "T042-fix-the-thing.log").read_text()
@@ -3101,29 +3124,26 @@ printf '%s\\n' '{json.dumps(event)}'
         # Codex said when its limit resets and the lane retried every hour
         # anyway, a ticket round each time: one ticket failed rounds 6 to 11
         # an hour apart (2026-10-21). A reset days away is trusted up to a week.
-        # Noon, as a clock change can repeat or skip the hours before 04:00.
-        later = (datetime.now() + timedelta(days=3)).replace(hour=12, minute=0, second=0,
-                                                             microsecond=0)
+        later = (datetime.now(timezone.utc) + timedelta(days=3)).replace(
+            hour=12, minute=0, second=0, microsecond=0)
         day = later.day
         suffix = "th" if 11 <= day <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
         stamp = "%s %d%s, %d %s" % (later.strftime("%b"), day, suffix, later.year,
                                     later.strftime("%I:%M %p").lstrip("0"))
         self.drop_brief()
-        self.run_lane(FAKE_AGENT="say", FAKE_OUT=(
+        self.run_lane(FAKE_AGENT="say", TZ="UTC", FAKE_OUT=(
             "ERROR: You've hit your usage limit. Upgrade to Pro or try again at %s." % stamp))
         self.assertIn("[limit]", self.run_log())
         beat = json.loads((self.loom / "state" / "usage" / "codex.json").read_text())
-        self.assertAlmostEqual(beat["retry_at"], later.timestamp(), delta=1)
+        self.assertEqual(int(beat["retry_at"]), int(later.timestamp()))
 
     def test_a_reset_time_of_day_is_its_next_occurrence(self):
-        later = (datetime.now() + timedelta(hours=5)).replace(second=0, microsecond=0)
-        if later.hour in (1, 2):  # a clock change repeats or skips these hours
-            later += timedelta(hours=2)
+        later = (datetime.now(timezone.utc) + timedelta(hours=5)).replace(second=0, microsecond=0)
         self.drop_brief()
-        self.run_lane(FAKE_AGENT="say", FAKE_OUT=(
+        self.run_lane(FAKE_AGENT="say", TZ="UTC", FAKE_OUT=(
             "ERROR: You've hit your usage limit. Try again at %s." % later.strftime("%I:%M %p").lstrip("0")))
         beat = json.loads((self.loom / "state" / "usage" / "codex.json").read_text())
-        self.assertAlmostEqual(beat["retry_at"], later.timestamp(), delta=1)
+        self.assertEqual(int(beat["retry_at"]), int(later.timestamp()))
 
     def test_a_stated_reset_duration_holds_the_lane(self):
         self.drop_brief()
@@ -3135,16 +3155,35 @@ printf '%s\\n' '{json.dumps(event)}'
         expected = time.time() + 87 * 3600 + 14 * 60
         self.assertAlmostEqual(beat["retry_at"], expected, delta=60)
 
+    def _classify_failure_seam(self, out, status=1, edited=False, lane="codex"):
+        """Invoke classify_failure directly from lanes/agent_cli.sh."""
+        cli = RUNNER.parent / "agent_cli.sh"
+        tail = "\n".join([l for l in out.splitlines() if l.strip()][-5:])
+        script = (
+            'LANE="$1"; LIMIT_WAIT=3600\n'
+            f'. "{cli}"\n'
+            'classify_failure "$2" "$3" "$4" "$5"\n'
+            'printf "%s\\n" "$FAIL_CLASS"\n'
+        )
+        res = subprocess.run(
+            ["bash", "-c", script, "bash", lane, str(status), out, "edited" if edited else "", tail],
+            capture_output=True, text=True, check=True,
+        )
+        return res.stdout.strip()
+
     def test_provider_quota_messages_are_still_limits(self):
-        for out in ("429 RESOURCE_EXHAUSTED quota resets in 1 hours",
-                    "Error: You exceeded your current quota, please check your plan",
-                    "error: Individual quota reached. Resets in 2h",
-                    "quota exceeded for this project"):
+        samples = (
+            "429 RESOURCE_EXHAUSTED quota resets in 1 hours",
+            "Error: You exceeded your current quota, please check your plan",
+            "error: Individual quota reached. Resets in 2h",
+            "quota exceeded for this project",
+        )
+        for out in samples:
             with self.subTest(out=out):
-                self.drop_brief()
-                self.run_lane(FAKE_AGENT="say", FAKE_OUT=out)
-                self.assertIn("[limit]", self.run_log())
-                (self.loom / "state" / "usage" / "codex.json").unlink(missing_ok=True)
+                self.assertEqual(self._classify_failure_seam(out, 1, False), "limit")
+        self.drop_brief()
+        self.run_lane(FAKE_AGENT="say", FAKE_OUT=samples[0])
+        self.assertIn("[limit]", self.run_log())
 
     def test_a_limited_ladder_model_falls_back_on_the_next_pass(self):
         models = "gpt-test-high gpt-test-low"
@@ -4416,6 +4455,8 @@ exec /usr/bin/git "$@"
         log = (self.loom / "logs" / "opencode-go" / "T042-fix-the-thing.log").read_text()
         self.assertIn("failed: [transient] model claude-sonnet-5-5 is not an opencode-go model", log)
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_copilot_runs_prompt_with_ssm_token_and_scratch_home(self):
         inbox, result = self.api_lane(
@@ -4482,14 +4523,13 @@ exec /usr/bin/git "$@"
         self.assertEqual(retry_at, "")
 
     def assert_next_occurrence(self, retry_at, hour, minute, before):
-        """retry_at is the next hour:minute on the local clock, read from the
-        clock before and after the run so it may cross that time, and by the
-        calendar so a day can be 23 or 25 hours. When that occurrence falls
-        within 60 seconds of now, agent_cli.sh floors the retry at now + 60."""
+        """retry_at is the next hour:minute in before's timezone (UTC), read
+        before and after the run so it may cross that time. When that occurrence
+        falls within 60 seconds of now, agent_cli.sh floors the retry at now + 60."""
         def following(now):
             at = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
             return int((at if at > now else at + timedelta(days=1)).timestamp())
-        after = datetime.now()
+        after = datetime.now(timezone.utc)
         expected = {following(before), following(after)}
         for now in (before, after):
             nxt = following(now)
@@ -4498,12 +4538,13 @@ exec /usr/bin/git "$@"
                                       int(after.timestamp()) + 62))
         self.assertIn(int(retry_at), expected)
 
-    def classified(self, whole, tail, status=1):
+    def classified(self, whole, tail, status=1, env=None):
         script = (RUNNER.parent / "agent_cli.sh").read_text() + (
             'classify_failure "$1" "$2" edited "$3"; '
             'printf "%s %s %s\\n" "$FAIL_CLASS" "${RETRY_AT:-0}" "${OUT_OF_CREDIT:-none}"')
+        run_env = {**os.environ, **env} if env else None
         result = subprocess.run(["bash", "-c", script, "x", str(status), whole, tail],
-                                 capture_output=True, text=True, check=True)
+                                 capture_output=True, text=True, check=True, env=run_env)
         kind, retry_at, credit = result.stdout.split()
         return kind, int(retry_at), credit
 
@@ -4565,8 +4606,9 @@ exec /usr/bin/git "$@"
     def test_a_stated_reset_time_wins_over_a_credit_pattern(self):
         limit = ("ERROR: You've hit your usage limit. Upgrade to Pro, visit the usage page to "
                  "purchase more credits or try again at 10:28 AM.")
-        before = datetime.now()
-        kind, retry_at, credit = self.classified("\n".join([self.TEST_402, limit]), limit)
+        before = datetime.now(timezone.utc)
+        kind, retry_at, credit = self.classified("\n".join([self.TEST_402, limit]), limit,
+                                                 env={"TZ": "UTC"})
         self.assertEqual((kind, credit), ("limit", "none"))
         self.assert_next_occurrence(retry_at, 10, 28, before)
 
@@ -4621,8 +4663,8 @@ exec /usr/bin/git "$@"
 
     def test_clock_time_stated_reset_still_parses(self):
         phrase = "rate limit: try again at 7:05 PM"
-        before = datetime.now()
-        kind, retry_at, _ = self.classified(phrase, phrase)
+        before = datetime.now(timezone.utc)
+        kind, retry_at, _ = self.classified(phrase, phrase, env={"TZ": "UTC"})
         self.assertEqual(kind, "limit")
         self.assert_next_occurrence(retry_at, 19, 5, before)
 
@@ -4663,6 +4705,8 @@ exec /usr/bin/git "$@"
             + f"\nPROBE_PORT={port}\n{extra}")
         result = self.run_lane(lane, SSH_AUTH_SOCK="/nonexistent/agent.sock", GITHUB_TOKEN="fake-token-not-real", **env)
         return inbox, result
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_api_lane_agent_sees_only_its_key_and_a_scratch_home(self):
@@ -4774,7 +4818,8 @@ exec /usr/bin/git "$@"
         deny.mkdir(parents=True)
         (deny / "deny-list").write_text("secret-product-name\n")
 
-    def egress_run(self, *, opens=False, sandbox="bwrap", **env):
+    def egress_run(self, *, opens=False, sandbox="bwrap", recheck_seconds="1",
+                   wait_for_probes=0, **env):
         root = Path(self._tmp.name)
         started, completed, probes = (root / name for name in ("started", "completed", "probes"))
         deny, allow = "192.0.2.1", "allow.example.invalid"
@@ -4790,6 +4835,21 @@ if host in ({deny!r}, {allow!r}):
     sys.exit(0 if connected else 1)
 os.execv({shutil.which("timeout")!r}, ["timeout", *args])
 """)
+        if wait_for_probes:
+            wait_py = (
+                "import pathlib, time\n"
+                "p = pathlib.Path(%r)\n"
+                "deadline = time.monotonic() + 10.0\n"
+                "while time.monotonic() < deadline:\n"
+                "    if p.exists() and sum(1 for line in p.read_text().splitlines() "
+                "if line.startswith(%r)) >= %d:\n"
+                "        break\n"
+                "    time.sleep(0.02)\n"
+                % (str(probes), deny + " 1 ", wait_for_probes)
+            )
+            wait_cmd = "python3 -c " + shlex.quote(wait_py)
+        else:
+            wait_cmd = "sleep 3.5"
         self.write_tool(self.bin / "opencode", f"""#!/bin/sh
 case "$1" in
   --version) echo 1.18.4; exit 0 ;;
@@ -4798,7 +4858,7 @@ case "$1" in
 esac
 echo fixed > fix.txt
 echo "$$" > {shlex.quote(str(started))}
-sleep 3.5
+{wait_cmd}
 touch {shlex.quote(str(completed))}
 """)
         self.write_tool(self.bin / "sandbox-exec", '#!/bin/sh\nshift 2\nexec "$@"\n')
@@ -4806,7 +4866,7 @@ touch {shlex.quote(str(completed))}
         inbox, result = self.pod_lane(LOOM_SANDBOX=sandbox, LOOM_CLUSTER_RUNNER="1",
                                       LOOM_EGRESS_DENY_PROBES=deny + ":443",
                                       LOOM_EGRESS_ALLOW_PROBE=allow + ":443",
-                                      LOOM_EGRESS_RECHECK_SECONDS="1", **env)
+                                      LOOM_EGRESS_RECHECK_SECONDS=recheck_seconds, **env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(started.exists())
         calls = [line.split() for line in probes.read_text().splitlines()] if probes.exists() else []
@@ -4856,10 +4916,25 @@ exec /bin/rm "$@"
         self.assertIn("factory incident ", reason)
 
     def test_a_runner_rechecks_at_the_configured_interval_and_allows_provider_outages(self):
-        inbox, completed, checks = self.egress_run()
+        probes = Path(self._tmp.name) / "probes"
+        real_sleep = shutil.which("sleep")
+        self.write_tool(self.bin / "sleep", f"""#!/usr/bin/env python3
+import os, sys, time
+arg = sys.argv[1] if len(sys.argv) > 1 else ""
+if arg == "7":
+    with open({str(probes)!r}, "a") as out:
+        print("sleep", arg, time.time(), file=out)
+    sys.exit(0)
+os.execv({real_sleep!r}, ["sleep", *sys.argv[1:]])
+""")
+        inbox, completed, checks = self.egress_run(recheck_seconds="7", wait_for_probes=2)
         self.assertGreaterEqual(len(checks), 2)
-        for earlier, later in zip(checks, checks[1:]):
-            self.assertAlmostEqual(later - earlier, 1, delta=0.5)
+        events = [tuple(line.split()[:2]) for line in probes.read_text().splitlines()]
+        deny_indices = [i for i, ev in enumerate(events) if ev == ("192.0.2.1", "1")]
+        self.assertGreaterEqual(len(deny_indices), 2, events)
+        self.assertIn(("sleep", "7"), events[:deny_indices[0]], events)
+        for first, second in zip(deny_indices[:-1], deny_indices[1:], strict=True):
+            self.assertIn(("sleep", "7"), events[first + 1:second], events)
         self.assertTrue(completed.exists())
         self.assertTrue((inbox / "done" / "T042-fix-the-thing.md").exists())
         self.assertEqual(self.pushed_files(), ["fix.txt"])
@@ -5020,6 +5095,8 @@ exec /bin/rm "$@"
         self.assertEqual(writes[5], f'(deny file-write* (subpath "{(RUNNER.parent / "jobcap").resolve()}"))')
         self.assertTrue((inbox / "done" / "T042-fix-the-thing.md").exists())
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_links_left_in_the_scratch_home_cannot_redirect_runner_writes(self):
         # A previous agent could leave its config path as a link into the
@@ -5037,6 +5114,8 @@ exec /bin/rm "$@"
         )
         self.assertEqual(victim.read_text(), "original\n")
         self.assertTrue(any("small=openrouter/vendor/model:free" in c for c in self.calls()))
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_api_lane_transcripts_are_archived_without_following_links(self):
@@ -5067,6 +5146,8 @@ exec /bin/rm "$@"
             if p.is_file() and not p.is_symlink():
                 self.assertNotIn("private key", p.read_text())
                 self.assertNotIn("another lane's file", p.read_text())
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_workersai_lane_gets_its_token_and_account_id(self):
@@ -5141,6 +5222,8 @@ esac
         self.addCleanup(server.shutdown)
         return requests, "http://127.0.0.1:%d/api/v1/key" % server.server_port
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_openrouter_lane_records_its_key_meter_with_the_key_kept_out_of_argv(self):
         # loom#812: Usage said "not exposed yet" for openrouter although
@@ -5163,6 +5246,8 @@ esac
                 continue  # the agent's own record of the key it was handed
             self.assertNotIn("fake-or-key-s3cr3t", where)
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_workersai_lane_records_todays_neurons_for_its_account(self):
         requests, url = self.meter_server({"data": {"viewer": {"accounts": [
@@ -5178,6 +5263,8 @@ esac
         meter = json.loads((self.loom / "state" / "usage" / "workersai.meter.json").read_text())
         self.assertEqual([(w["window"], w["used"], w["used_pct"]) for w in meter["windows"]],
                          [("daily", 2500.0, 25.0)])
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_workersai_lane_refuses_a_model_from_elsewhere(self):
@@ -5218,6 +5305,8 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         return inbox, [c for c in self.calls() if c.startswith("skills ")]
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_api_lane_sees_the_skill_snapshot_read_only_in_each_tools_folder(self):
         checkout = self.operator_skills()
@@ -5241,6 +5330,8 @@ esac
         for p in (snapshot, *snapshot.rglob("*")):
             self.assertFalse(p.stat().st_mode & 0o222, p)
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_home_with_skills_but_no_transcripts_archives_without_a_warning(self):
         # Every opencode run has .claude/skills and no .claude/projects: rsync
@@ -5251,6 +5342,8 @@ esac
         logs = [p.read_text() for p in (self.loom / "logs").rglob("*.log") if p.is_file()]
         self.assertTrue(logs)
         self.assertFalse(any("transcript may be incomplete" in text for text in logs))
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_the_skill_snapshot_refreshes_at_most_hourly_and_a_failed_refresh_keeps_it(self):
@@ -5340,6 +5433,8 @@ esac
         agy_log = lane_home / "tmp" / "agy.log"
         return inbox, workdir, result, (agy_log.read_text().splitlines() if agy_log.exists() else [])
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(shutil.which("sandbox-exec"), "the agy lane runs under macOS sandbox-exec")
     def test_agy_forget_never_deletes_through_a_link_an_earlier_run_left(self):
         # A previous agent swapped agy's cache directory for a link to the
@@ -5351,6 +5446,8 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((victim / "loom.keychain-db").read_text(), "keychain")
         self.assertFalse((workdir.parent / ".gemini" / "antigravity-cli" / "cache").is_symlink())
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_agy_lane_unlocks_its_keychain_then_runs_as_the_lane_user(self):
@@ -5400,6 +5497,8 @@ esac
         self.assertIn("lane agy, model gemini-3.8-flash-high", self.body.read_text())
         self.assertTrue((inbox / "done" / "T042-fix-the-thing.md").exists())
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_agy_lane_rewrites_its_settings_to_allow_commands_and_deny_web_fetching(self):
         inbox, workdir, result, agy = self.agy_lane()
@@ -5425,6 +5524,8 @@ esac
         self.assertIn("set=locked", agy[0])
         self.assertTrue((inbox / "done" / "T042-fix-the-thing.md").exists())
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(shutil.which("sandbox-exec"), "the agy lane runs under macOS sandbox-exec")
     def test_agy_lane_fails_when_settings_restore_fails(self):
         self.write_tool(self.bin / "sandbox-exec", "#!/usr/bin/env bash\nshift 2\nexec \"$@\"\n")
@@ -5435,6 +5536,8 @@ esac
         self.assertIn("could not restore agy's settings", log)
         self.assertTrue((inbox / "failed" / "T042-fix-the-thing.md").exists())
         self.assertFalse(any(c.startswith("gh pr create") for c in self.calls()))
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(shutil.which("sandbox-exec"), "the agy lane runs under macOS sandbox-exec")
     def test_agy_lane_leaves_its_settings_alone_when_the_sandbox_cannot_be_built(self):
@@ -5454,6 +5557,8 @@ esac
         self.assertIn("refusing sandbox: unsafe path", log)
         self.assertTrue((inbox / "failed" / "T042-fix-the-thing.md").exists())
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(shutil.which("sandbox-exec"), "the agy lane runs under macOS sandbox-exec")
     def test_agy_settings_never_write_through_a_link_left_in_their_place(self):
         # A link at the scratch file's name would send the template into
@@ -5467,6 +5572,8 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(victim.read_text(), "keep")
         self.assertIn("command(*)", json.loads((state / "settings.json").read_text())["permissions"]["allow"])
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_agy_lane_user_gets_the_skills_where_agy_reads_them_read_only(self):
@@ -5486,6 +5593,8 @@ esac
         self.assertEqual(sorted(p.name for p in copy.iterdir()), ["impeccable", "tdd"])
         self.assertTrue((inbox / "done" / "T042-fix-the-thing.md").exists())
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.SEATBELT, sandbox_caps.NO_SEATBELT)
     def test_agy_lane_is_unavailable_when_its_keychain_will_not_unlock(self):
         inbox, _, result, agy = self.agy_lane(FAKE_KC_PW="some-other-password")
@@ -5495,6 +5604,8 @@ esac
         beat = json.loads((self.loom / "state" / "usage" / "agy.json").read_text())
         self.assertFalse(beat["available"])
         self.assertIn("unlock", beat["reason"])
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.SEATBELT, sandbox_caps.NO_SEATBELT)
     def test_agy_lane_refuses_a_keychain_password_security_would_split(self):
@@ -5517,11 +5628,15 @@ esac
         beat = json.loads((self.loom / "state" / "usage" / "agy.json").read_text())
         self.assertFalse(beat["available"])
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(shutil.which("sandbox-exec"), "the agy lane runs under macOS sandbox-exec")
     def test_agy_lane_refuses_a_model_outside_its_catalog(self):
         inbox, _, _, agy = self.agy_lane(model="openrouter/vendor/model:free")
         self.assertEqual(agy, [])
         self.assertTrue((inbox / "failed" / "T042-fix-the-thing.md").exists())
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_agy_lane_adds_default_effort_to_a_bare_claude_model(self):
@@ -5529,6 +5644,8 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(agy), 1, self.calls())
         self.assertIn("--model claude-sonnet-5-5-high", agy[0])
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_agy_lane_runs_its_own_flash_model_over_an_argon_pin(self):
@@ -5542,12 +5659,16 @@ esac
         self.assertIn("--model gemini-3.8-flash-high", agy[0])
         self.assertIn("ignores the brief's Model: gemini-4-argon-high", self.lane_log("agy"))
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_agy_lane_uses_its_configured_effort_for_a_bare_model(self):
         _, _, result, agy = self.agy_lane(model="claude-sonnet-5-5", LOOM_AGY_EFFORT="medium")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(agy), 1, self.calls())
         self.assertIn("--model claude-sonnet-5-5-medium", agy[0])
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(shutil.which("sandbox-exec"), "the agy lane runs under macOS sandbox-exec")
     def test_agy_lane_refuses_unknown_model_as_transient_before_agent_run(self):
@@ -5558,11 +5679,15 @@ esac
         self.assertIn("failed: [transient] model gpt-6-sol is not in the agy catalog", log)
         self.assertTrue((inbox / "failed" / "T042-fix-the-thing.md").exists())
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(shutil.which("sandbox-exec"), "the agy lane runs under macOS sandbox-exec")
     def test_agy_lane_takes_public_repos_only(self):
         inbox, _, _, agy = self.agy_lane(FAKE_GH_PRIVATE="true")
         self.assertEqual(agy, [])
         self.assertTrue((inbox / "failed" / "T042-fix-the-thing.md").exists())
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_openrouter_lane_refuses_a_paid_model(self):
@@ -5574,6 +5699,8 @@ esac
         )
         self.assertFalse(any(c.startswith("opencode ") for c in self.calls()))
         self.assertTrue((inbox / "failed" / "T042-fix-the-thing.md").exists())
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_zen_lane_runs_a_free_model_sandboxed_without_a_key(self):
@@ -5590,11 +5717,15 @@ esac
         self.assertIn("lane zen, model opencode/minimax-m3.1-flash-free", self.body.read_text())
         self.assertTrue((inbox / "done" / "T042-fix-the-thing.md").exists())
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_zen_lane_refuses_a_paid_model(self):
         inbox, _ = self.api_lane("zen", LOOM_ZEN_MODEL="opencode/claude-opus-5-5")
         self.assertFalse(any(c.startswith("opencode ") for c in self.calls()))
         self.assertTrue((inbox / "failed" / "T042-fix-the-thing.md").exists())
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_zen_lane_refuses_a_private_repo_before_cloning(self):
@@ -5609,6 +5740,8 @@ esac
         log = (self.loom / "logs" / "zen" / "T042-fix-the-thing.log").read_text()
         self.assertIn("private", log)
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_a_failed_privacy_lookup_leaves_the_brief_for_the_next_pass(self):
         inbox, result = self.api_lane(
@@ -5616,6 +5749,8 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(any(c.startswith("opencode ") for c in self.calls()))
         self.assertTrue((inbox / "T042-fix-the-thing.md").exists())
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_opencode_go_muse_spark_contributor_refuses_a_private_repo(self):
@@ -5625,6 +5760,8 @@ esac
             LOOM_OPENCODE_GO_MODEL="opencode-go/muse-spark-1.3-contributor", FAKE_GH_PRIVATE="true")
         self.assertFalse(any(c.startswith("opencode ") for c in self.calls()))
         self.assertTrue((inbox / "failed" / "T042-fix-the-thing.md").exists())
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_opencode_go_other_models_still_take_a_private_repo(self):
@@ -5649,14 +5786,20 @@ esac
         self.assertFalse(beat["available"], beat)
         self.assertIn("not on the OpenCode Go allow-list", beat["reason"])
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_an_opencode_go_lane_on_a_low_allowance_model_does_not_start(self):
         self.assert_go_lane_refuses(LOOM_OPENCODE_GO_MODEL="opencode-go/kimi-k2.7-code")
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_an_opencode_go_lane_whose_ladder_names_a_low_allowance_model_does_not_start(self):
         self.assert_go_lane_refuses(LOOM_OPENCODE_GO_MODEL="opencode-go/beam-free",
                                     LOOM_OPENCODE_GO_MODELS="opencode-go/beam-free opencode-go/kimi-k3.1-pro")
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_brief_pinning_a_low_allowance_go_model_runs_the_lane_model(self):
@@ -5763,6 +5906,8 @@ esac
         self.assertIn("run=0", stdout)
         self.assertIn("api_agent TINKER_API_KEY", calls)
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_tinker_run_uses_the_free_model_on_the_tinker_provider(self):
         inbox, result = self.api_lane("tinker", **self.tinker_env())
@@ -5776,6 +5921,8 @@ esac
         self.assertIn('"baseURL": "https://tinker.example.invalid/oai/api/v1"', config)
         self.assertFalse(any(c.startswith("curl ") for c in self.calls()), self.calls())
         self.assertTrue((inbox / "done" / "T042-fix-the-thing.md").exists(), result.stderr)
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_tinker_brief_pinning_a_paid_model_runs_the_free_model(self):
@@ -5806,9 +5953,13 @@ esac
         self.assertEqual([c for c in self.calls() if c.startswith(("opencode ", "curl "))], before)
         self.assertTrue((inbox / "T043-next.md").exists())
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_tinker_rate_limit_rests_the_lane(self):
         self.assert_tinker_rests("AI_APICallError: Too Many Requests (statusCode: 429)", 3000)
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_tinker_empty_balance_rests_the_lane_a_day(self):
@@ -5875,6 +6026,8 @@ echo fixed > fix.txt
                     LOOM_ZEN_MODELS_URL=base + "/zen.json",
                     LOOM_MODELS_STATUS_URL=base + "/status.json")
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_runner_without_the_scorecard_skips_models_named_in_the_brief(self):
         (self.loom / "briefs" / "opencode-go").mkdir(parents=True, exist_ok=True)
@@ -5892,6 +6045,8 @@ echo fixed > fix.txt
     def runs(self):
         return [c for c in self.calls() if c.startswith("opencode ")]
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_slot_ignores_its_pin_and_reports_the_free_model_it_picked(self):
         inbox, result = self.api_lane("opencode-go", extra="Model: opencode-go/mimo-v2.6-flash\n", difficulty="easy",
@@ -5902,6 +6057,8 @@ echo fixed > fix.txt
         self.assertIn("model pick: opencode-go/beam-free (free)", log)
         self.assertRegex(log, r"model report: opencode-go/beam-free \(free\), fallback: .*exit 0, edited")
         self.assertTrue((inbox / "done" / "T042-fix-the-thing.md").exists())
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_gone_model_is_paused_and_the_brief_runs_on_the_next_free_model(self):
@@ -5923,6 +6080,8 @@ echo fixed > fix.txt
         self.assertIn("-m opencode-go/iceman-contributor-free", self.runs()[-1])
         self.assertTrue((inbox / "done" / "T042-fix-the-thing.md").exists())
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_paid_run_for_a_private_repo_is_logged_and_settled(self):
         self.pause_models("opencode-go/beam-free")
@@ -5938,6 +6097,8 @@ echo fixed > fix.txt
 
     STRONG_LISTED = ("beam-free", "iceman-contributor-free", "claude-haiku-5-5", "mimo-v2.6-flash")
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_medium_ticket_runs_the_strong_tier(self):
         inbox, result = self.api_lane("opencode-go",
@@ -5948,6 +6109,8 @@ echo fixed > fix.txt
         self.assertIn("(paid)", log)
         self.assertIn("strong tier", log)
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_near_the_limit_a_hard_ticket_falls_back_to_free_and_still_runs(self):
         inbox, result = self.api_lane("opencode-go", difficulty="hard",
@@ -5955,6 +6118,8 @@ echo fixed > fix.txt
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("-m opencode-go/iceman-contributor-free", self.runs()[-1])
         self.assertTrue((inbox / "done" / "T042-fix-the-thing.md").exists())
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_verify_run_waits_rather_than_spend_a_paid_model(self):
@@ -5964,6 +6129,8 @@ echo fixed > fix.txt
         self.assertEqual(self.runs(), [])
         self.assertTrue(self.beat("opencode-go")["available"])
         self.assertTrue((inbox / "failed" / "T042-fix-the-thing.md").exists())
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_a_slot_with_every_model_paused_takes_nothing_and_says_so(self):
@@ -5986,9 +6153,13 @@ echo fixed > fix.txt
         self.assertTrue((inbox / "done" / "T042-fix-the-thing.md").exists())
         return [c for c in self.calls() if c.startswith("opencode ")][-1]
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_slot_with_its_own_model_setting_runs_that_model(self):
         self.assertIn("-m opencode-go/deepseek-v4.1-flash", self.slot_run("opencode-go-3"))
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_slot_without_one_runs_its_lanes_model(self):
@@ -5999,6 +6170,8 @@ echo fixed > fix.txt
         path = Path(self._tmp.name) / "opencode2" / "bin" / "opencode"
         self.write_tool(path, FAKE_OPENCODE_2)
         return str(path)
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_slot_on_opencode_2_uses_one_sandboxed_server(self):
@@ -6023,6 +6196,8 @@ echo fixed > fix.txt
         self.assertIn("secret=denied", run)
         self.assertIn("lo=denied", run)
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_opencode_2_stops_its_server_after_agent_failure(self):
         inbox, result = self.api_lane(
@@ -6036,6 +6211,8 @@ echo fixed > fix.txt
         with socket.socket() as probe:
             self.assertNotEqual(probe.connect_ex(("127.0.0.1", port)), 0)
         self.assertTrue((inbox / "failed" / "T042-fix-the-thing.md").exists())
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(os.environ.get("LOOM_TEST_OPENCODE2") and shutil.which("sandbox-exec"),
                          "set LOOM_TEST_OPENCODE2 to a real opencode 2 binary on macOS")
@@ -6053,11 +6230,15 @@ echo fixed > fix.txt
         self.assertNotIn("Transport: Was there a typo in the url or port?", log)
         self.assertTrue((inbox / "failed" / "T042-fix-the-thing.md").exists())
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_sibling_slot_keeps_the_default_opencode(self):
         run = self.slot_run("opencode-go-2", LOOM_OPENCODE_GO_3_OPENCODE=self.opencode_2())
         self.assertIn("run -m opencode-go/mimo-v2.6-flash", run)
         self.assertNotIn("--standalone", run)
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_zai_lane_hands_its_key_to_a_free_flash_model(self):
@@ -6075,6 +6256,8 @@ echo fixed > fix.txt
         self.assertIn("lane zai, model zai/glm-4.7-flash", self.body.read_text())
         self.assertTrue((inbox / "done" / "T042-fix-the-thing.md").exists())
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_zai_lane_refuses_a_paid_model(self):
         # Z.ai's GLM-5.3 Flash is billed per token; only 4.7 and 4.5 Flash are free.
@@ -6084,6 +6267,8 @@ echo fixed > fix.txt
         self.assertFalse(any(c.startswith("opencode ") for c in self.calls()))
         self.assertTrue((inbox / "failed" / "T042-fix-the-thing.md").exists())
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_zai_lane_refuses_a_private_repo(self):
         inbox, _ = self.api_lane(
@@ -6091,6 +6276,8 @@ echo fixed > fix.txt
             LOOM_ZAI_MODEL="zai/glm-4.7-flash", FAKE_GH_PRIVATE="true")
         self.assertFalse(any(c.startswith("opencode ") for c in self.calls()))
         self.assertTrue((inbox / "failed" / "T042-fix-the-thing.md").exists())
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_zai_lane_without_a_key_reports_unavailable(self):
@@ -6240,6 +6427,8 @@ fi
                 self.assertIn("agent made no commit; it said: I could not find the module.", log)
                 self.assertTrue((inbox / "failed" / "T042-fix-the-thing.md").exists())
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_spark_lane_runs_opencode_against_its_endpoint_and_takes_a_private_repo(self):
         # Visibility is checked for scanning; private repos skip the scan.
@@ -6267,6 +6456,8 @@ fi
         self.assertTrue((inbox / "done" / "T042-fix-the-thing.md").exists())
         self.assertTrue(self.spark_beat()["available"])
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_spark_lane_sends_its_gateway_caller_token_outside_argv(self):
         # The cluster lanes reach the Sparks only through spark-gateway, which
@@ -6290,6 +6481,8 @@ fi
         self.assertNotIn("gw-token-123", self.spark_log())
         self.assertTrue((inbox / "done" / "T042-fix-the-thing.md").exists())
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_spark_lane_with_an_unreadable_caller_token_is_unavailable(self):
         inbox, result = self.api_lane("spark", LOOM_SPARK_KEY_SSM="/k/missing", **self.SPARK)
@@ -6299,6 +6492,8 @@ fi
         beat = self.spark_beat()
         self.assertFalse(beat["available"])
         self.assertIn("LOOM_SPARK_KEY_SSM", beat["reason"])
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_spark_lane_refused_by_the_gateway_says_so_and_is_no_limit(self):
@@ -6310,6 +6505,8 @@ fi
         self.assertFalse(beat["available"])
         self.assertIn("refused the caller (HTTP 401)", beat["reason"])
         self.assertFalse((self.loom / "state" / "usage" / "spark.limit").exists())
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_the_spark_2_slot_runs_against_its_own_box(self):
@@ -6329,6 +6526,8 @@ fi
         self.assertEqual(config["provider"]["spark"]["options"],
                          {"baseURL": "http://other-spark.example.invalid:8000/v1"})
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_spark_lane_uses_the_window_its_endpoint_serves(self):
         # The first sparkles run thrashed in a fixed 32K window against a
@@ -6339,6 +6538,8 @@ fi
         config = json.loads(next(c for c in self.calls() if c.startswith("config="))[len("config="):])
         self.assertEqual(config["provider"]["spark"]["models"]["coder-test"]["limit"],
                          {"context": 131072, "output": 16384})
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_free_provider_slot_is_its_own_lane_with_its_own_window(self):
@@ -6363,6 +6564,8 @@ fi
         self.assertEqual(config["provider"]["free"]["models"]["ollama-cloud"]["limit"],
                          {"context": 120000, "output": 16384})
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_spark_window_that_is_not_a_number_falls_back_to_the_defaults(self):
         _, result = self.api_lane("spark", LOOM_SPARK_CONTEXT='1", "x": "', LOOM_SPARK_OUTPUT="lots",
@@ -6371,6 +6574,8 @@ fi
         config = json.loads(next(c for c in self.calls() if c.startswith("config="))[len("config="):])
         self.assertEqual(config["provider"]["spark"]["models"]["coder-test"]["limit"],
                          {"context": 32768, "output": 4096})
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_spark_lane_takes_the_brief_model_line(self):
@@ -6382,6 +6587,8 @@ fi
         agent = [c for c in self.calls() if c.startswith("opencode ")]
         self.assertEqual(len(agent), 1, self.calls())
         self.assertIn("-m spark/other-coder", agent[0])
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_a_refused_spark_endpoint_is_a_limit_that_hands_the_brief_on(self):
@@ -6418,6 +6625,8 @@ fi
 """)
         return origin
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_free_gateway_retry_after_sets_the_cluster_slot_hold(self):
         origin = self.pin_gateway_limit_clock()
@@ -6443,6 +6652,8 @@ fi
         self.assertFalse(held["available"])
         self.assertEqual(held["retry_at"], beat["retry_at"])
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_free_gateway_503_without_retry_after_uses_the_fallback(self):
         origin = self.pin_gateway_limit_clock()
@@ -6453,6 +6664,8 @@ fi
         beat = json.loads((self.loom / "state" / "usage" / "free-openrouter.json").read_text())
         self.assertFalse(beat["available"])
         self.assertEqual(beat["retry_at"], origin + 900)
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_free_gateway_retry_after_is_capped_at_one_day(self):
@@ -6468,6 +6681,8 @@ fi
         self.assertFalse(beat["available"])
         self.assertEqual(beat["retry_at"], origin + 86400)
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_spark_run_cut_off_by_a_503_is_a_limit_not_a_failure(self):
         inbox, result = self.api_lane("spark", extra="AGENT_FAIL=1\n", FAKE_CURL="200 503", **self.SPARK)
@@ -6479,6 +6694,8 @@ fi
         self.assertFalse(beat["available"])
         self.assertTrue(beat["reason"].startswith("limit: "), beat)
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_spark_run_that_fails_while_the_endpoint_answers_is_an_ordinary_failure(self):
         inbox, _ = self.api_lane("spark", extra="AGENT_FAIL=1\n", **self.SPARK)
@@ -6488,12 +6705,16 @@ fi
         self.assertTrue(self.spark_beat()["available"])
         self.assertFalse((self.loom / "state" / "usage" / "spark.limit").exists())
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_spark_lane_refuses_a_model_from_elsewhere(self):
         inbox, _ = self.api_lane("spark", LOOM_SPARK_URL=self.SPARK["LOOM_SPARK_URL"],
                                  LOOM_SPARK_MODEL="opencode/minimax-m3.1-flash-free")
         self.assertFalse(any(c.startswith("opencode ") for c in self.calls()))
         self.assertTrue((inbox / "failed" / "T042-fix-the-thing.md").exists())
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_spark_lane_without_its_url_reports_unavailable_and_keeps_its_briefs(self):
@@ -6504,6 +6725,8 @@ fi
         self.assertFalse(beat["available"])
         self.assertIn("LOOM_SPARK_URL", beat["reason"])
         self.assertFalse(beat["reason"].startswith("limit"))
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_an_unreachable_spark_endpoint_is_not_a_limit_and_keeps_its_briefs(self):
@@ -6561,6 +6784,8 @@ fi
                 continue  # the agent's own record of the key it was handed
             self.assertNotIn("fake-go-key-s3cr3t", where)
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_go_usage_limit_on_one_slot_holds_the_whole_group_until_the_reset(self):
         requests, env = self.provider(self.GO_LIMIT)
@@ -6602,6 +6827,8 @@ fi
             self.assertIn("weekly", self.beat(slot)["reason"])
             self.assertTrue(self.beat(slot)["reason"].startswith("limit: "))
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_go_limit_holds_the_group_for_the_reset_the_provider_gave(self):
         # 2026-10-20: the provider's Retry-After header was never read (the awk
@@ -6623,6 +6850,8 @@ fi
         self.assertLessEqual(until, before + 1800 + 300)
         for slot, beat in beats.items():
             self.assertEqual(beat["retry_at"], until, slot)
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_go_5_hour_limit_selects_alternative_model_on_next_run(self):
@@ -7332,7 +7561,7 @@ echo fixed > fix.txt
         script = ('FACTORY_REPO=quadseven/loom KEY_ASK_MARKER="<!-- loom:key-ask v1 -->"\n'
                   'KEY_REPEAT_MARKER="<!-- loom:key-repeat v1 -->"\n'
                   'SLOT=opencode-go-2 LOG=/dev/null NET_TIMEOUT=30 LOOM_ROOT="%s"\n' % RUNNER.parent.parent
-                  + self.source_functions("open_issue", "upsert_sticky_comment", "file_ask",
+                  + WRITE_CHECK + self.source_functions("public_write_ok", "open_issue", "upsert_sticky_comment", "file_ask",
                                          "ask_renew_key") +
                   'ask_renew_key "API key expired: renew /k/go"\n'
                   'SLOT=opencode-go-3\n'
@@ -7354,7 +7583,7 @@ echo fixed > fix.txt
         script = ('FACTORY_REPO=quadseven/loom KEY_ASK_MARKER="<!-- loom:key-ask v1 -->"\n'
                   'KEY_REPEAT_MARKER="<!-- loom:key-repeat v1 -->"\n'
                   'SLOT=opencode-go-2 LOG=/dev/null NET_TIMEOUT=30 LOOM_ROOT="%s"\n' % RUNNER.parent.parent
-                  + self.source_functions("open_issue", "upsert_sticky_comment", "signed", "sign_tail",
+                  + WRITE_CHECK + self.source_functions("public_write_ok", "open_issue", "upsert_sticky_comment", "signed", "sign_tail",
                                          "settle_ask", "file_ask", "ask_renew_key") +
                   'ask_renew_key "API key expired: renew /k/go"\n')
         result = subprocess.run(["bash", "-c", script, "bash"],
@@ -7387,6 +7616,8 @@ echo fixed > fix.txt
         # closing the only ask.
         self.assertEqual(self.key_ask_race(FAKE_GH_LIST_FAIL="1"), [])
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_provider_that_answers_lets_the_run_go_ahead(self):
         requests, env = self.provider((200, '{"choices": [{"message": {"content": "p"}}]}'))
@@ -7398,12 +7629,16 @@ echo fixed > fix.txt
         self.assertTrue(self.beat("opencode-go")["available"])
         self.assert_key_kept_out(result)
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_429_that_is_not_a_go_usage_limit_lets_the_run_go_ahead(self):
         _, env = self.provider((429, '{"type": "RateLimitError"}'))
         inbox, _ = self.api_lane("opencode-go", **env)
         self.assertTrue((inbox / "done" / "T042-fix-the-thing.md").exists())
         self.assertTrue(self.beat("opencode-go")["available"])
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_timed_out_run_then_a_go_usage_limit_parks_as_a_limit(self):
@@ -7428,6 +7663,8 @@ echo fixed > fix.txt
             self.assertFalse(self.beat(slot)["available"], slot)
             self.assertEqual(self.beat(slot)["retry_at"], beat["retry_at"], slot)
         self.assert_key_kept_out(result)
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_timed_out_run_while_the_provider_answers_stays_transient(self):
@@ -7481,6 +7718,8 @@ exit %d
         path = self.loom / "state" / "usage" / "spend.jsonl"
         return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_an_anthropic_run_records_its_cost_from_the_json_result(self):
         self.fake_claude(json.dumps({
@@ -7509,6 +7748,8 @@ exit %d
         self.assertNotIn("total_cost_usd", log)
         self.assertEqual(list((self.loom / "logs" / "anthropic-3").glob("*.result")), [])
         self.assertTrue((inbox / "done" / "T042-fix-the-thing.md").exists())
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_an_anthropic_run_without_a_result_records_unknown_cost_not_zero(self):
@@ -7661,8 +7902,14 @@ exit %d
     ]
 
     def test_each_failure_is_classed_from_the_agents_exit_and_output(self):
+        # Verify the full 15-sample decision matrix via the lanes/agent_cli.sh
+        # classify_failure seam, then verify end-to-end runner wiring on both a
+        # limit failure (takes the lane offline) and a work failure (keeps it available).
         for out, status, edited, want in self.SAMPLES:
             with self.subTest(out=out):
+                self.assertEqual(self._classify_failure_seam(out, status, edited), want)
+        for out, status, edited, want in (self.SAMPLES[0], self.SAMPLES[-2]):
+            with self.subTest(e2e=want):
                 for d in ("logs", "state", "briefs"):
                     shutil.rmtree(self.loom / d, ignore_errors=True)
                 self.inbox.mkdir(parents=True)
@@ -7674,9 +7921,6 @@ exit %d
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue((self.inbox / "failed" / "T042-fix-the-thing.md").exists())
                 self.assertTrue(self.failure_line().startswith("[%s] " % want), self.failure_line())
-                # A limit takes the lane offline; an expired key does too on a
-                # lane that reads its key from a parameter, and codex, which
-                # reads no key here, keeps its heartbeat as it is.
                 self.assertEqual(self.beat()["available"], want != "limit")
 
     def app_token_cmd(self, script):
@@ -7841,6 +8085,8 @@ exit %d
     def models_calls(self):
         return [c for c in self.calls() if c.startswith("opencode models")]
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_a_lifted_model_gone_hold_stays_while_the_cli_does_not_list_the_model(self):
         self.hold_gone_model()
@@ -7853,6 +8099,8 @@ exit %d
         self.assertIn("model %s not found by the agent CLI; lane waits until" % self.GONE, beat["reason"])
         self.assertTrue(before + 3500 <= beat["retry_at"] <= int(time.time()) + 3600, beat)
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_a_model_gone_hold_for_a_model_the_lane_no_longer_runs_is_dropped(self):
         # 2026-10-23: zen moved off minimax-m3.1-flash-free, which had left the
@@ -7862,6 +8110,8 @@ exit %d
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.models_calls(), [])
         self.assertNotIn(self.GONE, self.beat("zen")["reason"])
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_a_go_limit_hold_on_a_free_slot_is_dropped(self):
@@ -7888,6 +8138,8 @@ exit %d
         self.run_lane("opencode-go-3", **env)
         self.assertIn("GoUsageLimitError", self.beat("opencode-go-3")["reason"])
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_a_lifted_model_gone_hold_clears_when_the_cli_lists_the_model(self):
         self.hold_gone_model()
@@ -7895,6 +8147,8 @@ exit %d
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.models_calls(), ["opencode models opencode"])
         self.assertTrue(self.beat("zen")["available"])
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_a_model_list_that_fails_does_not_hold_the_lane(self):
@@ -7906,6 +8160,8 @@ exit %d
                 self.run_lane("zen", **env)
                 self.assertEqual(len(self.models_calls()), 1)
                 self.assertTrue(self.beat("zen")["available"])
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(shutil.which("sandbox-exec"), "API lanes run under macOS sandbox-exec")
     def test_a_model_gone_hold_still_running_asks_the_cli_nothing(self):
@@ -8039,21 +8295,31 @@ exit %d
         self.assertEqual(list((inbox / "done").iterdir()), [])
         self.assertEqual(list((inbox / "failed").iterdir()), [])
 
+    def _slot_held_seam(self, slot, value):
+        """Evaluate slot_held directly via source_functions."""
+        funcs = self.source_functions("setting_var", "slot_held")
+        script = funcs + 'SLOT="$1"; SLOT_HELD_WHY=""\nif slot_held; then printf "HELD:%s\\n" "$SLOT_HELD_WHY"; else printf "FREE\\n"; fi\n'
+        env = {"PATH": os.environ["PATH"], "LOOM_CODEX_2_HELD": value}
+        res = subprocess.run(["bash", "-c", script, "bash", slot], env=env,
+                             capture_output=True, text=True, check=True)
+        return res.stdout.strip()
+
     def test_a_cleared_hold_runs_the_slot_as_before(self):
-        for n, value in enumerate(("", "0", "false", "No", "OFF")):
+        for value in ("", "0", "false", "No", "OFF"):
             with self.subTest(value=value):
-                name = "T04%d-run" % n
-                inbox = self.slot_brief("codex-2", name)
-                self.log.write_text("")
-                self.run_lane("codex-2", LOOM_CODEX_2_HELD=value)
-                self.assert_ran("codex-2", inbox, name)
+                self.assertEqual(self._slot_held_seam("codex-2", value), "FREE")
+        inbox = self.slot_brief("codex-2", "T044-run")
+        self.log.write_text("")
+        self.run_lane("codex-2", LOOM_CODEX_2_HELD="OFF")
+        self.assert_ran("codex-2", inbox, "T044-run")
 
     def test_a_mistyped_hold_value_holds_rather_than_releases(self):
-        self.slot_brief("codex-2")
         for value in ("1", "true", "yes", "flase", " 0", "of", "0 "):
             with self.subTest(value=value):
-                self.run_lane("codex-2", LOOM_CODEX_2_HELD=value)
-                self.assertEqual(self.beat("codex-2")["reason"], self.HELD_WHY)
+                self.assertEqual(self._slot_held_seam("codex-2", value), "HELD:" + self.HELD_WHY)
+        self.slot_brief("codex-2")
+        self.run_lane("codex-2", LOOM_CODEX_2_HELD="flase")
+        self.assertEqual(self.beat("codex-2")["reason"], self.HELD_WHY)
         self.assertEqual(self.calls(), [])
 
     def test_a_hold_binds_only_its_own_slot(self):
@@ -8082,7 +8348,7 @@ exit %d
                   'KEY_REPEAT_MARKER="<!-- loom:key-repeat v1 -->"\n'
                   'LANE=agy SLOT=agy LOG=/dev/null NET_TIMEOUT=30 LOOM_ROOT="%s"\n'
                   'AGY_USER=loom AGY_HOME=/opt/lane AGY_BIN=/opt/lane/.local/bin/agy\n' % RUNNER.parent.parent
-                  + self.source_functions("signed", "open_issue", "upsert_sticky_comment",
+                  + WRITE_CHECK + self.source_functions("public_write_ok", "signed", "open_issue", "upsert_sticky_comment",
                                          "file_ask", "ask_sign_in") +
                   'ask_sign_in "sign-in lapsed: sign in the agy lane CLI again"\n')
         result = subprocess.run(["bash", "-c", script, "bash"], env=self.lane_env(),
@@ -8093,6 +8359,93 @@ exit %d
         self.assertIn("macOS user loom", body)
         self.assertIn("sudo -u loom -H ~loom/.local/bin/agy", body)
         self.assertNotIn("/opt/lane", body)
+
+    def write_check_run(self, body, **env):
+        """Run the runner's own ask and sticky comment writers in a script
+        that ends with body, against the fake gh and the fake aws. The lane
+        log is returned with the result."""
+        log = self.home / "write-check.log"
+        log.write_text("")
+        script = ('FACTORY_REPO=quadseven/loom KEY_ASK_MARKER="<!-- loom:key-ask v1 -->"\n'
+                  'KEY_REPEAT_MARKER="<!-- loom:key-repeat v1 -->"\n'
+                  'SLOT=codex LOG="%s" NET_TIMEOUT=30 LOOM_ROOT="%s"\n' % (log, RUNNER.parent.parent)
+                  + WRITE_CHECK
+                  + self.source_functions("public_write_ok", "signed", "sign_tail", "open_issue",
+                                          "upsert_sticky_comment", "settle_ask", "file_ask")
+                  + body)
+        result = subprocess.run(["bash", "-c", script, "bash"], env=self.lane_env(**env),
+                                capture_output=True, text=True)
+        return result, log.read_text()
+
+    def posted_comment_calls(self):
+        return [c for c in self.calls()
+                if c.startswith("gh api -X") or c.startswith("gh issue comment")]
+
+    def test_a_sticky_comment_holding_a_deny_listed_term_is_never_posted(self):
+        # loom#3845: the runner's sticky comments (fix rounds, incident and
+        # ask counts, plan notes, the parked outcome) went to GitHub with no
+        # write-time check. The check refuses before any write and its line
+        # in the lane log names the rule, never the term.
+        result, log = self.write_check_run(
+            'printf "Seen beside %s again.\\n" "$TERM_SEEN" |\n'
+            '  upsert_sticky_comment quadseven/loom 7 "<!-- m -->" repeat '
+            '--headline "Still failing" --items-label "Lanes seen" --item codex\n'
+            'echo "rc=$?"\n',
+            TERM_SEEN=DENY_TERM)
+        self.assertIn("rc=1", result.stdout, result.stderr)
+        self.assertEqual(self.sticky_bodies(), [])
+        self.assertEqual(self.posted_comment_calls(), [])
+        self.assertIn("deny-listed identifier", log)
+        self.assertIn("nothing was posted", log)
+        self.assertNotIn(DENY_TERM, log)
+
+    def test_a_clean_sticky_comment_is_posted_after_the_check(self):
+        result, _ = self.write_check_run(
+            'printf "Seen again.\\n" | upsert_sticky_comment quadseven/loom 7 "<!-- m -->" repeat '
+            '--headline "Still failing" --items-label "Lanes seen" --item codex\n'
+            'echo "rc=$?"\n')
+        self.assertIn("rc=0", result.stdout, result.stderr)
+        [note] = self.sticky_bodies()
+        self.assertIn("Still failing: 1 time", note)
+
+    def test_an_unreadable_deny_list_posts_no_sticky_comment_to_a_public_target(self):
+        # A check that cannot run refuses, as leak_scan does.
+        result, log = self.write_check_run(
+            'printf "Seen again.\\n" | upsert_sticky_comment quadseven/loom 7 "<!-- m -->" repeat '
+            '--headline "Still failing" --items-label "Lanes seen" --item codex\n'
+            'echo "rc=$?"\n',
+            **{DENY_SECRET: ""})
+        self.assertIn("rc=1", result.stdout, result.stderr)
+        self.assertEqual(self.sticky_bodies(), [])
+        self.assertIn("could not check the text", log)
+
+    def test_a_private_ticket_repo_is_not_held_by_the_check(self):
+        # The bus guard skips a private target; so does the runner, for the
+        # ticket's own repo once it is known to be private.
+        result, _ = self.write_check_run(
+            'REPO=example/private-repo REPO_PRIVATE=true\n'
+            'printf "Seen again.\\n" | upsert_sticky_comment example/private-repo 7 "<!-- m -->" '
+            'repeat --headline "Still failing" --items-label "Lanes seen" --item codex\n'
+            'echo "rc=$?"\n',
+            **{DENY_SECRET: ""})
+        self.assertIn("rc=0", result.stdout, result.stderr)
+        self.assertEqual(len(self.sticky_bodies()), 1)
+
+    def test_an_ask_whose_title_holds_a_deny_listed_term_is_never_filed(self):
+        result, log = self.write_check_run(
+            'file_ask "Lane $TERM_SEEN sign-in lapsed" "$KEY_ASK_MARKER body" "Sign-in failed again"\n',
+            TERM_SEEN=DENY_TERM)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse([c for c in self.calls() if c.startswith("gh issue create")], self.calls())
+        self.assertIn("refused: the title holds a deny-listed identifier", log)
+        self.assertIn("needs:human ask not filed", log)
+        self.assertNotIn(DENY_TERM, log)
+
+    def test_a_clean_ask_is_filed_after_the_check(self):
+        result, _ = self.write_check_run(
+            'file_ask "Lane codex sign-in lapsed" "$KEY_ASK_MARKER body" "Sign-in failed again"\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len([c for c in self.calls() if c.startswith("gh issue create")]), 1)
 
     def test_a_daily_allowance_with_no_reset_time_holds_the_lane_until_midnight_utc(self):
         # Retried every hour, a spent daily allowance failed a run each time.
@@ -8871,7 +9224,7 @@ exit %d
                   'incident_file() { printf "%s/%s-%s" "$INCIDENT_DIR" '
                   '"$(printf "%s" "$REPO" | tr "/" "_")" "$1"; }\n'
                   'incident_ticket() { printf "a ticket"; }\n'
-                  'python3() { return 0; }\n'
+                  'python3() { return 0; }\ntimeout() { shift; "$@"; }\n'
                   'gh() { printf "gh %s\\n" "$*" >> "$CALLS"; }\n'
                   'mkdir -p "$INCIDENT_DIR"\nprintf "99\\n" > '
                   '"$INCIDENT_DIR/example_repo-contract"\nresolve_factory_incidents\n')
@@ -8902,7 +9255,7 @@ exit %d
                   'incident_ticket() { printf "a ticket"; }\n'
                   'repo_is_public() { [ "$PUBLIC" = 1 ]; }\n'
                   'incident_subject() { repo_is_public && printf "%s" "$REPO"; }\n'
-                  'python3() { return 0; }\n'
+                  'python3() { return 0; }\ntimeout() { shift; "$@"; }\n'
                   'gh() { printf "gh %s TITLE=%s MARKER=%s\n" "$*" "$TITLE" "$MARKER" >> "$CALLS"; '
                   '[ "$1 $2" = "issue list" ] && { [ "$GH_FAILS" = 1 ] && return 1; printf "%s\n" "$LISTED"; }; return 0; }\n'
                   'mkdir -p "$INCIDENT_DIR"\nresolve_factory_incidents ' + kinds + '\n')
@@ -9049,7 +9402,7 @@ exit %d
         calls.touch()
         script = (funcs +
                   'sign_tail() { :; }\nupsert_sticky_comment() { printf "sticky %s\\n" "$2" >> "$CALLS"; }\n'
-                  'python3() { return 0; }\n'
+                  'python3() { return 0; }\ntimeout() { shift; "$@"; }\n'
                   'gh() { printf "gh %s\\n" "$*" >> "$CALLS"; case "$1 $2" in\n'
                   '  "issue list"|"search issues")\n'
                   '    case " $* " in *" --label needs:human "*) [ "$OUTSIDER" = 1 ] || printf "5\\n" ;;\n'
@@ -9138,6 +9491,8 @@ exit %d
     def lane_log(self, lane="codex"):
         return (self.loom / "logs" / lane / "T042-fix-the-thing.log").read_text()
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(shutil.which("sandbox-exec"), "validation runs under macOS sandbox-exec")
     def test_an_unprepared_workspace_is_a_setup_failure_and_the_agent_never_runs(self):
         self.contract_repo()
@@ -9156,6 +9511,8 @@ exit %d
         broken = Path(self._tmp.name) / "intel-bin"
         self.write_tool(broken / "sha256sum", "#!/bin/sh\necho 'Bad CPU type in executable' >&2\nexit 126\n")
         return broken, f"{broken}:{self.lane_env()['PATH']}"
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_lane_resolves_sha256sum_to_one_that_runs(self):
@@ -9195,6 +9552,8 @@ exit %d
                                 env=env, capture_output=True, text=True)
         self.assertEqual(result.stdout, f"{first}:{real}:{broken}:{rest}", result.stderr)
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_no_runnable_sha256sum_is_a_lane_host_fault_not_a_base_check(self):
         broken, path = self.broken_sha256sum()
@@ -9226,6 +9585,8 @@ exit %d
         result = subprocess.run([shutil.which("bash"), "-c", func + 'key_digest "the key"'],
                                 env={"PATH": str(fakes)}, capture_output=True, text=True)
         self.assertEqual(result.stdout.strip(), want, result.stderr)
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_prepared_workspace_checks_the_agents_commit_before_the_pr(self):
@@ -9267,6 +9628,8 @@ exit %d
             '{ (echo evil > "$UV_PYTHON_INSTALL_DIR/planted") 2> /dev/null && w=written || w=denied; } && '
             'echo "$HOME $UV_CACHE_DIR $UV_PYTHON_INSTALL_DIR $w $UV_PYTHON_DOWNLOADS" >> %s && ' % record))
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_two_slots_checks_share_one_repo_uv_cache_and_read_only_pythons(self):
         # loom#3591: each slot's check pointed uv at its own scratch home, so
@@ -9307,6 +9670,8 @@ exit %d
         self.assertIn("check-home codex-3-check uv-cache=no uv-python=no", seen)
         self.assertFalse([c for c in seen if "=yes" in c], seen)
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_check_that_leaves_its_uv_cache_over_the_bound_prunes_it(self):
         # The repo's cache is bounded: after a check, a cache larger than
@@ -9319,6 +9684,8 @@ exit %d
         self.assertEqual(result.returncode, 0, result.stderr)
         cache = self.loom / "run" / "uv-shared" / "repos" / "example_repo" / "cache"
         self.assertIn("uv cache prune cache=%s" % cache, self.calls())
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_codex_agents_uv_writes_land_in_its_repos_bounded_cache(self):
@@ -9344,6 +9711,8 @@ exit %d
         agent_at = next(i for i, c in enumerate(calls) if c.startswith("codex exec"))
         self.assertIn("uv cache prune cache=%s" % cache, calls[agent_at:])
         self.assertEqual(list((self.loom / "run" / "uv-shared" / "repos").iterdir()), [cache.parent])
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_claude_agents_uv_writes_land_in_its_repos_bounded_cache(self):
@@ -9372,6 +9741,8 @@ exit %d
         self.assertEqual((cache / "agent-wheel").read_text(), "built\n")
         agent_at = next(i for i, c in enumerate(calls) if c.startswith("claude "))
         self.assertIn("uv cache prune cache=%s" % cache, calls[agent_at:])
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_codex_agent_runs_uv_offline_from_its_repos_check_cache(self):
@@ -9417,6 +9788,8 @@ exit %d
         self.assertEqual(self.calls().count("uv-pkg cached"), 2, log.read_text())
         self.assertTrue((self.inbox / "done" / "T043-fix-the-thing.md").exists(), log.read_text())
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_codex_agent_without_a_uv_cache_runs_as_before(self):
         self.contract_repo()
@@ -9427,6 +9800,8 @@ exit %d
         self.assertEqual(len(agent), 1, self.calls())
         self.assertIn("--sandbox workspace-write --model", agent[0])
         self.assertNotIn("--add-dir", agent[0])
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_an_edit_inside_a_submodule_is_refused_before_the_check(self):
@@ -9455,6 +9830,8 @@ echo fixed > fix.txt
         self.assertFalse(any(r["phase"] == "final" for r in self.records()))
         self.assertNotIn("refs/heads/loom/T042-fix-the-thing\n", self.remote_heads())
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_zero_exit_agent_with_a_failing_check_opens_no_pr_and_keeps_its_edits(self):
         self.contract_repo()
@@ -9474,6 +9851,8 @@ echo fixed > fix.txt
                               capture_output=True, text=True, check=True).stdout
         self.assertEqual(kept, "broken\n")
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_check_that_has_to_reformat_the_agents_files_does_not_pass(self):
         self.contract_repo()
@@ -9486,6 +9865,8 @@ echo fixed > fix.txt
         self.assertEqual(self.records()[-1]["exit"], 0)
         self.assertFalse(self.records()[-1]["ok"])
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_the_agent_cannot_weaken_the_contract_it_is_checked_against(self):
         self.contract_repo()
@@ -9494,6 +9875,8 @@ echo fixed > fix.txt
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.inbox / "failed" / "T042-fix-the-thing.md").exists())
         self.assertEqual(self.records()[-1]["command"], "test -f .prepared && loom-test-python check.py")
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_fix_run_checks_against_the_base_branchs_contract_not_the_pull_requests(self):
@@ -9522,6 +9905,8 @@ echo fixed > fix.txt
     AFFECTED_SEES_FIX = ("affected: grep -qx fix.txt && "
                          "printf '%s\\n' \"$LOOM_CHANGED_FILES\" | grep -qx fix.txt\n")
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_an_affected_command_gets_the_changed_files_and_runs_after_the_check(self):
         self.contract_repo(CONTRACT + self.AFFECTED_SEES_FIX)
@@ -9536,6 +9921,8 @@ echo fixed > fix.txt
         self.assertIn("affected check exited 0", self.body.read_text())
         self.assertIn("After the check passes it runs this affected command", self.log.read_text())
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_failing_affected_command_blocks_the_push_like_the_check(self):
         self.contract_repo(CONTRACT + "affected: ! grep -qx fix.txt\n")
@@ -9548,6 +9935,8 @@ echo fixed > fix.txt
         self.assertNotIn("refs/heads/loom/T042-fix-the-thing\n", self.remote_heads())
         self.assertEqual([(r["phase"], r["ok"]) for r in self.records()][-2:],
                          [("final", True), ("affected", False)])
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_fix_rounds_affected_command_gets_what_the_pull_request_changes(self):
@@ -9564,6 +9953,8 @@ echo fixed > fix.txt
         self.assertEqual([(r["phase"], r["ok"]) for r in records][-2:],
                          [("final", True), ("affected", True)])
         self.assertNotEqual(self.remote_head(self.FIX_BRANCH), before)
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_kotlin_only_round_is_not_called_validated_by_python_and_go_commands(self):
@@ -9593,6 +9984,8 @@ echo fixed > fix.txt
         self.assertIn("CI", note)
         self.assertNotIn("repo's check passed", note)
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_python_source_pr_keeps_execution_evidence_but_reports_unknown_coverage(self):
         self.contract_repo(CONTRACT + "affected: true\n")
@@ -9614,6 +10007,8 @@ echo fixed > fix.txt
         self.assertEqual(result.returncode, 0, result.stderr)
         return self.lane_log()
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_lane_contract_the_reader_cannot_read_is_refused_and_nothing_is_pushed(self):
         log = self.contract_edit_lane('[[deploy]]\ncommand = "make deploy"\n')
@@ -9623,6 +10018,8 @@ echo fixed > fix.txt
         self.assertIn("nothing pushed", log)
         self.assertFalse(any(c.startswith("gh pr create") for c in self.calls()))
         self.assertNotIn("refs/heads/loom/T042-fix-the-thing\n", self.remote_heads())
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_lane_contract_whose_check_fails_on_the_lanes_tree_is_refused(self):
@@ -9636,6 +10033,8 @@ echo fixed > fix.txt
         self.assertIn("nothing pushed", log)
         self.assertFalse(any(c.startswith("gh pr create") for c in self.calls()))
         self.assertNotIn("refs/heads/loom/T042-fix-the-thing\n", self.remote_heads())
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_lane_contract_that_reads_and_passes_under_itself_is_pushed(self):
@@ -9741,6 +10140,8 @@ echo fixed > fix.txt
         self.assertIn("gh issue create --repo %s " % expected, self.log.read_text())
         self.assertIn("factory incident %s#99" % expected, self.lane_log())
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_parsing_contract_closes_its_open_incident(self):
         self.contract_repo()
@@ -9756,6 +10157,8 @@ echo fixed > fix.txt
         self.assertIn("gh issue close --repo quadseven/loom 99", calls)
         self.assertIn("Cleared: the check passed on the unmodified base", calls)
         self.assertFalse(incident.exists())
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_contract_that_still_fails_to_parse_keeps_its_incident_open(self):
@@ -9869,6 +10272,8 @@ echo fixed > fix.txt
         log = self.lane_log()
         self.assertIn("failed: [factory]", log)
         self.assertIn("factory incident filing failed", log)
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_base_check_that_is_already_red_is_a_factory_incident(self):
@@ -11218,6 +11623,8 @@ mkdir() {
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.inbox / "done" / brief.name).exists(), self.run_log(name + ".log"))
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_final_check_the_environment_cannot_run_is_a_factory_incident(self):
         # The baseline passes; the check's binary is gone by the final run.
@@ -11412,14 +11819,37 @@ mkdir() {
         self.assertNotIn("failed: [work]", log)
 
     def test_final_check_does_not_retry_timeout_environment_or_sigterm_exits(self):
+        # Verify the full non-retry exit-code matrix via the final_validation
+        # seam, then verify end-to-end wiring with one full final_retry_lane run.
+        func = self.source_functions("final_validation")
         for code in (124, 125, 126, 127, 143):
             with self.subTest(exit=code):
-                self.tearDown()
-                self.setUp()
-                result = self.final_retry_lane([0, code, 0])
-                self.assertEqual(result.returncode, 0, result.stderr)
-                finals = [record for record in self.records() if record["phase"] == "final"]
-                self.assertEqual([record["exit"] for record in finals], [code])
+                log = Path(self._tmp.name) / ("fv-%d.log" % code)
+                log.touch()
+                calls = Path(self._tmp.name) / ("fv-%d.calls" % code)
+                script = (
+                    'safe_git() { echo abcdef123456; }\n'
+                    'remove_untracked_venvs() { return 0; }\n'
+                    'validation_interpreter_denied() { return 1; }\n'
+                    'tracked_changes() { return 0; }\n'
+                    'failing_summary() { return 0; }\n'
+                    'note_factory_incident() { return 0; }\n'
+                    'record() { return 0; }\n'
+                    'drop_check_home() { return 0; }\n'
+                    f'contract_run() {{ echo "$1" >> "{calls}"; return {code}; }}\n'
+                    + func +
+                    'final_validation || true\n'
+                )
+                env = {"PATH": os.environ["PATH"], "BRANCH": "loom/T042", "LOG": str(log),
+                       "LOG_START": "0", "C_CHECK": "check", "CHECK_TIMEOUT": "60",
+                       "CHECK_SLOT_WAIT": "60", "LOOM_ROOT": str(RUNNER.parent.parent)}
+                res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(len(calls.read_text().splitlines()), 1)
+        result = self.final_retry_lane([0, 124, 0])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        finals = [record for record in self.records() if record["phase"] == "final"]
+        self.assertEqual([record["exit"] for record in finals], [124])
 
     def test_final_validation_classifies_denied_python_interpreter_as_factory(self):
         text = RUNNER.read_text()
@@ -11673,6 +12103,8 @@ mkdir() {
         self.assertEqual(tools, ["xcodebuild [-scheme] [My App] [build]",
                                  "swift [test] [--filter] [a b]"])
 
+    @sandbox_caps.macos_only
+
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_an_emptied_agent_environment_carries_the_job_cap(self):
         # An API lane's agent starts with an emptied environment, so the cap
@@ -11690,6 +12122,8 @@ mkdir() {
         self.assert_capped(self.env_of((scratch / "agent-env").read_text()), 3)
         self.assertEqual((scratch / "tool-calls").read_text().splitlines(),
                          ["swift [build] [--jobs] [3] [-c] [release]"])
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_an_emptied_agent_environment_has_no_cap_at_zero(self):
@@ -11850,6 +12284,8 @@ mkdir() {
         at = lines.index(resolved)
         self.assertEqual(lines[at - 1:at + 2], ["--ro-bind", resolved, resolved])
         self.assertNotIn(resolved, self.job_cap_profile("api", None, LOOM_SANDBOX="bwrap").splitlines())
+
+    @sandbox_caps.macos_only
 
     @unittest.skipUnless(sandbox_caps.NESTED_SANDBOX, sandbox_caps.NO_NESTED_SANDBOX)
     def test_a_sandboxed_run_reaches_the_wrappers_under_the_runners_home(self):

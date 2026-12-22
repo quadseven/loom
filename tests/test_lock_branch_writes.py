@@ -148,25 +148,62 @@ class ReleaseWriteTest(unittest.TestCase):
         record_steps(gh, "lock", "status", "merge")
         newer = gh.head
         waits: List[float] = []
-        # release reads the holder, then the ref it writes from: that one is old.
-        gh.stale, gh.behind = 0, 2
-
-        real = gh._git
-
-        def lagging(method: str, path: str, body: Any):
-            if method == "GET" and "/git/ref/heads/" in path:
-                lagging.reads += 1
-                if lagging.reads == 2:
-                    return reply({"object": {"sha": gh.heads[-3]}})
-            return real(method, path, body)
-        lagging.reads = 0
-        gh._git = lagging
+        # release reads the head once per try; the first read is two writes old.
+        gh.stale, gh.behind = 1, 2
         self.assertTrue(lock.release(gh, LOCK_REPO, "muse", sleep=waits.append))
         self.assertTrue(gh.descends(gh.head, newer))
         self.assertEqual(gh.steps(), ["lock", "status", "merge"])
         self.assertIn("expires=", gh.commits[gh.head]["message"])
         self.assertEqual(waits, [lock.WRITE_RETRY_WAITS[0]])
         self.assertTrue(all(p["force"] is False for p in gh.patches))
+
+    def test_a_peer_takeover_before_patch_retries_and_leaves_the_peer_lock_live(self):
+        gh = GitGH(holder="muse")
+        waits: List[float] = []
+        peer_expires = START + timedelta(hours=2)
+        peer_message = "holder=dot expires=%s acquired=%s" % (
+            stamp(peer_expires), stamp(START + timedelta(minutes=5)))
+        peer_head = "c_peer"
+        real = gh._git
+        taken = False
+
+        def takeover_before_patch(method: str, path: str, body: Any):
+            nonlocal taken
+            if method == "PATCH" and not taken:
+                taken = True
+                gh.commits[peer_head] = {
+                    "message": peer_message, "tree": {"sha": "tree"}, "parents": [gh.head]}
+                gh.head = peer_head
+                gh.heads.append(peer_head)
+            return real(method, path, body)
+
+        gh._git = takeover_before_patch
+        self.assertFalse(lock.release(gh, LOCK_REPO, "muse", sleep=waits.append))
+        self.assertEqual(gh.head, peer_head)
+        current = lock._holder_from(gh.commits[gh.head]["message"])
+        self.assertEqual(current.name, "dot")
+        self.assertEqual(current.expires, peer_expires)
+        self.assertEqual(waits, [lock.WRITE_RETRY_WAITS[0]])
+        self.assertEqual(len(gh.patches), 1)
+        self.assertTrue(all(p["force"] is False for p in gh.patches))
+
+    def test_release_rewrites_expires_only_on_the_first_line(self):
+        gh = GitGH(holder="muse")
+        note_line = 'loom:tick={"step":"merge","note":"keep expires=2099-01-01T00:00:00Z intact"}'
+        gh.commits[gh.head]["message"] += "\n" + note_line
+        self.assertTrue(lock.release(gh, LOCK_REPO, "muse", sleep=lambda _: None))
+        message = gh.commits[gh.head]["message"]
+        lines = message.splitlines()
+        self.assertEqual(lines[1], note_line)
+        current = lock._holder_from(message)
+        self.assertEqual(current.name, "muse")
+        self.assertFalse(current.live(datetime.now(timezone.utc) + timedelta(seconds=1)))
+
+    def test_release_returns_false_when_head_commit_returns_404(self):
+        gh = GitGH(holder="muse")
+        gh.commits.clear()
+        self.assertFalse(lock.release(gh, LOCK_REPO, "muse", sleep=lambda _: None))
+        self.assertEqual(gh.patches, [])
 
 
 if __name__ == "__main__":

@@ -7,10 +7,12 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from lanes.evidence.serve import _capped_payload, _safe_items, make_handler
+from lanes.evidence import serve
+from lanes.evidence.serve import MAX_BYTES, MAX_ITEMS, _capped_payload, _safe_items, make_handler
 from tests import sandbox_caps
 from tests.local_http import LocalHTTPServer
 
@@ -22,10 +24,91 @@ class EvidenceTextSafetyTest(unittest.TestCase):
         self.assertEqual(safe, ["ordinary evidence"])
         self.assertEqual(dropped, 2)
 
+    def test_safe_items_stops_validating_once_limit_is_reached(self):
+        items = [
+            "Bearer abcdefghijklmnop",
+            "ok-1",
+            "service.internal failed",
+            "ok-2",
+            "ok-3",
+            "tail-unvalidated",
+        ]
+        checked = []
+        real_check = serve.text.check
+
+        def spy_check(value):
+            checked.append(value)
+            return real_check(value)
+
+        with patch.object(serve.text, "check", side_effect=spy_check):
+            safe, dropped = _safe_items(items, limit=2)
+        self.assertEqual(safe, ["ok-1", "ok-2"])
+        self.assertEqual(dropped, 4)
+        self.assertEqual(len(checked), 4)
+
+    def test_safe_items_zero_or_negative_limit_skips_validation(self):
+        with patch.object(serve.text, "check") as mocked_check:
+            self.assertEqual(_safe_items(["a", "b"], limit=0), ([], 2))
+            self.assertEqual(_safe_items(["a", "b"], limit=-5), ([], 2))
+        mocked_check.assert_not_called()
+
     def test_item_cap_counts_omitted_lines(self):
         payload = _capped_payload("lines", ["event"] * 201, 0)
         self.assertEqual(len(payload["lines"]), 200)
         self.assertEqual(payload["dropped"], 1)
+
+    def test_capped_payload_handles_dropped_digit_boundaries(self):
+        # Empty envelope with 1-digit dropped: {"lines": [], "dropped": 9} (27 bytes).
+        # With 2-digit dropped: {"lines": [], "dropped": 10} (28 bytes).
+        # Case A: final_dropped stays 1 digit (9) while max_dropped is 2 digits (10).
+        # A single item whose JSON length fills MAX_BYTES exactly for dropped=9 must be kept.
+        overhead_one_digit = len(json.dumps({"lines": [], "dropped": 9}, ensure_ascii=True).encode("utf-8"))
+        exact_item = "a" * (MAX_BYTES - overhead_one_digit - 2)
+        payload = _capped_payload("lines", [exact_item], 9)
+        self.assertEqual(payload["lines"], [exact_item])
+        self.assertEqual(payload["dropped"], 9)
+        self.assertEqual(len(json.dumps(payload, ensure_ascii=True).encode("utf-8")), MAX_BYTES)
+
+        # Case B: base_dropped is 9 (1 digit), 2 items supplied so max_dropped is 11 (2 digits).
+        # Item 1 fits at dropped=9 (exact MAX_BYTES), item 2 overflows, so final_dropped becomes 10
+        # (+1 byte for the extra digit), forcing the guard loop to pop item 1.
+        payload = _capped_payload("lines", [exact_item, "extra"], 9)
+        self.assertEqual(payload["lines"], [])
+        self.assertEqual(payload["dropped"], 11)
+        self.assertLessEqual(len(json.dumps(payload, ensure_ascii=True).encode("utf-8")), MAX_BYTES)
+
+        # Case C: Item 1 leaves 1 byte spare at dropped=9, so with dropped=10 it fits at exact MAX_BYTES.
+        spare_item = "b" * (MAX_BYTES - overhead_one_digit - 3)
+        payload = _capped_payload("lines", [spare_item, "extra"], 9)
+        self.assertEqual(payload["lines"], [spare_item])
+        self.assertEqual(payload["dropped"], 10)
+        self.assertEqual(len(json.dumps(payload, ensure_ascii=True).encode("utf-8")), MAX_BYTES)
+
+    def test_capped_payload_rejects_oversized_metadata_and_drops_oversized_first_item(self):
+        with self.assertRaisesRegex(ValueError, "evidence response metadata exceeds the byte cap"):
+            _capped_payload("lines", ["ok"], 0, extra="m" * MAX_BYTES)
+
+        payload = _capped_payload("lines", ["x" * MAX_BYTES, "ok"], 3)
+        self.assertEqual(payload["lines"], [])
+        self.assertEqual(payload["dropped"], 5)
+        self.assertLessEqual(len(json.dumps(payload, ensure_ascii=True).encode("utf-8")), MAX_BYTES)
+
+    def test_capped_payload_bounds_json_dumps_calls_on_oversized_items(self):
+        items = ["x" * 1000 for _ in range(MAX_ITEMS)]
+        calls = 0
+        real_dumps = serve.json.dumps
+
+        def counting_dumps(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return real_dumps(*args, **kwargs)
+
+        with patch.object(serve.json, "dumps", side_effect=counting_dumps):
+            payload = _capped_payload("lines", items, 0)
+        self.assertLessEqual(len(json.dumps(payload, ensure_ascii=True).encode("utf-8")), MAX_BYTES)
+        self.assertEqual(len(payload["lines"]) + payload["dropped"], MAX_ITEMS)
+        # Linear: 1 empty envelope + (len(kept) + 1) item measurements + 1-2 final guard checks.
+        self.assertLessEqual(calls, len(payload["lines"]) + 4)
 
 
 @unittest.skipUnless(sandbox_caps.LOCALHOST, sandbox_caps.NO_LOCALHOST)

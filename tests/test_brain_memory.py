@@ -5,6 +5,7 @@ brain reads first."""
 from __future__ import annotations
 
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -593,6 +594,49 @@ class FetchRetryTest(unittest.TestCase):
                     "https://dashboard.example.com/api/brain/handoff", "TOKEN")
         self.assertIn("failed to connect", str(ctx.exception))
         self.assertEqual(len(attempts), 3)  # initial + 2 retries
+
+    def test_fetch_retries_a_body_cut_off_mid_read_then_succeeds(self):
+        attempts = []
+        packet = {"ticks": [], "commitments": [], "rules": []}
+
+        def fake_open(req, timeout):
+            attempts.append(req.full_url)
+            if len(attempts) < 3:
+                resp = self._make_resp(200, b"")
+                resp.read.side_effect = http.client.IncompleteRead(b'{"ticks"', 40)
+                return resp
+            return self._make_resp(200, json.dumps(packet).encode())
+
+        with mock.patch.object(brain_memory._OPENER, "open", fake_open):
+            result = brain_memory.fetch_json(
+                "https://dashboard.example.com/api/brain/handoff", "TOKEN", retry_delays=(0, 0))
+        self.assertEqual(result, packet)
+        self.assertEqual(len(attempts), 3)
+
+    def test_fetch_body_cut_off_every_time_raises_os_error(self):
+        attempts = []
+
+        def fake_open(req, timeout):
+            attempts.append(req.full_url)
+            raise http.client.RemoteDisconnected("Remote end closed connection without response")
+
+        def cut_off(req, timeout):
+            attempts.append(req.full_url)
+            resp = self._make_resp(200, b"")
+            resp.read.side_effect = http.client.IncompleteRead(b"", 10)
+            return resp
+
+        for opener in (fake_open, cut_off):
+            attempts.clear()
+            with mock.patch.object(brain_memory._OPENER, "open", opener):
+                # The station's handoff and the usage read catch OSError only.
+                with self.assertRaises(OSError) as ctx:
+                    brain_memory.fetch_json(
+                        "https://dashboard.example.com/api/brain/handoff", "TOKEN",
+                        retry_delays=(0, 0))
+            self.assertIn("failed to connect", str(ctx.exception))
+            self.assertNotIn("dashboard.example.com", str(ctx.exception))
+            self.assertEqual(len(attempts), 3)
 
     def test_fetch_does_not_retry_on_http_error(self):
         attempts = []
