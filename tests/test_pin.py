@@ -399,6 +399,19 @@ class PinnedModeTest(unittest.TestCase):
         self.assertTrue(any(call[1] == "/repos/%s/git/ref/heads/main" % SOURCE
                             for call in gh.calls))
 
+    def test_pinned_mode_names_the_source_repo_from_the_status_repo(self):
+        """The cluster pod sets LOOM_STATUS_REPO but not LOOM_SELF_REPO."""
+        gh = FakeGitHub()
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(tmp)
+        with self.pinned_env(), mock.patch.dict(os.environ, {
+                "LOOM_SELF_REPO": "", "LOOM_STATUS_REPO": SOURCE}):
+            self.assertEqual(pin.main(gh, lambda _: b"archive"), 0)
+        self.assertEqual(gh.created, 1)
+
     def test_default_head_rejects_a_default_branch_that_is_not_a_commit(self):
         gh = FakeGitHub()
         gh.source_head = "not-a-sha"
@@ -432,6 +445,33 @@ class PinAuthTest(unittest.TestCase):
                     os.environ.pop(name, None)
                 else:
                     os.environ[name] = saved[name]
+
+
+class PinClientAuthTest(unittest.TestCase):
+    """The cluster station holds the station App and no personal token."""
+
+    APP = {"LOOM_GITHUB_APP_ID": "1", "LOOM_GITHUB_APP_INSTALLATION_ID": "1",
+           "LOOM_GITHUB_APP_KEY_SSM": "/example/ssm"}
+
+    def test_without_a_personal_token_the_pin_pass_uses_the_station_app(self):
+        env = dict(self.APP, LOOM_GITHUB_TOKEN="", GITHUB_TOKEN="")
+        with mock.patch.dict(os.environ, env), \
+                mock.patch("bus.github.subprocess.run", side_effect=OSError("no gh")):
+            self.assertEqual(pin._pin_client().auth, "app")
+
+    def test_a_personal_token_still_wins_over_the_app(self):
+        env = dict(self.APP, LOOM_GITHUB_TOKEN="personal-token")
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(pin._pin_client().auth, "token")
+
+    def test_with_neither_the_pin_pass_reports_no_token(self):
+        env = {"LOOM_GITHUB_APP_ID": "", "LOOM_GITHUB_APP_INSTALLATION_ID": "",
+               "LOOM_GITHUB_APP_KEY_SSM": "", "LOOM_GITHUB_APP_KEY_FILE": "",
+               "LOOM_GITHUB_TOKEN": "", "GITHUB_TOKEN": ""}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch("bus.github.subprocess.run", side_effect=OSError("no gh")):
+            with self.assertRaises(GitHubError):
+                pin._pin_client()
 
 
 if __name__ == "__main__":

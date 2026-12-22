@@ -12,7 +12,8 @@ import urllib.request
 from typing import Callable
 from urllib.parse import quote, urlsplit
 
-from .github import GitHub, GitHubError, token_from_env
+from .github import GitHub, GitHubError, auth_from_env, token_from_env
+from .home_repo import home_repo
 from .hunt_plan import problems
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
@@ -297,12 +298,17 @@ def run(gh: GitHub, source: str, revision: str, check: str,
 def _pin_client() -> GitHub:
     """The GitHub client the pin pass uses.
 
-    The pin pull request is opened on the deployment repo, whose
-    collaborator-only self-hosted trust gate rejects the GitHub App
-    installation token (loom#612). It is opened with the operator's personal
-    token instead, so the trust gate passes and the pin pull request can merge.
+    A personal token (LOOM_GITHUB_TOKEN or GITHUB_TOKEN) wins when one is set:
+    the Mac station opens the pin pull request with it. The cluster station
+    holds no personal token, so it opens the pin pull request as its own
+    GitHub App: the deployment repo's trust gate admits that App for a pull
+    request that changes only the pin file (loom#3864). With neither, the
+    `gh` login is the last resort, as in token_from_env.
     """
-    return GitHub(token_from_env())
+    for name in ("LOOM_GITHUB_TOKEN", "GITHUB_TOKEN"):
+        if os.environ.get(name, "").strip():
+            return GitHub(token_from_env())
+    return GitHub(auth_from_env())
 
 
 def default_head(gh: GitHub, source: str) -> str:
@@ -324,7 +330,10 @@ def main(gh: GitHub | None = None,
          fetch: Callable[[str], bytes] = download) -> int:
     try:
         specs = targets(os.environ["LOOM_PIN_TARGETS"])
-        source = os.environ["LOOM_SELF_REPO"]
+        # The pinned pod sets LOOM_STATUS_REPO, not LOOM_SELF_REPO.
+        source = home_repo()
+        if not source:
+            raise ValueError("no source repo: set LOOM_SELF_REPO or LOOM_STATUS_REPO")
         gh = gh or _pin_client()
         if os.environ.get("LOOM_DEPLOY", "1") == "0":
             revision = default_head(gh, source)
