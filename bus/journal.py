@@ -501,6 +501,31 @@ def record_event(gh: GitHub, repo: str, issue_number: int, text: str,
     return post(gh, repo, issue_number, body, holder=who, now=when)
 
 
+def diverter(gh: GitHub, homes: Callable[[str], Optional[int]], holder: str,
+             now: Optional[Callable[[], datetime]] = None
+             ) -> Callable[[str, int, str, str], Optional[Any]]:
+    """The journal route the station registers on its GitHub client as
+    `journal_route` (notify.post, loom#3856). It takes (repo, number, body,
+    kind) of a non-terminal note and appends one event line, naming the
+    ticket and the kind and carrying the whole note, to `holder`'s daily
+    journal on the repo's goal home. `homes(repo)` is that goal home's issue
+    number, or None when the repo has none: the route then returns None and
+    the note posts as a comment, so it is never dropped. A journal write that
+    raises is the caller's to catch (notify.post falls back to the comment)."""
+    def route(repo: str, number: int, body: str, kind: str) -> Optional[Any]:
+        goal = homes(repo)
+        if goal is None:
+            return None
+        # A marker is machine text; the journal line carries what a reader sees.
+        seen = _notify.visible_text(body)
+        if not seen:
+            return None
+        text = "%s#%d (%s): %s" % (repo, int(number), kind, seen)
+        return record_event(gh, repo, int(goal), text, holder=holder,
+                            now=now() if now is not None else None)
+    return route
+
+
 # [ \t] and not \s: a "Needs you:" with nothing after it must not read the
 # next line (the "Waiting on you:" line) as its ask.
 _NEEDS_YOU = re.compile(r"needs you:[ \t]*(.*)$", re.I | re.M)

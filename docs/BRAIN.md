@@ -249,6 +249,13 @@ request titles in a Hunt Plan body that names the revision and the SHA-256. A pe
 request; the station never merges it. The station needs GitHub write access to
 the target repository. If pinning fails, the next station pass retries.
 
+The pinned cluster station (`LOOM_DEPLOY=0`, no `.git`) runs the same pass from
+its own pass, at most once every five minutes, and reads the revision from the
+head of the source repository's default branch. It names the source repository
+from `LOOM_SELF_REPO`, else `LOOM_STATUS_REPO`. It holds no personal token, so
+it opens the pull request as its station App; a station with `LOOM_GITHUB_TOKEN`
+or `GITHUB_TOKEN` set opens it with that token instead (loom#3864).
+
 ## Ticket issues
 
 Write American English spelling: enroll, color, behavior, canceled, organize, not enrol, colour, behaviour, cancelled, organise.
@@ -1673,6 +1680,8 @@ pull request's review thread is not a new issue comment and is not scanned.
 ### Terminal kinds and the daily journal
 
 Only the kinds in `TERMINAL_KINDS` (`bus/notify.py`) may reach the operator by email: `merged`, `shipped` and `verified` (a pull request merged and moving through its states), `closed`, `ask` (needs-human), and the blocked outcomes `held`, `failure`, `runaway` and `proof-refused`. A pull request opened is not one of them; it is a status event, and it reaches a person only when it needs one. Every other kind is non-terminal: routine events edit the ticket's status comment, and a free-standing non-terminal event is appended to the holder's daily journal by edit (`journal.record_event`), never posted as a new comment. Lane behaviours that assume the journal is read instead of mail: brain ticks, goal reports and the daily digest read the journal; ticket subscribers still get the terminal comments above.
+
+The gateway does the diverting (loom#3856). `notify.post` sends the free-standing non-terminal kinds in `JOURNAL_KINDS` (`note`, `source` and `repair`) to the holder's daily journal on the repository's goal home, by edit, and posts no ticket comment, when the station has registered its journal route on the GitHub client (`journal.diverter`). The event line names the ticket and the kind and carries the whole note, so the journal loses nothing the mail carried. With no route, no goal home for the repository, or a failed journal write, the note is posted as a comment as before, so a note is never dropped. A caller that reads its comment back passes `divert=False`. Every other non-terminal kind (`record`, `status`, `journal`, `evidence`, `fix-brief`, `proof`, `audit`, `review-request`, `report`, `digest`, `answer`, `reopened`) is a record Loom or a person reads in place, and posts.
 
 Recommended per-repo watch settings for the operator: Participating and @mentions on each fleet repository, so mail is terminal comments on threads the operator joined plus mentions, while pushes, inline review replies and status edits stay in the journal and digests. GitHub-side watching is the operator's own setting; Loom cannot change it.
 

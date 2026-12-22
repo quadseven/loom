@@ -5748,7 +5748,7 @@ def external_hold(gh: GitHub, repo: str, number: int, precondition: str, evidenc
     # existing box without editing the ticket again.
     if any(comment.get("body") == note for comment in gh.paginate(path + "/comments")):
         return ""
-    posted = notify.post(gh, repo, number, note, notify.NOTE).data or {}
+    posted = notify.post(gh, repo, number, note, notify.NOTE, divert=False).data or {}
     return str(posted.get("body") or "")
 
 

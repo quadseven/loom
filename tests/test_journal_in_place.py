@@ -148,6 +148,33 @@ class WriterTests(unittest.TestCase):
                                  holder="lane-machine", now=NOW)
         self.assertEqual(fake.writes(), [])
 
+    def test_the_diverter_files_a_note_as_one_journal_line_naming_the_ticket(self):
+        # loom#3856: a non-terminal note edits the station's journal on the
+        # goal home; the second one of the day is an edit, never a comment.
+        fake = Fake([])
+        gh = GitHub("t", transport=fake)
+        route = journal.diverter(gh, lambda repo: 7, "station", now=lambda: NOW)
+        taken = route(REPO, 12, "<!-- marker -->\nA fix round pushed.\nTwo lines.", "note")
+        self.assertIsNotNone(taken)
+        [(method, path, body)] = fake.writes()
+        self.assertEqual((method, path), ("POST", "/repos/%s/issues/7/comments" % REPO))
+        self.assertIn("Tick 2030-05-07T12:00:00Z, station", body["body"])
+        self.assertIn("- %s#12 (note): A fix round pushed. Two lines." % REPO, body["body"])
+        self.assertNotIn("marker", body["body"])
+        fake.comments = [comment(41, body["body"], "2030-05-07T12:00:05Z")]
+        route(REPO, 13, "Another note.", "repair")
+        method, path, body = fake.writes()[-1]
+        self.assertEqual((method, path), ("PATCH", "/repos/%s/issues/comments/41" % REPO))
+        self.assertIn("%s#13 (repair): Another note." % REPO, body["body"])
+        self.assertIn("%s#12 (note)" % REPO, body["body"])
+
+    def test_the_diverter_declines_a_repo_with_no_goal_home_or_a_markers_only_note(self):
+        fake = Fake([])
+        gh = GitHub("t", transport=fake)
+        self.assertIsNone(journal.diverter(gh, lambda repo: None, "station")(REPO, 12, "x", "note"))
+        self.assertIsNone(journal.diverter(gh, lambda repo: 7, "station")(REPO, 12, "<!-- m -->", "note"))
+        self.assertEqual(fake.writes(), [])
+
     def test_another_holders_or_another_logins_journal_is_never_edited(self):
         today = "2030-01-01T09:00:05Z"
         fake = Fake([comment(41, tick("2030-01-01T09:00:00Z", "muse"), today),

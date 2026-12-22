@@ -107,6 +107,17 @@ def is_terminal(kind: str) -> bool:
     return kind in TERMINAL_KINDS
 
 
+# The free-standing non-terminal kinds: a note a person would read, which no
+# Loom code reads back as a comment. When the station has registered its
+# journal route on the GitHub client, `post` appends one of these to the
+# daily journal by edit instead of posting a comment that emails the
+# operator (loom#3856). Every other non-terminal kind is a record Loom reads
+# back in place (record, status, journal, evidence, fix-brief, proof, audit),
+# a request the review bot answers (review-request), or a page a person opens
+# (report, digest, answer, reopened), and always posts.
+JOURNAL_KINDS = frozenset((NOTE, SOURCE, REPAIR))
+
+
 class UnknownKind(ValueError):
     """A comment was offered under a kind outside KINDS."""
 
@@ -143,11 +154,51 @@ def check_visible(body: Any, where: str = "a comment") -> None:
                        "whitespace): %r; add a line a reader sees" % (where, head))
 
 
-def post(gh: Any, repo: str, number: Any, body: str, kind: str) -> Any:
+class Diverted:
+    """The response for a note sent to the daily journal: no comment was made."""
+    data: dict = {}
+    status = 0
+
+    def __init__(self, response: Any = None) -> None:
+        self.response = response
+
+    def __bool__(self) -> bool:
+        return False
+
+
+def journal_route(gh: Any) -> Any:
+    """The journal route registered on this client, or None. Only the client's
+    own attribute counts, so a test double never grows one by accident."""
+    route = getattr(gh, "__dict__", {}).get("journal_route")
+    return route if callable(route) else None
+
+
+def _divert(gh: Any, repo: str, number: Any, body: str, kind: str) -> Any:
+    """The journal route's response when it took the note, else None (no
+    route, no goal home for the repo, or a failed write): the caller then
+    posts the comment, so a note is never dropped."""
+    route = journal_route(gh)
+    if route is None:
+        return None
+    try:
+        taken = route(repo, int(number), body, kind)
+    # Deliberately broad: whatever the journal write raised, the note posts.
+    except Exception as err:  # noqa: BLE001
+        print("notify: the journal route failed for %s#%s (%s: %s); posting the comment"
+              % (repo, number, type(err).__name__, err), file=sys.stderr)
+        return None
+    return Diverted(taken) if taken is not None else None
+
+
+def post(gh: Any, repo: str, number: Any, body: str, kind: str,
+         divert: bool = True) -> Any:
     """Post a new comment on issue or pull request `number` of `repo`.
 
     `kind` must be a key of KINDS: any other raises UnknownKind and nothing is
     sent. A body with no visible text raises EmptyComment and nothing is sent.
+    A kind in JOURNAL_KINDS goes to the daily journal instead, and the result
+    is a falsy Diverted(), when the client has a journal route that takes it;
+    a caller that reads its comment back passes `divert=False`.
     Returns the GitHub client's response, or a falsy Skipped() with empty
     data when a person-read note is already on the issue. Read the result
     as ``(resp.data or {})`` or check ``if not resp`` first.
@@ -156,6 +207,10 @@ def post(gh: Any, repo: str, number: Any, body: str, kind: str) -> Any:
         raise UnknownKind("%r is not a comment kind (%s); a routine event is a status "
                           "event, see bus/notify.py" % (kind, ", ".join(sorted(KINDS))))
     check_visible(body, "a %s comment on %s#%s" % (kind, repo, number))
+    if divert and kind in JOURNAL_KINDS:
+        taken = _divert(gh, repo, number, body, kind)
+        if taken is not None:
+            return taken
     path = "/repos/%s/issues/%d/comments" % (repo, int(number))
     ledger = ledger_path() if kind in REPEAT_KINDS else ""
     if not ledger:
