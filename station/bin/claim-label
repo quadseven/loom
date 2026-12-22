@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# claim-label <name> [owner/repo]: print a lane's claim label, claim:<name>,
+# and, given a repo, make sure that repo has the label, creating it when it is
+# missing, so a claim never fails on a missing label. Needs coreutils timeout.
+#
+# Settings:
+#   LOOM_CLAIM_RESERVED   required: names no lane may claim with, such as those
+#                         of people's sessions (spaces or commas between them).
+#                         Without it every name is refused.
+#   LOOM_CLAIM_TOKEN_DIR  directory with one GitHub token file per app, named
+#                         codex, claude or the LOOM_CLAIM_ONLY_APP value. A
+#                         missing or empty file is refused. Unset, gh uses its
+#                         own sign-in.
+#   LOOM_CLAIM_ONLY_APP   act as this app or not at all: without a token for
+#                         it, refuse, even when no directory is set.
+#   LOOM_CLAIM_COLOR      label color, six hex digits (default 5319e7)
+#   LOOM_NET_TIMEOUT      seconds the GitHub call may take (default 120)
+#
+# Exit codes: 0 done, 1 no token or the label could not be created, 2 bad input
+# or setting. Only exit 1 from a failed create comes after the label is printed.
+set -uo pipefail
+LC_ALL=C # so a-z in the patterns below never matches an upper-case letter
+refuse() { echo "claim-label: $1" >&2; exit "${2:-2}"; }
+n="${1:-}"; repo="${2:-}"
+reserved="${LOOM_CLAIM_RESERVED:-}"; reserved="${reserved//,/ }"
+token_dir="${LOOM_CLAIM_TOKEN_DIR:-}"
+only_app="${LOOM_CLAIM_ONLY_APP:-}"
+color="${LOOM_CLAIM_COLOR:-5319e7}"
+bound="${LOOM_NET_TIMEOUT:-120}"
+
+# In variables: bash 3.2 and later versions read quoting inside =~ differently.
+reserved_re='^[a-z0-9 -]*[a-z0-9][a-z0-9 -]*$'
+repo_re='^[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9_.-]+$'
+[[ "$n" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || refuse "invalid lane name '$n'"
+[[ "$reserved" =~ $reserved_re ]] || refuse "LOOM_CLAIM_RESERVED must list the reserved names"
+[[ "$color" =~ ^[0-9a-fA-F]{6}$ ]] || refuse "invalid LOOM_CLAIM_COLOR '$color'"
+[[ "$bound" =~ ^[1-9][0-9]{0,4}$ ]] || refuse "invalid LOOM_NET_TIMEOUT '$bound'"
+[[ -z "$only_app" || "$only_app" =~ ^[a-z0-9][a-z0-9-]*$ ]] ||
+  refuse "invalid LOOM_CLAIM_ONLY_APP '$only_app'"
+case " $reserved " in *" $n "*) refuse "claim:$n is reserved, not a lane's; rename the lane" ;; esac
+
+label="claim:$n"
+[ -n "$repo" ] || { echo "$label"; exit 0; }
+[[ "$repo" =~ $repo_re ]] || refuse "invalid repo '$repo'"
+case "$repo" in */. | */..) refuse "invalid repo '$repo'" ;; esac
+
+app=codex; [ -n "${CLAUDECODE:-}" ] && [ -z "${CODEX_THREAD_ID:-}" ] && app=claude
+app="${only_app:-$app}"
+if [ -n "$token_dir$only_app" ]; then
+  token=""
+  [ -z "$token_dir" ] || token="$(cat "$token_dir/$app" 2>/dev/null)" || token=""
+  [ -n "$token" ] || refuse "no token for app $app; refused" 1
+  export GH_TOKEN="$token"
+fi
+
+echo "$label"
+out="$(timeout "$bound" gh label create "$label" -R "$repo" --color "$color" \
+  --description "Held by the Loom lane $n" 2>&1)"
+status=$?
+[ "$status" -ne 0 ] || { echo "claim-label: created $label in $repo" >&2; exit 0; }
+case "$out" in *"already exists"*) exit 0 ;; esac
+refuse "could not create $label in $repo (exit $status): $(printf '%s' "$out" | tail -c 300)" 1

@@ -143,6 +143,7 @@ Layout:
 - `dispatch/` holds six docstring-only goal loop design notes (`dispatch.py`, `metrics.py`, `report.py`, `ship.py`, `usage_watch.py`, `verify.py`). Only `dispatcher.py` contains code, and its callers are tests. The running loop lives in `bus/`.
 - `dashboard/`: the live view. Run it with `python3 -m dashboard`.
 - `lanes/`: the lane runner `run_lane.sh`, the agent sandbox, the Mac installer `mac/install.sh` and the cluster job `k8s/lane_job.py`.
+- `station/`: station code moved in from the private deployment repo, which runs it at a pinned commit. Nothing in this repo runs it.
 - `tests/`: unittest modules.
 - `.loom/`: `validation.conf` (the pre-PR check) and `sensitive-paths`.
 - `GLOSSARY.md`: the terms. `docs/`: `SDLC.md` (life cycle), `BRAIN.md` (labels and commands), `LANES.md` (lanes and station), `BRIEF_FORMAT.md` (tickets), `NAMING.md` (titles), `ARCHITECTURE.md`, `DASHBOARD.md`.
