@@ -69,7 +69,7 @@ class WriterTests(unittest.TestCase):
         [(_, _, body)] = fake.writes()
         current, _, earlier = body["body"].partition(handoff.EARLIER_OPEN)
         self.assertIn("- Fuel: codex weekly 37% used, resets 2030-05-07T19:00:00Z", current)
-        self.assertIn("claude weekly 64% used, resets 2030-05-08T03:00:00Z (stale: read 4h ago)", current)
+        self.assertIn("claude weekly 64% used, resets 2030-05-08T03:00:00Z (stale: read 4h 0m ago)", current)
         self.assertEqual(current.count("- Fuel:"), 1)
         self.assertNotIn("old draft", current)
         self.assertIn("- Fuel: earlier reading", earlier)

@@ -118,7 +118,10 @@ class PlanTest(unittest.TestCase):
     def test_a_stale_or_reset_reading_gives_no_verdict(self):
         reset_since = weekly("codex", CODEX, 40, 0.5, resets_at=iso(NOW - 60))
         old = weekly("claude", ["claude"], 40, 0.5, observed_at=iso(NOW - 3 * 86400))
-        plan = pace.plan(self.home, [reset_since, old], queued=2, env={}, now=NOW)
+        future = weekly("agy", ["agy"], 40, 0.5, observed_at=iso(NOW + 300))
+        no_obs = {"provider": "zai", "lanes": ["zai"], "window": "weekly", "used_pct": 40,
+                  "window_minutes": WEEK, "resets_at": iso(NOW + 0.5 * WEEK * 60)}
+        plan = pace.plan(self.home, [reset_since, old, future, no_obs], queued=2, env={}, now=NOW)
         self.assertEqual(plan["providers"], {})
 
     def test_a_reading_without_a_window_length_or_figure_is_skipped(self):

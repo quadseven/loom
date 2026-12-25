@@ -349,6 +349,38 @@ class UsageDashboardTests(unittest.TestCase):
         self.assertNotIn("near limit", codex)
         self.assertNotIn("is 97% used", body)
 
+    def test_staleness_parity_with_bus_usage_for_credit_reset_now_and_reexports(self):
+        from bus import usage as bus_usage
+
+        self.assertIs(usage.STALE_AFTER, bus_usage.STALE_AFTER)
+        self.assertIs(usage.WINDOW_MINUTES, bus_usage.WINDOW_MINUTES)
+        self.assertIs(usage.HOLD_UNTIL, bus_usage.HOLD_UNTIL)
+        self.assertIs(usage.parse_time, bus_usage.parse_time)
+        self.assertIs(usage.span, bus_usage.span)
+
+        credit = reading("anthropic", ["anthropic"], "credit", 45,
+                         (NOW - timedelta(hours=1)).isoformat(),
+                         observed_at=(NOW - timedelta(minutes=10)).isoformat())
+        self.assertIsNone(usage.read_window(credit, NOW)["stale"])
+        self.assertIsNone(bus_usage.stale_reason(credit, NOW.timestamp()))
+
+        reset_now = reading("codex", ["codex"], "5-hour", 50, NOW.isoformat(),
+                            observed_at=(NOW - timedelta(minutes=10)).isoformat())
+        self.assertEqual(usage.read_window(reset_now, NOW)["stale"],
+                         "the window reset now, after this reading")
+        self.assertEqual(bus_usage.stale_reason(reset_now, NOW.timestamp()),
+                         "the window reset now, after this reading")
+
+        future = reading("codex", ["codex"], "weekly", 50, (NOW + timedelta(days=1)).isoformat(),
+                         observed_at=(NOW + timedelta(minutes=5)).isoformat())
+        self.assertEqual(usage.read_window(future, NOW)["stale"],
+                         bus_usage.stale_reason(future, NOW.timestamp()))
+
+        missing_obs = {"provider": "codex", "lanes": ["codex"], "window": "weekly", "used_pct": 50,
+                       "resets_at": (NOW + timedelta(days=1)).isoformat()}
+        self.assertEqual(usage.read_window(missing_obs, NOW)["stale"],
+                         bus_usage.stale_reason(missing_obs, NOW.timestamp()))
+
     def test_a_meter_with_an_unknown_observation_time_hides_its_figure(self):
         for observation in (None, "invalid", (NOW + timedelta(minutes=1)).isoformat()):
             with self.subTest(observation=observation):

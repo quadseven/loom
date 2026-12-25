@@ -8,7 +8,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from bus import daily_allowance
+from bus import daily_allowance, usage as bus_usage
+from bus.usage import HOLD_UNTIL, STALE_AFTER, WINDOW_MINUTES, parse_time, span
 
 
 def validate(raw: Any) -> list[dict[str, Any]]:
@@ -101,27 +102,14 @@ class Store:
 # carries its unit and the time it was read; a reading the dashboard cannot
 # vouch for says so instead of showing a number.
 
-STALE_AFTER = 2 * 3600
 NEAR_LIMIT_PCT = 80.0
 # A window this young has too little use behind it to project from.
 MIN_PACE_FRACTION = 0.05
-WINDOW_MINUTES = {"5-hour": 300, "weekly": 10080}
 WINDOW_NAMES = {"5-hour": "5-hour", "weekly": "Weekly", "credit": "Credit",
                 "all": "Usage", "last 429": "Last 429", "thermal hold": "Thermal hold",
                 "limit": "Limit", "run": "Run"}
-HOLD_UNTIL = re.compile(r";\s*(?:lane waits|unavailable) until (\S+)")
 DOWN_WORDS = ("endpoint", "503", "unreachable", "down")
 RECENT_PR_DAYS = 7
-
-
-def parse_time(value: Any) -> datetime | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return moment.astimezone(timezone.utc) if moment.tzinfo else None
-    except (ValueError, OverflowError):
-        return None
 
 
 def _zone():
@@ -137,19 +125,6 @@ def _zone():
 def clock(moment: datetime) -> str:
     local = moment.astimezone(_zone())
     return local.strftime("%Y-%m-%d %H:%M ") + (local.tzname() or "UTC")
-
-
-def span(seconds: float) -> str:
-    """A duration in its two largest units: 6d 6h, 3h 12m, 8m."""
-    seconds = max(0, int(seconds))
-    days, rest = divmod(seconds, 86400)
-    hours, rest = divmod(rest, 3600)
-    minutes = rest // 60
-    if days:
-        return "%dd %dh" % (days, hours)
-    if hours:
-        return "%dh %dm" % (hours, minutes)
-    return "%dm" % minutes if minutes else "under 1m"
 
 
 def time_ago(moment: datetime, now: datetime) -> str:
@@ -219,18 +194,15 @@ def _number(value: Any) -> float | None:
 
 
 def _staleness(used: float | None, reset: datetime | None, observed: datetime | None,
-               now: datetime) -> str | None:
+               now: datetime, window: str | None = None) -> str | None:
     """Why a reading cannot be taken as current, or None."""
-    if observed is None:
-        return "observation time unknown" if used is not None else None
-    if observed > now:
-        return "observation time is in the future"
-    if used is not None and reset is not None and reset <= now:
-        # The window rolled over after the reading: its figure is history.
-        return "the window reset %s, after this reading" % time_until(reset, now)
-    if (now - observed).total_seconds() > STALE_AFTER:
-        return "read %s ago" % span((now - observed).total_seconds())
-    return None
+    return bus_usage.staleness_reason(
+        used,
+        reset.timestamp() if reset is not None else None,
+        observed.timestamp() if observed is not None else None,
+        now.timestamp(),
+        window=window,
+    )
 
 
 def _projection(used: float, reset: datetime, observed: datetime, minutes: float) -> dict[str, Any]:
@@ -263,7 +235,7 @@ def read_window(row: dict[str, Any], now: datetime) -> dict[str, Any]:
     w = {"name": WINDOW_NAMES.get(window, window[:1].upper() + window[1:]), "kind": window,
          "lanes": [lane for lane in row.get("lanes") or [] if isinstance(lane, str)],
          "used": used, "reset": reset, "note": note, "observed": observed, "collected": collected,
-         "stale": _staleness(used, reset, observed, now), "pace": None, "runs_out": None,
+         "stale": _staleness(used, reset, observed, now, window=window), "pace": None, "runs_out": None,
          "at_reset": None, "error": note.startswith("adapter error"), "host": row.get("host")}
     minutes = row.get("window_minutes") or WINDOW_MINUTES.get(window)
     if used is not None and reset is not None and observed is not None and minutes and not w["stale"]:
@@ -411,7 +383,7 @@ def _subscription_meter(pace: dict[str, Any], now: datetime) -> str:
                        for value in (used, elapsed))
             or verdict not in ("behind", "on", "ahead")
             or observed is None or reset is None or not observed <= now < reset
-            or _staleness(used, reset, observed, now)):
+            or _staleness(used, reset, observed, now, window=window)):
         return "No reading"
     return "%s, %s used, %s elapsed, %s pace. Resets %s" % (
         WINDOW_NAMES.get(window, window), percent(used), percent(elapsed), verdict, clock(reset))

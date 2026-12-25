@@ -63,7 +63,7 @@ class UsageTests(unittest.TestCase):
         weekly = by_window["weekly"]
         self.assertEqual(weekly["used_pct"], 37)
         self.assertEqual(weekly["resets_at"], "2027-01-15T10:00:00+00:00")
-        self.assertEqual(usage.stale_reason(weekly, now), "read 3h ago")
+        self.assertEqual(usage.stale_reason(weekly, now), "read 3h 0m ago")
 
     def _limit_line(self, used):
         return json.dumps({"type": "event_msg", "payload": {"rate_limits": {
@@ -345,10 +345,61 @@ class UsageTests(unittest.TestCase):
         reset = dict(old, observed_at="2027-01-15T07:30:00+00:00", resets_at="2027-01-15T07:50:00+00:00")
         fresh = dict(old, observed_at="2027-01-15T07:30:00+00:00")
         lines = usage.table([old, reset, fresh], now)
-        self.assertIn("40.0% (stale: read 32h ago)", lines[1])
-        self.assertIn("40.0% (stale: its window reset after this reading)", lines[2])
+        self.assertIn("40.0% (stale: read 1d 8h ago)", lines[1])
+        self.assertIn("40.0% (stale: the window reset 10m ago, after this reading)", lines[2])
         self.assertIn("\t40.0%\t", lines[3])
         self.assertIn("lane-box", lines[3])
+
+    def test_stale_reason_parity_and_edge_cases(self):
+        now = 1_800_000_000  # 2027-01-15T08:00:00Z
+        base = {"provider": "codex", "lanes": ["codex"], "window": "weekly", "used_pct": 40.0,
+                "resets_at": "2027-01-20T00:00:00+00:00",
+                "observed_at": "2027-01-15T07:50:00+00:00", "as_of": "2027-01-15T08:00:00+00:00"}
+        # Future observation timestamp is rejected for metered and unmetered rows.
+        future = dict(base, observed_at="2027-01-15T08:05:00+00:00")
+        self.assertEqual(usage.stale_reason(future, now), "observation time is in the future")
+        self.assertEqual(usage.stale_reason(dict(future, used_pct=None), now),
+                         "observation time is in the future")
+        # Expired credit window is exempt from expired-reset staleness.
+        credit = dict(base, window="credit", resets_at="2027-01-15T07:00:00+00:00")
+        self.assertIsNone(usage.stale_reason(credit, now))
+        # Exact reset == now uses "now" wording instead of "0m ago".
+        reset_now = dict(base, resets_at="2027-01-15T08:00:00+00:00")
+        self.assertEqual(usage.stale_reason(reset_now, now),
+                         "the window reset now, after this reading")
+        # Missing observation time on any metered row (with or without observed_at key).
+        no_obs = {"provider": "codex", "lanes": ["codex"], "window": "weekly", "used_pct": 40.0,
+                  "resets_at": "2027-01-20T00:00:00+00:00"}
+        self.assertEqual(usage.stale_reason(no_obs, now), "observation time unknown")
+        self.assertEqual(usage.stale_reason(dict(base, observed_at=None), now),
+                         "observation time unknown")
+        self.assertIsNone(usage.stale_reason(dict(no_obs, used_pct=None), now))
+        # Unmetered row with an old observation time renders cleanly in table().
+        old_unmetered = dict(base, used_pct=None, observed_at="2027-01-15T04:30:00+00:00")
+        self.assertEqual(usage.stale_reason(old_unmetered, now), "read 3h 30m ago")
+        self.assertIn("\tunknown (stale: read 3h 30m ago)\t", usage.table([old_unmetered], now)[1])
+
+    def test_parse_time_rejects_naive_and_out_of_range_iso_without_overflow(self):
+        self.assertIsNone(usage.parse_time("2027-01-15T08:00:00"))
+        self.assertIsNone(usage.parse_time("0001-01-01T00:00:00+05:00"))
+        self.assertIsNone(usage.parse_time("9999-12-31T23:59:59-05:00"))
+        self.assertIsNone(usage._parse("0001-01-01T00:00:00+05:00"))
+        self.assertIsNotNone(usage.parse_time("2027-01-15T08:00:00Z"))
+
+    def test_hold_until_regex_strips_full_clause_and_captures_timestamp(self):
+        text = "provider limit reached; lane waits until 2027-01-15T09:00:00Z"
+        match = usage.HOLD_UNTIL.search(text)
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(1), "2027-01-15T09:00:00Z")
+        self.assertEqual(usage.HOLD_UNTIL.sub("", text).strip(), "provider limit reached")
+
+    def test_preferred_weekly_lanes_rejects_future_observation_time(self):
+        now = 1_800_000_000
+        fresh = {"provider": "codex", "lanes": ["codex"], "window": "weekly", "used_pct": 20.0,
+                 "resets_at": "2027-01-15T20:00:00+00:00",
+                 "observed_at": "2027-01-15T07:50:00+00:00"}
+        future = dict(fresh, lanes=["codex-2"], observed_at="2027-01-15T08:05:00+00:00")
+        self.assertEqual(usage.preferred_weekly_lanes([fresh, future], now), {"codex"})
 
     def test_the_command_off_the_lane_machine_prints_no_figures_as_current(self):
         # A remote brain ran bus.usage on its own machine, read a folder

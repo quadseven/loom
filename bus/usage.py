@@ -47,8 +47,9 @@ def _utc_epoch(value: Any, now: float, relative: bool = True) -> Optional[str]:
     return None
 
 
+WINDOW_MINUTES = {"5-hour": 300, "weekly": 10080}
 _CODEX_WINDOWS = (("primary", "5-hour"), ("secondary", "weekly"))
-_CODEX_WINDOW_BY_MINUTES = {300: "5-hour", 10080: "weekly"}
+_CODEX_WINDOW_BY_MINUTES = {minutes: window for window, minutes in WINDOW_MINUTES.items()}
 
 
 def _codex_window(label: str, minutes: Any) -> str:
@@ -106,13 +107,8 @@ def _observed(item: Any) -> Optional[str]:
     record's as_of is when the station collected it, so a reading from a
     codex that last ran days ago looked minutes old on the Usage view."""
     stamp = item.get("timestamp") if isinstance(item, dict) else None
-    if not isinstance(stamp, str):
-        return None
-    try:
-        moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return moment.astimezone(timezone.utc).isoformat() if moment.tzinfo else None
+    moment = parse_time(stamp)
+    return moment.isoformat() if moment is not None else None
 
 
 # The newest reading is at the end of the newest session file. Reading every
@@ -227,7 +223,7 @@ def anthropic_records(home: str, lanes: List[str], env: Dict[str, str], now: flo
 # reset its CLI printed (lanes/agent_cli.sh classify_failure). That is the
 # fallback when no CLI usage meter is available. The last hold seen is kept
 # beside the heartbeat so the Usage view can show it after the hold lifts.
-HOLD_UNTIL = re.compile(r";\s*(?:lane waits|unavailable) until \S+")
+HOLD_UNTIL = re.compile(r";\s*(?:lane waits|unavailable) until (\S+)")
 
 
 def _beat(home: str, lane: str) -> Optional[Dict[str, Any]]:
@@ -424,7 +420,7 @@ def _records_from_meter(provider: str, slots: List[str], now: float,
             continue
         label = str(window["window"])
         minutes = window.get("window_minutes")
-        if provider == "codex" and label in _CODEX_WINDOW_BY_MINUTES.values():
+        if provider == "codex" and label in WINDOW_MINUTES:
             label = _codex_window(label, minutes)
         record = _record(provider, slots, label, window.get("used_pct"),
                          window.get("remaining"), window.get("unit"),
@@ -748,7 +744,7 @@ def read_snapshot(home: str) -> List[Dict[str, Any]]:
 
 # -- the command line -----------------------------------------------------
 # A reading older than this, or from a window that has reset since, is not
-# current (dashboard/usage.py STALE_AFTER).
+# current.
 STALE_AFTER = 2 * 3600
 # A lane heartbeat this fresh means the lane runners write here: this is the
 # lane machine (bus/station.py HEARTBEAT_MAX_AGE).
@@ -756,14 +752,32 @@ HEARTBEAT_FRESH = 600
 LIVE_PATH = "/api/usage"
 
 
-def _parse(value: Any) -> Optional[float]:
+def parse_time(value: Any) -> Optional[datetime]:
     if not isinstance(value, str) or not value:
         return None
     try:
         moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        return moment.astimezone(timezone.utc) if moment.tzinfo else None
+    except (ValueError, OverflowError):
         return None
-    return moment.timestamp() if moment.tzinfo else None
+
+
+def span(seconds: float) -> str:
+    """A duration in its two largest units: 6d 6h, 3h 12m, 8m."""
+    seconds = max(0, int(seconds))
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes = rest // 60
+    if days:
+        return "%dd %dh" % (days, hours)
+    if hours:
+        return "%dh %dm" % (hours, minutes)
+    return "%dm" % minutes if minutes else "under 1m"
+
+
+def _parse(value: Any) -> Optional[float]:
+    moment = parse_time(value)
+    return moment.timestamp() if moment is not None else None
 
 
 def observation_time(row: Dict[str, Any]) -> Optional[float]:
@@ -790,19 +804,31 @@ def current_window_reading(row: Dict[str, Any], now: float) -> Optional[tuple[fl
     return used, observed, reset, (now - start) / length * 100
 
 
+def staleness_reason(used: Optional[float], reset: Optional[float], observed: Optional[float],
+                     now: float, window: Optional[str] = None) -> Optional[str]:
+    """Why a reading cannot be taken as current, or None."""
+    if observed is None:
+        return "observation time unknown" if used is not None else None
+    if observed > now:
+        return "observation time is in the future"
+    if used is not None and reset is not None and reset <= now and window != "credit":
+        # The window rolled over after the reading: its figure is history.
+        ago = "now" if reset == now else span(now - reset) + " ago"
+        return "the window reset %s, after this reading" % ago
+    if now - observed > STALE_AFTER:
+        return "read %s ago" % span(now - observed)
+    return None
+
+
 def stale_reason(row: Dict[str, Any], now: float) -> Optional[str]:
     """Why a reading's figure cannot be taken as current, or None."""
-    if row.get("used_pct") is None:
-        return None
-    reset = _parse(row.get("resets_at"))
-    if reset is not None and reset <= now and row.get("window") not in ("credit",):
-        return "its window reset after this reading"
-    observed = observation_time(row)
-    if observed is None and "observed_at" in row:
-        return "observation time is unknown"
-    if observed is not None and now - observed > STALE_AFTER:
-        return "read %dh ago" % ((now - observed) // 3600)
-    return None
+    return staleness_reason(
+        row.get("used_pct"),
+        _parse(row.get("resets_at")),
+        observation_time(row),
+        now,
+        window=row.get("window"),
+    )
 
 
 def preferred_weekly_lanes(rows: List[Dict[str, Any]], now: float) -> set[str]:
@@ -810,12 +836,10 @@ def preferred_weekly_lanes(rows: List[Dict[str, Any]], now: float) -> set[str]:
     preferred, limited = set(), set()
     for row in rows:
         used = row.get("used_pct")
-        observed = _parse(row.get("observed_at", row.get("as_of")))
         reset = _parse(row.get("resets_at"))
         lanes = row.get("lanes")
         if (not isinstance(used, (int, float)) or isinstance(used, bool)
-                or not isinstance(lanes, list) or observed is None or observed > now
-                or stale_reason(row, now)):
+                or not isinstance(lanes, list) or stale_reason(row, now)):
             continue
         slots = {lane for lane in lanes if isinstance(lane, str)}
         if used >= 100:
