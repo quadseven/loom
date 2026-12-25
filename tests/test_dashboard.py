@@ -959,5 +959,44 @@ class LaneViewComplexityTest(unittest.TestCase):
         self.assertLessEqual(self._cyclomatic(func), 15)
 
 
+class TicketRowAriaTest(unittest.TestCase):
+    def test_ticket_row_progress_exposes_img_role_and_no_roleless_labeled_generics(self):
+        from html.parser import HTMLParser
+        from dashboard import server
+
+        class TagCollector(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.tags = []
+
+            def handle_starttag(self, tag, attrs):
+                self.tags.append((tag, dict(attrs)))
+
+        markup = server._ticket_row({
+            "repo": "example-owner/sample",
+            "number": 31,
+            "title": "Sample ticket",
+            "state": "pr",
+            "lane": "codex-2",
+            "model": "model-x",
+        })
+        parser = TagCollector()
+        parser.feed(markup)
+        progress_divs = [
+            a for t, a in parser.tags
+            if t == "div" and "progress" in a.get("class", "").split()
+        ]
+        self.assertEqual(len(progress_divs), 1)
+        self.assertEqual(progress_divs[0].get("role"), "img")
+        self.assertEqual(progress_divs[0].get("aria-label"), "Ticket progress")
+        self.assertNotIn("tabindex", progress_divs[0])
+        self.assertNotIn("href", progress_divs[0])
+        roleless_labeled = [
+            (t, a) for t, a in parser.tags
+            if t in {"div", "span"} and "aria-label" in a and "role" not in a
+        ]
+        self.assertEqual(roleless_labeled, [])
+
+
 if __name__ == "__main__":
     unittest.main()

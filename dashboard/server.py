@@ -233,7 +233,7 @@ def _ticket_row(row):
                               row.get("model_text") or row.get("model") or tickets_table.NOT_RUN)
     return ('<a class="ticket-row" href="%s"><div class="ticket-top machine-fact"><span>%s</span>'
             '<span class="state-%s">%s</span></div><div class="ticket-title">%s</div>'
-            '<div class="ticket-bottom"><div class="progress" aria-label="Ticket progress">%s</div>'
+            '<div class="ticket-bottom"><div class="progress" role="img" aria-label="Ticket progress">%s</div>'
             '<span class="machine-fact">%s</span></div></a>') % (
                 html.escape(_ticket_href(row), quote=True), html.escape(identifier),
                 html.escape(str(current or "queued")), flag, html.escape(str(row.get("title") or "Untitled ticket")),
@@ -595,7 +595,7 @@ def _goal_card(goal, children, grouped, goal_data, missing, now):
     return (
         '<article class="goal-card card"><div class="machine-fact">%s</div><h2>%s</h2>'
         '<div class="goal-metric"><div>%s</div>'
-        '<div class="sparkline" aria-label="Last 7 days, one bar a day">%s</div></div>%s'
+        '<div class="sparkline" role="img" aria-label="Last 7 days, one bar a day">%s</div></div>%s'
         '<div class="chips">%s</div>%s%s%s<a href="/tickets?goal=%s">%d tickets on this goal &rarr;</a></article>' % (
             esc(_short_ref(goal)), esc(str(title)), _goal_metric_html(info, missing),
             _goal_spark_html(info), '<p class="machine-fact">measure: %s</p>' % esc(measure) if measure else "",

@@ -726,3 +726,46 @@ class EpicsOnGoals(unittest.TestCase):
         record = next(row for row in rows if row["number"] == 7)
         header = ticket._header(record, [])
         self.assertIn(" / epic sample" "#40 / goal sample" "#30", header)
+
+
+class GoalCardSparklineAriaTest(unittest.TestCase):
+    def _collect_tags(self, markup):
+        from html.parser import HTMLParser
+
+        class TagCollector(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.tags = []
+
+            def handle_starttag(self, tag, attrs):
+                self.tags.append((tag, dict(attrs)))
+
+        parser = TagCollector()
+        parser.feed(markup)
+        return parser.tags
+
+    def test_goal_card_sparkline_exposes_img_role_and_no_roleless_labeled_generics(self):
+        goal = "%s#%d" % (REPO, 30)
+        for history in ([0, 1, 2, 0, 3, 1, 4], []):
+            markup = server._goal_card(
+                goal,
+                [],
+                {goal: [{"repo": REPO, "number": 7, "state": "verified"}]},
+                {goal: {"title": "Ship it", "metric": "4", "history": history}},
+                "not read",
+                NOW,
+            )
+            tags = self._collect_tags(markup)
+            sparklines = [
+                a for t, a in tags
+                if t == "div" and "sparkline" in a.get("class", "").split()
+            ]
+            self.assertEqual(len(sparklines), 1)
+            self.assertEqual(sparklines[0].get("role"), "img")
+            self.assertEqual(sparklines[0].get("aria-label"), "Last 7 days, one bar a day")
+            roleless_labeled = [
+                (t, a) for t, a in tags
+                if t in {"div", "span"} and "aria-label" in a and "role" not in a
+            ]
+            self.assertEqual(roleless_labeled, [])
+
