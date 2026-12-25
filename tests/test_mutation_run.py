@@ -166,6 +166,97 @@ class Ratchet(Tree):
         with self.assertRaises(ValueError):
             mr.baseline_of(self.run_it(KILLED, SURVIVES, max_mutants=1), "a" * 40)
 
+    def test_a_survivor_swap_at_same_total_count_fails_verdict(self):
+        report = self.run_it(SURVIVES)
+        code, said = mr.verdict(report, self.baseline('older: return-value: return "x"'))
+        self.assertEqual(code, mr.ABOVE)
+        self.assertIn("unlisted", said)
+
+    def test_same_operator_and_line_in_another_symbol_is_detected_by_fresh(self):
+        code = (
+            'def first():\n'
+            '    return "x"\n'
+            '\n'
+            'def second():\n'
+            '    return "x"\n'
+        )
+        (self.root / "seam.py").write_text(code)
+        (self.root / "test_seam.py").write_text(
+            "import unittest, seam\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        self.assertTrue(callable(seam.first))\n"
+        )
+        in_second = ("return-value", 'return "x"', "return None",
+                     code.replace('    return "x"\n', '    return None\n', 2), 5)
+        report = self.run_it(in_second)
+        survivor = report.seams["seam.py"].survivors[0]
+        self.assertEqual(survivor.key, 'second: return-value: return "x"')
+        baseline = self.baseline('first: return-value: return "x"')
+        self.assertEqual(mr._fresh(report, baseline), [("seam.py", survivor)])
+        self.assertEqual(mr.verdict(report, baseline)[0], mr.ABOVE)
+
+    def test_extra_duplicate_in_same_symbol_is_detected_by_fresh_and_fails_verdict(self):
+        code = (
+            'def label(flag=False):\n'
+            '    if flag:\n'
+            '        return "x"\n'
+            '    return "x"\n'
+        )
+        (self.root / "seam.py").write_text(code)
+        (self.root / "test_seam.py").write_text(
+            "import unittest, seam\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        self.assertTrue(callable(seam.label))\n"
+        )
+        first = ("return-value", 'return "x"', "return None", code, 3)
+        second = ("return-value", 'return "x"', "return None", code, 4)
+        report = self.run_it(first, second)
+        key = 'label: return-value: return "x"'
+        self.assertEqual([s.key for s in report.seams["seam.py"].survivors], [key, key])
+        # Baseline lists one copy of `key` plus a separate killed survivor (same total count: 2).
+        baseline = self.baseline(key, 'older: boundary: return age >= 18')
+        fresh = mr._fresh(report, baseline)
+        self.assertEqual(len(fresh), 1)
+        self.assertEqual(fresh[0][1].line, 4)
+        self.assertEqual(mr.verdict(report, baseline)[0], mr.ABOVE)
+
+    def test_benign_line_shift_preserves_symbol_scoped_key(self):
+        before = self.run_it(SURVIVES)
+        shifted = "\n\n# comment\n\n" + CODE
+        (self.root / "seam.py").write_text(shifted)
+        moved = ("return-value", 'return "x"', "return None",
+                 shifted.replace('return "x"', "return None"), 10)
+        after = self.run_it(moved)
+        expected = 'label: return-value: return "x"'
+        self.assertEqual(before.seams["seam.py"].survivors[0].key, expected)
+        self.assertEqual(after.seams["seam.py"].survivors[0].key, expected)
+        self.assertEqual(mr.verdict(after, self.baseline(expected))[0], mr.PASSED)
+
+    def test_module_and_nested_class_scopes_appear_in_survivor_keys(self):
+        code = (
+            'LIMIT = 1\n'
+            'class Box:\n'
+            '    def tag(self):\n'
+            '        return "x"\n'
+        )
+        (self.root / "seam.py").write_text(code)
+        (self.root / "test_seam.py").write_text(
+            "import unittest, seam\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        self.assertTrue(hasattr(seam, 'Box'))\n"
+        )
+        top = ("boundary", "1", "2", code.replace("1", "2"), 1)
+        method = ("return-value", 'return "x"', "return None",
+                  code.replace('return "x"', "return None"), 4)
+        report = self.run_it(top, method)
+        self.assertEqual(
+            [s.key for s in report.seams["seam.py"].survivors],
+            ["<module>: boundary: LIMIT = 1", 'Box.tag: return-value: return "x"'],
+        )
+
 
 class Report(Tree):
     def test_a_report_survives_its_file_for_the_step_that_holds_the_token(self):

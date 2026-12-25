@@ -16,10 +16,10 @@ workflows, so a change to it is pushed from an account that can.
 The run is bounded in mutants and minutes, and every mutant of each seam runs,
 so one edit cannot reshuffle a sample. A run that stops at a cap reports partial
 coverage and never passes. A committed baseline (tests/mutation_baseline.json)
-holds the survivors per seam for one engine commit: a count above it fails, and
-a survivor not in it goes in one rolling issue, edited in place; a clean run
-files none. The check is named in bus/revert.py REPORT_CHECKS, so a
-failing run blames no commit.
+holds the survivors per seam for one engine commit: a count above it or any
+unlisted survivor fails, and a survivor not in it goes in one rolling issue,
+edited in place; a clean run files none. The check is named in bus/revert.py
+REPORT_CHECKS, so a failing run blames no commit.
 
     python3 -B -m bus.mutation_run --engine mutate.py --engine-sha SHA --report F
     python3 -B -m bus.mutation_run --post F --issue OWNER/NAME
@@ -28,6 +28,7 @@ failing run blames no commit.
 from __future__ import annotations
 
 import argparse
+import ast
 import importlib.util
 import json
 import os
@@ -36,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
@@ -63,7 +65,7 @@ PASSED, ABOVE, PARTIAL = 0, 1, 3
 
 
 class Survivor(NamedTuple):
-    key: str        # the operator and the source line: it outlives a line move
+    key: str        # enclosing symbol, operator, and source line: it outlives a line move
     line: int
     source: str
     mutated: str
@@ -101,9 +103,36 @@ def _mutants(tree: Path, path: str, engine: Any) -> List[Any]:
     return list(engine.generate_mutants(text, file=path, target_lines=lines))
 
 
-def _survivor(mutant: Any, text: Sequence[str]) -> Survivor:
+def _line_symbols(source: str) -> Dict[int, str]:
+    """Map 1-based line numbers to their innermost enclosing AST symbol name."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return {}
+    symbols: Dict[int, str] = {}
+
+    def walk(node: ast.AST, scope: Tuple[str, ...]) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                child_scope = scope + (child.name,)
+                name = ".".join(child_scope)
+                start = getattr(child, "lineno", 0)
+                end = getattr(child, "end_lineno", start) or start
+                for lineno in range(start, end + 1):
+                    symbols[lineno] = name
+                walk(child, child_scope)
+            else:
+                walk(child, scope)
+
+    walk(tree, ())
+    return symbols
+
+
+def _survivor(mutant: Any, text: Sequence[str],
+              symbols: Optional[Mapping[int, str]] = None) -> Survivor:
     source = text[mutant.line - 1].strip() if 0 < mutant.line <= len(text) else ""
-    return Survivor("%s: %s" % (mutant.operator, source), mutant.line, source,
+    symbol = (symbols or {}).get(mutant.line, "<module>")
+    return Survivor("%s: %s: %s" % (symbol, mutant.operator, source), mutant.line, source,
                     str(mutant.mutated))
 
 
@@ -112,6 +141,7 @@ def _run_seam(tree: Path, path: str, module: str, mutants: Sequence[Any], left: 
     target = tree / path
     original = target.read_text(encoding="utf-8")
     text = original.splitlines()
+    symbols = _line_symbols(original)
     done, survivors = 0, []
     try:
         for mutant in mutants:
@@ -119,7 +149,7 @@ def _run_seam(tree: Path, path: str, module: str, mutants: Sequence[Any], left: 
                 break
             target.write_text(mutant.source, encoding="utf-8")
             if _tests_pass(tree, module, seconds):
-                survivors.append(_survivor(mutant, text))
+                survivors.append(_survivor(mutant, text, symbols))
             done += 1
     finally:
         target.write_text(original, encoding="utf-8")
@@ -163,14 +193,19 @@ def _baseline_keys(baseline: Mapping[str, Any], path: str) -> Optional[List[str]
 
 
 def verdict(report: Report, baseline: Mapping[str, Any]) -> Tuple[int, str]:
-    """(exit code, what it means). Above baseline fails first; a run under its
-    caps is partial, which is never a pass."""
+    """(exit code, what it means). Above baseline or unlisted survivors fail
+    first; a run under its caps is partial, which is never a pass."""
+    fresh_by_seam = Counter(path for path, _ in _fresh(report, baseline))
     above = []
     for path, seam in report.seams.items():
         keys = _baseline_keys(baseline, path)
+        unlisted = fresh_by_seam.get(path, 0)
         if keys is None or len(seam.survivors) > len(keys):
             above.append("%s: %d survivors, baseline %s" % (
                 path, len(seam.survivors), "none" if keys is None else len(keys)))
+        elif unlisted:
+            above.append("%s: %d unlisted survivors (total %d, baseline %d)" % (
+                path, unlisted, len(seam.survivors), len(keys)))
     if above:
         return ABOVE, "above the baseline: " + "; ".join(above)
     if report.partial:
@@ -189,9 +224,16 @@ def baseline_of(report: Report, engine_sha: str) -> Dict[str, Any]:
 
 
 def _fresh(report: Report, baseline: Mapping[str, Any]) -> List[Tuple[str, Survivor]]:
-    """The survivors the baseline does not list, with their seam."""
-    return [(path, s) for path, seam in report.seams.items() for s in seam.survivors
-            if s.key not in (_baseline_keys(baseline, path) or [])]
+    """The survivors not covered by the baseline multiset, with their seam."""
+    out: List[Tuple[str, Survivor]] = []
+    for path, seam in report.seams.items():
+        remaining = Counter(_baseline_keys(baseline, path) or ())
+        for survivor in seam.survivors:
+            if remaining[survivor.key] > 0:
+                remaining[survivor.key] -= 1
+            else:
+                out.append((path, survivor))
+    return out
 
 
 def issue_body(report: Report, baseline: Mapping[str, Any]) -> str:
