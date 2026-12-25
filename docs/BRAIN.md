@@ -101,13 +101,12 @@ decides who acts:
 | `loom:verify-handoff` | The station assigned an older shipped ticket to a separate lane verify ticket. The open verify ticket carries this label; its body links the source, which is left out of `resume verify` until the lane reports back. |
 | `loom:triage` | An open issue triage found not ready as a ticket; the station log line names the missing sections, and no comment is posted (each one emailed the issue's author). The brain rewrites it (`brief --refs`) or marks it `needs:human`. |
 | `loom:rewritten` | The brain wrote a new ticket from this issue, because the issue itself could not become the ticket (see Rewrites in place); the ticket says `Rewritten from issue <number>.` The issue stays open until that ticket is verified or closed as completed, then closes as completed (see Rewritten issues close with their ticket). |
-| `needs:human` | Only a person can do this; one comment names the exact thing needed and its `Kind:` (money, hardware, account, credential, physical, or a decision nobody has made). Never work the factory can do with the repo, the GitHub API, logs or a diagnosis, and never a ticket the unproven-work gate only delays. |
+| `needs:human` | Only a person can do this (see Asks); one comment names the exact thing needed and its `Kind:` (money, hardware, account, credential, physical, or a decision nobody has made). Never work the factory can do with the repo, the GitHub API, logs or a diagnosis, and never a ticket the unproven-work gate only delays. |
 | `loom:answer-pending` | An operator answered the item's ask on the dashboard's Needs you page (`<!-- loom:answer v1 -->` comment, `bus/answer.py`); the station has not read it yet. The factory reads it on its next pass and takes the label off (see Operator answers). |
 | `wait:gate`, `wait:model-limit`, `wait:lane`, `wait:incident`, `wait:after`, `wait:blocked`, `wait:superseded`, `wait:window`, `wait:live-event` | Why a ticket waits: the unproven-work gate holds its goal, its model or lane is at a limit, no free lane takes its model, it is held for a factory incident, another ticket must merge first, its brief's Blocked on section or GitHub's own blocked-by link names an issue still open (the factory gives such a queued ticket no lane, and the station claims no such briefed one), its brief says another issue supersedes it (the factory gives it no lane), a deploy or roll window, or (`wait:live-event`, on a shipped ticket) its Live box needs a rare event the log has not shown in 7 days since it shipped. The station sets at most one, only when the reason changes, and the claim or any state move clears it. A label, not a comment: comments email the operator. |
 | `handoff:claude` | The hand-off pool, machine-readable. Two routes lead into it: a ticket no lane of this Loom took for a day, with no other lane or model rung its repo allows free (see Tickets no lane takes), which is `loom:queued` with no lane and holds no slot of its goal's in-flight cap (one at `loom:pr` still counts); and a ticket whose fix rounds stopped on the same failures, with no rung of the model ladder left or the round cap reached on its rung (see the station's hand-back below), which is `loom:failed` with one note naming what still fails. The factory moves neither, with one exception: an unclaimed queued ticket in the pool takes a lane left free after every other queued ticket had its turn, and loses the label (see Tickets no lane takes). The second operator's session works this pool (its goal issue, #1036) and may claim such a ticket at any state; a claimed ticket stays in the pool, and taking the label off returns the ticket to this Loom. |
 | `lane:<name>` | One per lane (`lane:codex`, `lane:agy`, ...). |
 | `loom:lanes` | The one issue in this repo that holds lane status. |
-| `needs:human` | An ask for the operator (see Asks). |
 | `loom:urgent` | With `needs:human`: forward now, not in the daily batch. |
 | `loom:digest` | The issue holding the full daily digest of asks, in each repo with asks. |
 | `loom:regression` | A ticket admitted for a measured regression of a shipped ticket (`brief --regresses`). Claimed and landed before other tickets. |
@@ -323,19 +322,24 @@ the log line, field or endpoint the proof will show, for example
 `overseer: summoned` or `/api/v2/health`. The station searches its log
 command for that string before it spends a log-based verify lane run
 (`bus/evidence.py`). A shipped ticket with a prose criterion can reach the
-brain's verify hand-out. Triage counts the same checks as missing sections.
+brain's verify hand-out; `python3 -m bus.brain live OWNER/NAME#N --text TEXT`
+rewrites the `Live` acceptance line on an open `loom:shipped` ticket. The new
+line must start with `Live` and include an exact string in backticks or double
+quotes, and the ticket author must be trusted (`LOOM_BRIEF_AUTHORS` or
+`LOOM_TRUSTED_BRIEFERS`). Triage counts the same checks as missing sections.
 The size may be a `## Size` section or one line of its own, `Size: XS|S|M|L` (any case,
 optionally bold); triage, `brief`, the rewrite check, the runner and PR
 repair all read it through `hunt_plan.stated_size`. The runner
 writes the Size as the letter whatever the brief says, and logs any plan
 check its body still fails before it opens the pull request.
 
-`python3 -m bus.brain prioritize OWNER/NAME#N --priority P0|P1|P2|P3
-[--note TEXT]` changes the `Priority:` header on an existing open
-`loom:ticket`. The issue author must be in `LOOM_BRIEF_AUTHORS`, or in
-`LOOM_TRUSTED_BRIEFERS` (docs/LANES.md, Trusted briefers). It preserves
-the rest of the body, and an optional one-line note is posted as a comment.
-It refuses closed issues and issues without `loom:ticket`.
+`python3 -m bus.brain prioritize OWNER/NAME#N [--priority P0|P1|P2|P3]
+[--difficulty easy|medium|hard] [--note TEXT]` changes the `Priority:` header,
+the `Difficulty:` header, or both on an existing open `loom:ticket` (callers
+must pass `--priority`, `--difficulty`, or both). The issue author must be in
+`LOOM_BRIEF_AUTHORS`, or in `LOOM_TRUSTED_BRIEFERS` (docs/LANES.md, Trusted
+briefers). It preserves the rest of the body, and an optional one-line note is
+posted as a comment. It refuses closed issues and issues without `loom:ticket`.
 
 The station renders the local brief from the issue: `Repo` is the issue's
 repo, `Branch` as above, `Lane` from the `lane:` label, `Issue:

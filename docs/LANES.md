@@ -592,6 +592,14 @@ result artifact: the exit code and up to twenty failing test names.
   `LOOM_REMOTE_CHECK_POLL` seconds (default 10). No host slot is taken. The
   host base-test gate and the affected check are left out of that pass, since
   both are host runs.
+- **CLI.** The runner invokes
+  `python3 -m bus remote-check wait REPO SHA SPEC_FILE START WAIT POLL`
+  (`bus/remote_checks.py`), where `SPEC_FILE` holds four lines in order
+  (`interpreter`, `submodules`, `setup`, and `check`) and `START`, `WAIT`, and
+  `POLL` are the timeouts and poll interval in seconds. It prints one stdout
+  line and exits with the matching code: `green` (exit `0`), `red NAME...`
+  (exit `1`), or `none WHY` (exit `2`, for usage/input errors, station refusal,
+  or timeouts, which tells the lane to run the check on the host).
 - **Green** opens the pull request as before: a pull request still opens only
   after the checks pass.
 - **Red** parks the run as work with the failing test names as `FAIL:` lines in
@@ -908,6 +916,10 @@ launchd job's own `LOOM_GITHUB_APP_*`; the brain keeps the station's App until
 it has its own, and half an App's settings install nothing.
 `python3 -m bus app token` prints the installation token of the App those
 settings name, and fails with no output without them.
+`python3 -m bus app login` prints `<slug>[bot]` for the App those
+`LOOM_GITHUB_APP_*` settings name (`lanes/mac/brain.sh` uses it to set
+`LOOM_GITHUB_LOGIN` for the brain's journal because `GET /user` refuses an
+installation token), and exits `2` on missing config or API error.
 
 Fail closed (loom#3083): plain `gh` falls back to any stored login when its
 token is empty, so an agent could act as a person unseen. `lanes/run_lane.sh`,
