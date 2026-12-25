@@ -243,6 +243,90 @@
     });
   }
 
+  // Global Last tick indicator: keep relative ages fresh locally while visible
+  // and poll /api/status every 30s (plus immediate updates from /api/floor/live).
+  const tickEls = Array.from(document.querySelectorAll('[data-tick-status]'));
+  const VALID_TICK_STATES = new Set(['live', 'stale', 'error', 'pending']);
+  const firstTick = tickEls[0];
+  const tickState = {
+    state: firstTick?.dataset.tickState || 'pending',
+    refreshedAt: Number(firstTick?.dataset.tickRefreshedAt) || null,
+    nextRefreshAt: Number(firstTick?.dataset.tickNextRefreshAt) || null,
+    detail: firstTick?.getAttribute('title') || '',
+  };
+
+  function formatTickAge(seconds) {
+    const whole = Math.max(0, Math.floor(seconds));
+    if (whole < 60) return '<1m';
+    if (whole < 3600) return `${Math.floor(whole / 60)}m`;
+    if (whole < 86400) return `${Math.floor(whole / 3600)}h`;
+    return `${Math.floor(whole / 86400)}d`;
+  }
+
+  function formatTickLabel(state, refreshedAt, nowSec) {
+    if (state === 'error') return 'Error';
+    if (state === 'pending') return 'Waiting';
+    const hasStamp = Number.isFinite(refreshedAt) && refreshedAt > 0;
+    if (state === 'stale') return hasStamp ? `Stale ${formatTickAge(nowSec - refreshedAt)}` : 'Stale';
+    return hasStamp ? `${formatTickAge(nowSec - refreshedAt)} ago` : 'Live';
+  }
+
+  function renderTickElements() {
+    if (tickEls.length === 0) return;
+    const nowSec = Date.now() / 1000;
+    const state = VALID_TICK_STATES.has(tickState.state) ? tickState.state : 'pending';
+    const hasStamp = Number.isFinite(tickState.refreshedAt) && tickState.refreshedAt > 0;
+    const hasNext = Number.isFinite(tickState.nextRefreshAt) && tickState.nextRefreshAt > 0;
+    const label = formatTickLabel(state, tickState.refreshedAt, nowSec);
+    const detail = tickState.detail || `Last tick: ${label}.`;
+    const iso = hasStamp ? new Date(tickState.refreshedAt * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z') : '';
+    tickEls.forEach((el) => {
+      el.dataset.tickState = state;
+      el.dataset.tickRefreshedAt = hasStamp ? String(Math.floor(tickState.refreshedAt)) : '';
+      el.dataset.tickNextRefreshAt = hasNext ? String(Math.floor(tickState.nextRefreshAt)) : '';
+      el.setAttribute('title', detail);
+      el.setAttribute('aria-label', `Last tick: ${label}. ${detail}`);
+      const dot = el.querySelector('.status-dot');
+      if (dot) dot.className = `status-dot status-dot--${state}`;
+      const timeEl = el.querySelector('.tick-value, time');
+      if (timeEl) {
+        timeEl.textContent = label;
+        if (iso) timeEl.setAttribute('datetime', iso);
+        else timeEl.removeAttribute('datetime');
+      }
+    });
+  }
+
+  function applyTickStatus(payload) {
+    if (!payload || typeof payload !== 'object' || tickEls.length === 0) return;
+    if (VALID_TICK_STATES.has(payload.state)) tickState.state = payload.state;
+    if ('ticket_refreshed_at' in payload) {
+      const stamp = Number(payload.ticket_refreshed_at);
+      tickState.refreshedAt = Number.isFinite(stamp) && stamp > 0 ? stamp : null;
+    }
+    if ('next_refresh_at' in payload) {
+      const next = Number(payload.next_refresh_at);
+      tickState.nextRefreshAt = Number.isFinite(next) && next > 0 ? next : null;
+    }
+    if (typeof payload.detail === 'string' && payload.detail) tickState.detail = payload.detail;
+    renderTickElements();
+  }
+
+  if (tickEls.length > 0) {
+    let ageTimer = null;
+    const syncAgeTimer = (runNow) => {
+      if (ageTimer) clearInterval(ageTimer);
+      ageTimer = null;
+      if (!document.hidden) {
+        if (runNow) renderTickElements();
+        ageTimer = setInterval(renderTickElements, 15000);
+      }
+    };
+    document.addEventListener('visibilitychange', () => syncAgeTimer(true));
+    syncAgeTimer(false);
+    window.loomPoll('/api/status', 30000, applyTickStatus, false);
+  }
+
   // The Floor (loom#2157): the lane strip and the Moving now rows are
   // swapped in from /api/floor/live, so a ticket that changes hands or stage
   // shows without a reload.
@@ -257,6 +341,7 @@
           slot.innerHTML = payload[name]; // nosemgrep: elder-js-unescaped-html-sink
         }
       });
+      if (payload.tick) applyTickStatus(payload.tick);
     }, false);
   }
 

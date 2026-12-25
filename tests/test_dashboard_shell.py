@@ -717,3 +717,223 @@ class SidebarNavigationAndBadgeTests(unittest.TestCase):
             with patch.dict(os.environ, {"LOOM_BACKLOG_SOURCE": invalid_source}):
                 self.assertIsNone(server._cached_backlog_raw(state))
 
+
+class TickModelAndPollingTests(unittest.TestCase):
+    """Centralized shell tick model, /api/status, /api/floor/live, and CSS/JS hooks."""
+
+    def test_tick_status_derives_live_stale_error_pending_and_source_fallback(self):
+        from dashboard.shell import tick_status
+
+        now = 1_900_000_600
+        live = tick_status(
+            {"stale": False, "ticket_refreshed_at": now - 120, "next_refresh_at": now + 300},
+            now=now,
+        )
+        self.assertEqual(live.state, "live")
+        self.assertEqual(live.label, "2m ago")
+        self.assertIn("Live.", live.detail)
+        self.assertIn("Last refresh", live.detail)
+        self.assertIn("Next refresh", live.detail)
+
+        stale = tick_status(
+            {
+                "stale": True,
+                "ticket_refreshed_at": now - 2700,
+                "next_refresh_at": now + 600,
+                "stale_reason": "GitHub rate limit",
+            },
+            now=now,
+        )
+        self.assertEqual(stale.state, "stale")
+        self.assertEqual(stale.label, "Stale 45m")
+        self.assertIn("GitHub rate limit", stale.detail)
+        self.assertIn("Next refresh", stale.detail)
+
+        err = tick_status({"stale": False, "ticket_refreshed_at": now - 60}, http_status=503, now=now)
+        self.assertEqual(err.state, "error")
+        self.assertEqual(err.label, "Error")
+        self.assertIn("HTTP 503", err.detail)
+
+        pending = tick_status({"stale": False, "ticket_refreshed_at": None}, now=now)
+        self.assertEqual(pending.state, "pending")
+        self.assertEqual(pending.label, "Waiting")
+        self.assertIn("Waiting for first refresh", pending.detail)
+
+        fallback = tick_status(
+            {"stale": False, "ticket_refreshed_at": None, "source_read_at": {"lanes": now - 30}},
+            now=now,
+        )
+        self.assertEqual(fallback.state, "live")
+        self.assertEqual(fallback.label, "<1m ago")
+        self.assertEqual(fallback.refreshed_at, float(now - 30))
+
+    def test_page_renders_semantic_tick_markup_and_escapes_detail(self):
+        from dashboard.shell import tick_status
+
+        now = 1_900_000_600
+        tick = tick_status(
+            {
+                "stale": True,
+                "ticket_refreshed_at": now - 120,
+                "next_refresh_at": now + 600,
+                "stale_reason": 'bad "reason" <script>',
+            },
+            now=now,
+        )
+        html = page("Floor", "floor", "<p>Body</p>", tick=tick)
+        self.assertEqual(html.count('data-tick-state="stale"'), 2)
+        self.assertEqual(html.count('class="status-dot status-dot--stale"'), 2)
+        self.assertEqual(html.count('<time class="tick-value" datetime="'), 2)
+        self.assertEqual(html.count('>Stale 2m</time>'), 2)
+        self.assertNotIn("<script>", html)
+        self.assertIn("&lt;script&gt;", html)
+
+    def test_all_views_render_stale_dot_and_timestamp_when_store_is_stale(self):
+        helper = SharedDegradedBannerTests()
+        now = 1_900_003_600
+        state = helper._state({
+            "stale": True,
+            "ticket_refreshed_at": now - 1800,
+            "next_refresh_at": now + 600,
+            "stale_reason": "GitHub rate limit",
+        })
+        with tempfile.TemporaryDirectory() as tmpdir:
+            backlog_file = Path(tmpdir) / "backlog.json"
+            backlog_file.write_text('{"epics": [], "needs_operator": []}', encoding="utf-8")
+            with patch.dict(os.environ, {"LOOM_BACKLOG_SOURCE": str(backlog_file)}):
+                with patch("dashboard.shell.time.time", return_value=now):
+                    for _, _, path in VIEWS:
+                        with self.subTest(path=path):
+                            code, body = helper._render_route(state, path)
+                            self.assertEqual(code, 200)
+                            self.assertEqual(body.count('data-tick-state="stale"'), 2)
+                            self.assertEqual(body.count('status-dot--stale'), 2)
+                            self.assertEqual(body.count('>Stale 30m</time>'), 2)
+                            self.assertEqual(body.count('<time class="tick-value" datetime="'), 2)
+
+    def test_backlog_503_renders_error_dot_and_label(self):
+        helper = SharedDegradedBannerTests()
+        state = helper._state({"stale": False, "ticket_refreshed_at": 1_900_000_000})
+        with patch.object(server, "_backlog_raw", return_value=None):
+            code, body = helper._render_route(state, "/backlog")
+        self.assertEqual(code, 503)
+        self.assertEqual(body.count('data-tick-state="error"'), 2)
+        self.assertEqual(body.count('class="status-dot status-dot--error"'), 2)
+        self.assertEqual(body.count('>Error</time>'), 2)
+
+    def test_ticket_detail_page_renders_live_and_stale_tick_status(self):
+        helper = SharedDegradedBannerTests()
+        now = 1_900_000_600
+        ticket = {
+            "repo": "example-owner/sample",
+            "number": 7,
+            "title": "Sample ticket",
+            "state": "running",
+            "open": True,
+            "labels": ["loom:ticket", "loom:running"],
+            "body": "",
+        }
+        state = helper._state({
+            "tickets": {"example-owner/sample": [ticket]},
+            "stale": True,
+            "ticket_refreshed_at": now - 300,
+            "stale_reason": "rate limit",
+        })
+        with patch("dashboard.shell.time.time", return_value=now):
+            code, body = helper._render_route(state, "/t/example-owner/sample/7")
+        self.assertEqual(code, 200)
+        self.assertEqual(body.count('data-tick-state="stale"'), 2)
+        self.assertEqual(body.count('status-dot--stale'), 2)
+        self.assertEqual(body.count('>Stale 5m</time>'), 2)
+
+    def test_cached_view_stamps_fresh_tick_status_on_delivery(self):
+        helper = SharedDegradedBannerTests()
+        now = 1_900_000_600
+        payload = {
+            "_version": 42,
+            "stale": False,
+            "ticket_refreshed_at": now - 120,
+            "next_refresh_at": now + 600,
+            "stale_reason": "",
+        }
+        state = helper._state(payload)
+        with patch("dashboard.shell.time.time", return_value=now):
+            code_live, body_live = helper._render_route(state, "/")
+        self.assertEqual(code_live, 200)
+        self.assertEqual(body_live.count('data-tick-state="live"'), 2)
+        self.assertEqual(body_live.count('>2m ago</time>'), 2)
+
+        # Flip state to stale with the same _version so _cached_view serves cached HTML.
+        original_response = state.response
+        state.stale = True
+        state.response = lambda: {
+            **original_response(),
+            "stale": True,
+            "stale_reason": "rate limited",
+        }
+        with patch("dashboard.shell.time.time", return_value=now + 600):
+            code_stale, body_stale = helper._render_route(state, "/")
+        self.assertEqual(code_stale, 200)
+        self.assertEqual(body_stale.count('data-tick-state="stale"'), 2)
+        self.assertEqual(body_stale.count('status-dot--stale'), 2)
+        self.assertEqual(body_stale.count('>Stale 12m</time>'), 2)
+
+    def test_access_labels_stay_in_view_body_not_global_tick(self):
+        helper = SharedDegradedBannerTests()
+        now = 1_900_000_600
+        state = helper._state({"stale": False, "ticket_refreshed_at": now - 120})
+        with tempfile.TemporaryDirectory() as tmpdir:
+            backlog_file = Path(tmpdir) / "backlog.json"
+            backlog_file.write_text('{"epics": [], "needs_operator": []}', encoding="utf-8")
+            with patch.dict(os.environ, {"LOOM_BACKLOG_SOURCE": str(backlog_file)}):
+                with patch("dashboard.shell.time.time", return_value=now):
+                    for path in ("/backlog", "/needs-you", "/review-queue", "/free"):
+                        with self.subTest(path=path):
+                            code, body = helper._render_route(state, path)
+                            self.assertEqual(code, 200)
+                            self.assertIn('class="page-access machine-fact"', body)
+                            self.assertEqual(body.count('>2m ago</time>'), 2)
+
+    def test_api_status_and_floor_live_return_tick_metadata(self):
+        import json as json_lib
+
+        helper = SharedDegradedBannerTests()
+        now = 1_900_000_600
+        state = helper._state({
+            "stale": True,
+            "ticket_refreshed_at": now - 600,
+            "next_refresh_at": now + 300,
+            "stale_reason": "GitHub rate limit",
+        })
+        with patch("dashboard.shell.time.time", return_value=now):
+            code, raw = helper._render_route(state, "/api/status")
+            self.assertEqual(code, 200)
+            status_payload = json_lib.loads(raw)
+            self.assertEqual(status_payload["state"], "stale")
+            self.assertEqual(status_payload["label"], "Stale 10m")
+            self.assertEqual(status_payload["ticket_refreshed_at"], float(now - 600))
+            self.assertEqual(status_payload["next_refresh_at"], float(now + 300))
+            self.assertTrue(status_payload["stale"])
+            self.assertEqual(status_payload["stale_reason"], "GitHub rate limit")
+
+            live_code, live_raw = helper._render_route(state, "/api/floor/live")
+            self.assertEqual(live_code, 200)
+            live_payload = json_lib.loads(live_raw)
+            self.assertEqual(live_payload["tick"]["state"], "stale")
+            self.assertEqual(live_payload["tick"]["stale_reason"], "GitHub rate limit")
+
+    def test_css_status_dot_modifiers_and_js_polling_hooks(self):
+        css = (ROOT / "dashboard/static/loom.css").read_text(encoding="utf-8")
+        self.assertRegex(css, r"\.status-dot\s*\{[^}]*background:\s*var\(--good\)")
+        self.assertRegex(css, r"\.status-dot--live\s*\{[^}]*background:\s*var\(--good\)")
+        self.assertRegex(css, r"\.status-dot--stale\s*\{[^}]*background:\s*var\(--accent\)")
+        self.assertRegex(css, r"\.status-dot--error\s*\{[^}]*background:\s*var\(--bad\)")
+        self.assertRegex(css, r"\.status-dot--pending\s*\{[^}]*background:\s*var\(--muted\)")
+
+        js = (ROOT / "dashboard/static/loom.js").read_text(encoding="utf-8")
+        self.assertIn("window.loomPoll('/api/status', 30000, applyTickStatus, false)", js)
+        self.assertIn("if (payload.tick) applyTickStatus(payload.tick);", js)
+        self.assertIn("document.querySelectorAll('[data-tick-status]')", js)
+        self.assertIn("if (!document.hidden)", js)
+
+

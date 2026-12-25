@@ -640,6 +640,6 @@ def render(source: Optional[Dict[str, Any]], now: float, env: Optional[Dict[str,
 
 def page_html(payload: Dict[str, Any], now: float, badges: Optional[Dict[str, int]] = None) -> str:
     """The whole Operators page."""
-    from .shell import page
+    from .shell import page, tick_status
     return page("Operators", "operators", render(payload.get("operator_claims"), now),
-                status="stale" if payload.get("stale") else "live", badges=badges)
+                tick=tick_status(payload, now=now), badges=badges)

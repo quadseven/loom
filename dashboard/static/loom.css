@@ -117,8 +117,15 @@ summary:focus-visible,
 .nav-row[aria-current="page"]:focus-visible { box-shadow: inset 0 0 0 1px var(--line-strong), 0 0 0 2px var(--focus-ring-offset); }
 .tick-status { display: flex; align-items: center; gap: 7px; color: var(--muted); font: 11px var(--font-mono); }
 .desktop-nav > .tick-status { margin-top: 0; padding: 10px 12px 2px; border-top: 1px solid var(--line); }
-.tick-status strong { color: var(--body); font-weight: 500; }
+.tick-status strong, .tick-status .tick-value { color: var(--body); font-weight: 500; font-variant-numeric: tabular-nums; }
+.tick-status[data-tick-state="stale"] .tick-value { color: var(--accent-on-bg); }
+.tick-status[data-tick-state="error"] .tick-value { color: var(--bad-on-bg); }
 .status-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--good); }
+.status-dot--live { background: var(--good); }
+.status-dot--stale { background: var(--accent); }
+.status-dot--error { background: var(--bad); }
+.status-dot--pending { background: var(--muted); }
+.page-access { margin: -12px 0 14px; }
 .theme-toggle, .icon-button { min-width: 44px; min-height: 44px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); cursor: pointer; }
 .theme-toggle { align-self: flex-start; padding: 0 12px; }
 /* The content fills the window beside the fixed nav: a 1320px cap left a
@@ -189,8 +196,11 @@ footer { margin-top: 18px; color: var(--muted); font: 12px var(--font-mono); }
   html { scroll-padding-top: 64px; scroll-padding-bottom: calc(88px + env(safe-area-inset-bottom)); }
   html:has(.ticket-segments) { scroll-padding-top: 120px; }
   .desktop-nav { display: none; }
-  .mobile-topbar { position: sticky; top: 0; z-index: 6; display: flex; height: 52px; align-items: center; justify-content: space-between; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--bg); }
-  .mobile-topbar .brand { min-height: 44px; padding: 0 4px; font-size: 18px; }
+  .mobile-topbar { position: sticky; top: 0; z-index: 6; display: flex; height: 52px; align-items: center; justify-content: space-between; gap: 8px; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--bg); }
+  .mobile-topbar .brand { flex-shrink: 0; min-height: 44px; padding: 0 4px; font-size: 18px; }
+  .mobile-topbar .theme-toggle { flex-shrink: 0; }
+  .mobile-topbar .tick-status { min-width: 0; overflow: hidden; white-space: nowrap; }
+  .mobile-topbar .tick-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .tick-status { gap: 5px; font-size: 10px; }
   .page-content { min-height: calc(100vh - 52px); margin: 0; padding: 20px 16px 112px; }
   .page-title { margin-bottom: 20px; }

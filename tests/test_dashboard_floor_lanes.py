@@ -117,7 +117,8 @@ class FloorLanes(unittest.TestCase):
         server._dispatch_basic(Handler(), State([issue(1, "running", "codex")]), "/api/floor/live")
         code, value = sent[0]
         self.assertEqual(code, 200)
-        self.assertEqual(set(value), {"lanes", "moving"})
+        self.assertEqual(set(value), {"lanes", "moving", "tick"})
+        self.assertIn(value["tick"]["state"], {"live", "stale", "error", "pending"})
         json.dumps(value)
 
 
@@ -221,7 +222,11 @@ class FloorRefresh(unittest.TestCase):
         self.refresh(120)
         self.github.calls.clear()
         self.refresh(180)
-        self.assertEqual(self.poll(), after)
+        latest = self.poll()
+        self.assertEqual(latest["lanes"], after["lanes"])
+        self.assertEqual(latest["moving"], after["moving"])
+        self.assertEqual(latest["tick"]["state"], "live")
+        self.assertGreater(latest["tick"]["ticket_refreshed_at"], after["tick"]["ticket_refreshed_at"])
         self.assertEqual(len(self.github.calls), 1)
         since, etag = self.github.calls[0]
         self.assertIsNotNone(since)
@@ -241,7 +246,11 @@ class FloorRefresh(unittest.TestCase):
         self.github.issues[104]["updated_at"] = "2026-10-28T12:00:00Z"
         self.github.fail_delta = True
         self.refresh(60)
-        self.assertEqual(self.poll(), before)
+        degraded = self.poll()
+        self.assertEqual(degraded["lanes"], before["lanes"])
+        self.assertEqual(degraded["moving"], before["moving"])
+        self.assertEqual(degraded["tick"]["state"], "stale")
+        self.assertTrue(degraded["tick"]["stale"])
 
         self.github.fail_delta = False
         self.refresh(120)

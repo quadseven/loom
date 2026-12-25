@@ -406,7 +406,7 @@ def _node_html(node: Dict[str, Any], now: float) -> str:
 def page_html(payload: Dict[str, Any], state: Any, now: float,
               env: Optional[Dict[str, str]] = None) -> str:
     """The whole Org Chart page."""
-    from .shell import page
+    from .shell import page, tick_status
     env = env or os.environ
     nodes = build_nodes(payload, state, env)
     esc = html.escape
@@ -429,4 +429,4 @@ def page_html(payload: Dict[str, Any], state: Any, now: float,
         sections.append('<p class="empty-state">No org data available yet.</p>')
 
     return page("Org Chart", "org", '<section class="org-view">%s</section>' % "".join(sections),
-                status="stale" if payload.get("stale") else "live")
+                tick=tick_status(payload, now=now))

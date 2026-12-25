@@ -34,7 +34,7 @@ from bus.naming import strip_kind
 from bus.transcripts import BODY_MAX as TRANSCRIPT_BODY_MAX, COVERAGE_PATH
 
 from .github import TicketStore
-from .shell import inject_banner, page
+from .shell import inject_banner, page, tick_status, update_tick_status
 from . import transcripts as transcript_store
 from . import usage as usage_store
 from . import brain_memory
@@ -355,6 +355,22 @@ def _priorities_card(rows):
     return '<section class="card priorities-card"><span class="label">Priorities</span>%s<a href="/tickets">all tickets &rarr;</a></section>' % body
 
 
+def _state_payload(state, payload=None):
+    if payload is not None:
+        return payload if isinstance(payload, dict) else {}
+    response = getattr(state, "response", None)
+    data = response() if callable(response) else {}
+    return data if isinstance(data, dict) else {}
+
+
+def _tick_status(state, payload=None, http_status=200):
+    """Derive current TickStatus from TicketStore state/payload and HTTP status."""
+    data = _state_payload(state, payload)
+    if getattr(state, "stale", False) and not data.get("stale"):
+        data = {**data, "stale": True}
+    return tick_status(data, http_status=http_status)
+
+
 def _floor_live(state, rows=None, payload=None):
     """The Floor's two live fragments, one read of the same state the page
     renders from: the lane strip and the Moving now rows. GET /api/floor/live
@@ -362,10 +378,12 @@ def _floor_live(state, rows=None, payload=None):
     payload = state.response() if payload is None else payload
     version = payload.get("_version")
     if rows is None and version is not None:
-        return _cached_view(state, version, ("floor_live", _usage_stamp(state)),
-                            lambda: _build_floor_live(state, _all_tickets(state, payload), payload))
-    rows = _all_tickets(state, payload) if rows is None else rows
-    return _build_floor_live(state, rows, payload)
+        result = _cached_view(state, version, ("floor_live", _usage_stamp(state)),
+                              lambda: _build_floor_live(state, _all_tickets(state, payload), payload))
+    else:
+        rows = _all_tickets(state, payload) if rows is None else rows
+        result = _build_floor_live(state, rows, payload)
+    return {**result, "tick": _tick_status(state, payload).as_dict()}
 
 
 def _build_floor_live(state, rows, payload):
@@ -467,7 +485,7 @@ def _floor(state):
     parts.append(operators_view.floor_html(payload.get("operator_claims")))
     parts.append('<section class="card"><span class="label">Needs you</span>%s</section>' % needs_html)
     parts.append('<section class="card"><span class="label">Org chart</span><p><a href="/org">see the org chart &rarr;</a></p></section></aside></div>')
-    return page("Floor", "floor", "".join(parts), status="snapshot", badges=_nav_badges(state))
+    return page("Floor", "floor", "".join(parts), tick=_tick_status(state, payload), badges=_nav_badges(state))
 
 
 def _short_ref(goal):
@@ -642,7 +660,7 @@ def _goals(state):
         "".join(cards) or ('<p class="empty-state">%s.</p>' % html.escape(missing)
                            if response.get("goal_context_error") else
                            '<p class="empty-state">No goals with ticket data.</p>'))
-    return page("Goals", "goals", body, status="snapshot", badges=_nav_badges(state))
+    return page("Goals", "goals", body, tick=_tick_status(state, response), badges=_nav_badges(state))
 
 
 class _RejectRedirects(HTTPRedirectHandler):
@@ -921,9 +939,10 @@ def _backlog_page(document, parsed, state):
     # Sorted by score, highest first; the source's own order breaks ties and
     # an epic with no score sorts last.
     ranked.sort(key=lambda epic: (_score(epic) is None, -(_score(epic) or 0.0)))
-    out = [_outside_section(_outside_any_epic(_all_tickets(state), all_epics, repo_filter)),
+    out = ['<p class="page-access machine-fact">Read only</p>',
+           _outside_section(_outside_any_epic(_all_tickets(state), all_epics, repo_filter)),
            _ranked_section(ranked, form), _empty_epics(empty), _render_inspectors(document)]
-    return page("Backlog", "backlog", "".join(out), status="Read only", badges=_nav_badges(state))
+    return page("Backlog", "backlog", "".join(out), tick=_tick_status(state), badges=_nav_badges(state))
 
 
 def _ranked_section(ranked, form):
@@ -1069,9 +1088,11 @@ def _needs_you(document, state, *, source_missing=False, who=""):
     asks, claims, repos = _needs_sources(document, state)
     mode = answers_view.mode(state)
     found, cards = needs_you_view.render(asks, claims, who, repos, answers_view.posted(state), mode)
+    access = "Read only" if mode == "off" else "Answers on"
     out = [needs_you_view.board(found),
            '<p class="page-lede">Only what only a person can do: each item names who it waits on. '
-           'Everything else the brain does itself.</p>', _answer_bar(mode)]
+           'Everything else the brain does itself.</p>',
+           '<p class="page-access machine-fact">%s</p>' % access, _answer_bar(mode)]
     if source_missing:
         out.append('<p class="card">Backlog source unavailable: Hunt\'s items are not shown.</p>')
     out.append(needs_you_view.goal_caps_section(getattr(state, "goal_caps", None), time.time()))
@@ -1084,7 +1105,7 @@ def _needs_you(document, state, *, source_missing=False, who=""):
     out.append('<footer>needs:human counts by repo: %s</footer>' % html.escape(
         ", ".join("%s: %s" % (repo, count) for repo, count in counts.items()) or "none"))
     return page("Needs you", "needs-you", "".join(out),
-                status="Read only" if mode == "off" else "Answers on", badges=_nav_badges(state))
+                tick=_tick_status(state), badges=_nav_badges(state))
 
 
 def _review_queue(state):
@@ -1102,8 +1123,10 @@ def _review_queue(state):
     if reader is not None and not below_floor:
         for entry in review_queue.candidates(entries):
             details["%s#%d" % (entry["repo"], entry["number"])] = reader.get(entry)
+    access = "Answers on" if mode != "off" else "Read only"
     content = ('<p class="page-lede">Review held changes, read their evidence, and choose the next step. '
-               'Approval still runs every merge check.</p>' + _answer_bar(mode))
+               'Approval still runs every merge check.</p>'
+               '<p class="page-access machine-fact">%s</p>' % access + _answer_bar(mode))
     if raw is None:
         content += '<p class="card" role="status">Backlog source unavailable: Hunt\'s items are not shown.</p>'
     if below_floor:
@@ -1114,7 +1137,7 @@ def _review_queue(state):
                     '<a href="/needs-you">Read their asks in Needs you</a>.</p>') % unknown
     content += review_queue.render(entries, details, mode)
     return page("Review queue", "review-queue", content,
-                status="Answers on" if mode != "off" else "Read only", badges=_nav_badges(state))
+                tick=_tick_status(state), badges=_nav_badges(state))
 
 
 def _needs_entry(state, repo, number):
@@ -1215,7 +1238,7 @@ def _ticket_page(state, parsed):
     body = tickets_table.render(rows, parse_qs(parsed.query), goal_titles=titles,
                                 entered=payload.get("state_entered") or {}, now=time.time(),
                                 ticket_href=_ticket_href, short_ref=_short_ref)
-    return page("Tickets", "tickets", body, status="snapshot", badges=_nav_badges(state))
+    return page("Tickets", "tickets", body, tick=_tick_status(state, payload), badges=_nav_badges(state))
 
 
 def _tree(state):
@@ -1223,7 +1246,7 @@ def _tree(state):
     body = tree_view.render(_all_tickets(state), payload.get("goal_context") or {},
                             entered=payload.get("state_entered") or {}, now=time.time(),
                             ticket_href=_ticket_href, short_ref=_short_ref)
-    return page("Tree", "tree", body, status="snapshot", badges=_nav_badges(state))
+    return page("Tree", "tree", body, tick=_tick_status(state, payload), badges=_nav_badges(state))
 
 
 def _tickets(state, parsed):
@@ -1448,11 +1471,12 @@ def _is_compressible(content_type: str) -> bool:
     return any(content_type.startswith(prefix) for prefix in _COMPRESSIBLE_TYPES)
 
 
-def _finalize_page(state, body):
-    """Wrap fragment HTML if needed and inject the shared degraded-source banner."""
+def _finalize_page(state, body, code=200):
+    """Wrap fragment HTML if needed, stamp fresh tick status, and inject degraded banner."""
     document = body if body.lstrip().lower().startswith("<!doctype html>") else (
         "<!doctype html><meta charset=utf-8><title>Loom</title>" + body)
-    payload = state.response() if hasattr(state, "response") else {}
+    payload = _state_payload(state)
+    document = update_tick_status(document, _tick_status(state, payload, http_status=code))
     if _is_degraded(state, payload):
         return _inject_stale_notice(document, _stale_notice(payload))
     return document
@@ -1493,7 +1517,7 @@ def _handler_for(state):
             self.send_bytes(code, body, "application/json; charset=utf-8")
 
         def send_page(self, body, code=200):
-            document = _finalize_page(state, body)
+            document = _finalize_page(state, body, code=code)
             self.send_bytes(code, document.encode("utf-8"), "text/html; charset=utf-8")
 
         def send_text(self, code, value):
@@ -1536,7 +1560,7 @@ def _dispatch_simple_get(handler, state, path):
         return True
     if path == "/workers":
         handler.send_page(page("Workers and bots", "workers", workers_view.page_html(
-            getattr(state, "workers", None), time.time()), status="live", badges=_nav_badges(state)))
+            getattr(state, "workers", None), time.time()), tick=_tick_status(state), badges=_nav_badges(state)))
         return True
     if path == "/review-queue":
         handler.send_page(_review_queue(state))
@@ -1627,8 +1651,8 @@ def _dispatch_backlog(handler, state, path, parsed):
     if path == "/backlog":
         if raw is None:
             return handler.send_page(
-                page("Backlog", "backlog", "<p>Backlog source unavailable.</p>", status="Unavailable",
-                     badges=_nav_badges(state)),
+                page("Backlog", "backlog", "<p>Backlog source unavailable.</p>",
+                     tick=_tick_status(state, http_status=503), badges=_nav_badges(state)),
                 503,
             )
         version = state.response().get("_version")
@@ -1718,8 +1742,8 @@ def _dispatch_ticket_page(handler, state, path, parsed):
     body = ticket_view.render(record, runs, run, (full or {}).get("events", []),
                               detail=_ticket_detail_data(state, repo, number),
                               transcript_available=store is not None)
-    return handler.send_page(page("Ticket %s#%d" % (repo, number), "tickets", body, status="Live",
-                                  badges=_nav_badges(state)))
+    return handler.send_page(page("Ticket %s#%d" % (repo, number), "tickets", body,
+                                  tick=_tick_status(state), badges=_nav_badges(state)))
 
 
 def _ticket_detail_data(state, repo, number):
@@ -1765,6 +1789,8 @@ def _dispatch_basic(handler, state, path):
         return handler.send_text(200 if state.ready else 503, "ready" if state.ready else "not ready")
     if path == "/api/tickets":
         return handler.send_json(200, _api_tickets(state.response()))
+    if path == "/api/status":
+        return handler.send_json(200, _tick_status(state).as_dict())
     if path == "/api/floor/live":
         return handler.send_json(200, _floor_live(state))
     if path == "/api/brain/handoff":
@@ -1803,7 +1829,7 @@ def _dispatch_usage(handler, state):
     data = usage_store.build(rows, now, prs=payload.get("pull_requests") or [], models=models,
                              lane_rows=_merge_lane_rows(payload.get("lanes", [])))
     return handler.send_page(page("Usage", "usage", usage_store.render(data),
-                                  status="stale" if payload.get("stale") else "live", badges=_nav_badges(state)))
+                                  tick=_tick_status(state, payload), badges=_nav_badges(state)))
 
 
 def _tiers_usage(state, now):
@@ -1853,7 +1879,7 @@ def _dispatch_tiers(handler, state):
     listed = store.snapshot(now.timestamp()) if store is not None else None
     body = tiers.render(tiers.build(sources, now, bench=listed))
     return handler.send_page(page("Tiers and allowances", "tiers", body,
-                                  status="stale" if payload.get("stale") else "live", badges=_nav_badges(state)))
+                                  tick=_tick_status(state, payload), badges=_nav_badges(state)))
 
 
 def _dispatch_brain_hot_spots(handler, state, path):
@@ -1886,7 +1912,7 @@ def _dispatch_brain_hot_spots(handler, state, path):
             bot = os.environ.get("LOOM_REVIEW_BOT", "").strip() or hot_spots.DEFAULT_REVIEW_BOT
             data = hot_spots.build_hot_spots(payload, waits_error, datetime.now(timezone.utc), bot)
             body, title, active = hot_spots.render_hot_spots(data), "Hot spots", "hot-spots"
-        return page(title, active, body, status="stale" if payload.get("stale") else "live",
+        return page(title, active, body, tick=_tick_status(state, payload),
                     badges=_nav_badges(state))
 
     return handler.send_page(_cached_view(state, version, key, render))
@@ -1904,7 +1930,7 @@ def _dispatch_roster(handler, state):
         data = roster.build_roster(payload.get("improving", {}).get("journals", []),
                                    payload.get("workhorse"), datetime.now(timezone.utc))
         return page("Roster", "roster", roster.render_roster(data),
-                    status="stale" if payload.get("stale") else "live", badges=_nav_badges(state))
+                    tick=_tick_status(state, payload), badges=_nav_badges(state))
 
     return handler.send_page(_cached_view(state, version, key, render))
 
@@ -1921,7 +1947,7 @@ def _dispatch_fleet(handler, state):
         lane_rows = _merge_lane_rows(payload.get("lanes") or [])
         data = fleet.build_fleet(payload, lane_rows, chain_seen, datetime.now(timezone.utc))
         return page("Fleet timeline", "fleet", fleet.render_fleet(data),
-                    status="stale" if payload.get("stale") else "live", badges=_nav_badges(state))
+                    tick=_tick_status(state, payload), badges=_nav_badges(state))
 
     return handler.send_page(_cached_view(state, version, key, render))
 
@@ -1933,7 +1959,7 @@ def _dispatch_chain(handler, state):
     lane_rows = _merge_lane_rows(payload.get("lanes") or [])
     data = chain_view.build_chain(payload, getattr(state, "chain", None), time.time(), lane_rows=lane_rows)
     return handler.send_page(page("Command chain", "chain", chain_view.render_chain(data),
-                                  status="stale" if payload.get("stale") else "live", badges=_nav_badges(state)))
+                                  tick=_tick_status(state, payload), badges=_nav_badges(state)))
 
 
 def _dispatch_results(handler, state):
@@ -1944,7 +1970,7 @@ def _dispatch_results(handler, state):
 
     def render():
         body = results.render_results(results.build_results(payload, datetime.now(timezone.utc)))
-        return page("Results", "results", body, status="stale" if payload.get("stale") else "live",
+        return page("Results", "results", body, tick=_tick_status(state, payload),
                     badges=_nav_badges(state))
 
     return handler.send_page(_cached_view(state, version, key, render))
@@ -1962,8 +1988,9 @@ def _dispatch_free(handler, state, parsed):
         found = free_view.build(getattr(state, "open_issues", {}) or {}, payload.get("tickets") or {},
                                 operator, payload.get("issue_comments") or [])
         stamp = datetime.fromtimestamp(read_at, timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if read_at else None
-        body = free_view.render(found, operator, stamp, getattr(state, "open_issues_error", ""))
-        return page("Free to take", "free", body, status="Read only", badges=_nav_badges(state))
+        body = '<p class="page-access machine-fact">Read only</p>' + free_view.render(
+            found, operator, stamp, getattr(state, "open_issues_error", ""))
+        return page("Free to take", "free", body, tick=_tick_status(state, payload), badges=_nav_badges(state))
 
     return handler.send_page(_cached_view(state, version, key, render))
 
@@ -1975,7 +2002,6 @@ def _send_dashboard_view(handler, state, path):
 
     def render():
         tickets = [row for rows in payload["tickets"].values() if rows for row in rows]
-        status = "stale" if payload["stale"] else "live"
         if path == "/org":
             body = org_chart.page_html(payload, state)
             title, active = "Org Chart", "org"
@@ -1996,7 +2022,7 @@ def _send_dashboard_view(handler, state, path):
         else:
             body = views.render_lanes(_lane_view_data(payload, tickets, state=state))
             title, active = "Lanes and models", "lanes"
-        return page(title, active, body, status=status, badges=_nav_badges(state))
+        return page(title, active, body, tick=_tick_status(state, payload), badges=_nav_badges(state))
 
     return handler.send_page(_cached_view(state, version, key, render))
 
