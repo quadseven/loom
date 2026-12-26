@@ -213,7 +213,9 @@ One line per trap that cost an agent a retry or a wrong turn: the trap, the symp
 
 ## How work moves here
 
-The factory is stopped, so its state labels reserve nothing: a ticket that still carries `loom:queued`, `loom:briefed`, `loom:running` or `loom:pr` is ordinary work. `needs:human`, `wait:*` and any `claim:*` label still hold. Put `claim:<name>` on a ticket and its PR before you start, and leave the claims of others alone. What the labels mean when the station runs is in `docs/BRAIN.md`.
+The factory is stopped, so its state labels reserve nothing: a ticket that still carries `loom:queued`, `loom:briefed`, `loom:running` or `loom:pr` is ordinary work. `needs:human`, `wait:*` and any `claim:*` label still hold. Put `claim:<name>` on a ticket and its PR before you start, and leave the claims of others alone. `docs/BRAIN.md` says what the labels mean when the station runs.
+
+Two rules for a running station: On a `loom:running` ticket, the station's lane claim uses the operator login from `LOOM_BRIEF_AUTHORS` and the lane works under that claim. A lane run has no network, so lanes skip the claim, Buzz and journal steps here.
 
 **CI and required checks.** Required checks differ per repo, so read them live: `gh api repos/<owner>/<repo>/rules/branches/<default-branch>`. Every repo needs a PR and `Grug - Chief`; some add test jobs; some add `Grug - Elder`. Run each command in `.loom/validation.conf` before pushing, and read the failing workflow file before guessing at a red check.
 
