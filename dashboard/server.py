@@ -1567,7 +1567,7 @@ def _dispatch_get(handler, state):
     if path in ("/", "/goals", "/tickets", "/tree"):
         return _dispatch_view(handler, state, path, parsed)
     if path == "/org":
-        return _send_dashboard_view(handler, state, "org")
+        return _send_dashboard_view(handler, state, "/org")
     if re.fullmatch(r"/t/[^/]+/[^/]+/[0-9]+", path):
         return _dispatch_ticket_page(handler, state, path, parsed)
     if _dispatch_simple_get(handler, state, path):
@@ -1977,7 +1977,7 @@ def _send_dashboard_view(handler, state, path):
         tickets = [row for rows in payload["tickets"].values() if rows for row in rows]
         status = "stale" if payload["stale"] else "live"
         if path == "/org":
-            body = org_chart.page_html(payload, state)
+            body = org_chart.body_html(payload, state, now=time.time())
             title, active = "Org Chart", "org"
         elif path == "/improving":
             # The background refresh builds this page's data (loom#2248): a
