@@ -8532,7 +8532,8 @@ def _tick_step_commit(gh: GitHub, lock_repo: str, step: Optional[str], note: Opt
     _time_step(record, step, at)
     note, refused = _budget_note(record, note, now)
     if note:
-        record["notes"].append({"ts": at, "step": step, "text": note})
+        record["notes"].append({"ts": at, "step": step,
+                                "text": journal._public_refs(note, lock_repo)})
     left = [s for s in record.get("refused", []) if s != step]
     record["refused"] = left + [step] if refused else left
     record["holder"] = holder
