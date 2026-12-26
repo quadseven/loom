@@ -213,7 +213,7 @@ One line per trap that cost an agent a retry or a wrong turn: the trap, the symp
 
 ## How work moves here
 
-The factory is stopped, so its state labels reserve nothing: a ticket that still carries `loom:queued`, `loom:briefed`, `loom:running` or `loom:pr` is ordinary work. `needs:human`, `wait:*` and any `claim:*` label still hold. Put `claim:<name>` on a ticket and its PR before you start, and leave the claims of others alone. `docs/BRAIN.md` says what the labels mean when the station runs.
+The factory is stopped, so its state labels reserve nothing: a ticket that still carries `loom:queued`, `loom:briefed`, `loom:running` or `loom:pr` is ordinary work. `needs:human`, `wait:*` and any `claim:*` label still hold. Put `claim:<name>` on a ticket and its PR before you start, and leave the claims of others alone. Leave operator claims alone. A claim expires after 2 hours with no real activity, unless a comment holds it with `waiting: <what> until <time>`, or an open PR the claimer wrote and referenced holds it for up to 7 days. Take over only an expired or plainly dead claim, after reading the holder's comments and open PRs. On stopping, push the work and say what is done, what is next, and the branch and head. `docs/BRAIN.md` says what the labels mean when the station runs.
 
 Two rules for a running station: On a `loom:running` ticket, the station's lane claim uses the operator login from `LOOM_BRIEF_AUTHORS` and the lane works under that claim. A lane run has no network, so lanes skip the claim, Buzz and journal steps here.
 
