@@ -135,7 +135,7 @@ When a pitfall costs a retry or a wrong turn, add one line under `## Pitfalls` b
 
 ## This repo
 
-Loom is a software factory: it turns goals into tickets, has AI lanes build them, reviews and merges the pull requests, ships them, and checks the result live. It is plain Python 3 on the standard library with shell lane scripts. There is no dependency file or build step, and its only lint is `tests/test_review_lint.py`. This checkout is also what the factory runs, so a merge changes the running system (see Deploy).
+Loom is a software factory: it turns goals into tickets, has AI lanes build them, reviews and merges the pull requests, ships them, and checks the result live. It is plain Python 3 on the standard library with shell lane scripts. There is no dependency file or build step, and its only lint is `tests/test_review_lint.py`. The factory has been stopped since 2026-12-04, so today a merge changes nothing that runs (see Deploy).
 
 Layout:
 
@@ -169,7 +169,7 @@ Rulesets also require a PR, refuse force pushes and branch deletion, and dismiss
 
 Rules:
 
-- One ticket, one branch, one PR. Lanes never merge; the factory does.
+- One ticket, one branch, one PR. Lanes never merge. While the factory is stopped, a merge goes through the fleet's gate.
 - Merged is not shipped, and shipped is not done.
 - Briefs, logs, keys and the local `state/` tree never go to GitHub.
 - Keep README.md to the standard sections (Status, Quick start, How to test, How it deploys, Layout, Docs) with a last-checked date; a change that makes it false fixes it in the same PR.
@@ -195,7 +195,7 @@ Traps:
 - `tests/test_brain_station_complexity.py` caps named functions in `bus/brain.py` and `bus/station.py` at complexity 15.
 - Edit `AGENTS.md` only below the repo-specific marker. The text above it is the shared template from `quadseven/infra-public`.
 
-Deploy: `lanes/mac/station.sh` runs every 60 seconds and fast-forwards the station's checkout to the head of main once that head's `unittest` passed, then runs `python3 -m bus station`. A merge is live about a minute after main's CI passes, and the next pass moves its ticket to `loom:shipped`. Local changes in that checkout stop the deploy, so never edit or pull it by hand. `LOOM_DEPLOY=0` turns the deploy off. `lane.yml` runs one lane on an ephemeral runner and takes a dispatch on main only.
+Deploy: nothing deploys while the factory is stopped. The station, its relays and the lanes stood at zero replicas and the scheduled jobs were suspended on 2026-12-26, so never infer from a merge that something is live, and do not wait for a lane or for a `loom:` label to move. When the station runs, `lanes/mac/station.sh` runs every 60 seconds and fast-forwards the station's checkout to the head of main once that head's `unittest` passed, then runs `python3 -m bus station`. A merge is live about a minute after main's CI passes, and the next pass moves its ticket to `loom:shipped`. Local changes in that checkout stop the deploy, so never edit or pull it by hand. `LOOM_DEPLOY=0` turns the deploy off. `lane.yml` runs one lane on an ephemeral runner and takes a dispatch on main only.
 
 ## Pitfalls
 
@@ -213,15 +213,9 @@ One line per trap that cost an agent a retry or a wrong turn: the trap, the symp
 
 ## How work moves here
 
-Several AI brains work this repo beside the operator: Claude Code, Muse, Dot and the Loom factory. Loom has a station that dispatches, a brain that briefs and merges, and lanes that build. No brain outranks another. Each acts under its own GitHub App, never a person's account, and signs posts `-- <name>`.
+The factory is stopped, so its state labels reserve nothing: a ticket that still carries `loom:queued`, `loom:briefed`, `loom:running` or `loom:pr` is ordinary work. `needs:human`, `wait:*` and any `claim:*` label still hold. Put `claim:<name>` on a ticket and its PR before you start, and leave the claims of others alone. `docs/BRAIN.md` says what the labels mean when the station runs.
 
-**Claims.** Put `claim:<name>` on a ticket before starting, and create the label if this repo lacks it. Check first and skip a ticket already held. One claim per ticket: the station keeps the earliest and removes the rest. A claim expires after 2 hours with no real activity, unless a comment holds it with `waiting: <what> until <time>`, or an open PR the claimer wrote and referenced holds it for up to 7 days. Leave operator claims alone. On a `loom:running` ticket, the station's lane claim uses the operator login from `LOOM_BRIEF_AUTHORS` and the lane works under that claim. A lane run has no network, so lanes skip the claim, Buzz and journal steps here. On stopping, push the work and say what is done, what is next, and the branch and head. Take over only an expired or plainly dead claim, after reading the holder's comments and open PRs.
-
-**Labels.** Loom sets one state label per ticket:
-
-`loom:triage` (not ready) -> `loom:queued` (no lane) -> `loom:briefed` + `lane:<name>` -> `loom:running` -> `loom:pr` -> `loom:merged` -> `loom:shipped` -> `loom:verified`, then closed.
-
-`loom:ticket` marks every ticket. `loom:failed` means the runner gave up; the reason is on the ticket. `wait:*` names why a ticket is held. `needs:human` is an ask for a person. `loom:factory` marks a fault in the factory itself.
+Two rules for a running station: On a `loom:running` ticket, the station's lane claim uses the operator login from `LOOM_BRIEF_AUTHORS` and the lane works under that claim. A lane run has no network, so lanes skip the claim, Buzz and journal steps here.
 
 **CI and required checks.** Required checks differ per repo, so read them live: `gh api repos/<owner>/<repo>/rules/branches/<default-branch>`. Every repo needs a PR and `Grug - Chief`; some add test jobs; some add `Grug - Elder`. Run each command in `.loom/validation.conf` before pushing, and read the failing workflow file before guessing at a red check.
 
@@ -229,7 +223,7 @@ Several AI brains work this repo beside the operator: Claude Code, Muse, Dot and
 - Leak scan: reads the diff and the PR title and body, and a scan that cannot run is red. It has 9 rules: tailnet hosts, tailnet IPs, private-range IPs, server names, node names, user paths, MAC addresses, the stray mention, and cross-repo refs. A ref of the form `name#N` or `owner/name#N` to any other repo fails, public or not, except a bare `name#N` for a repo in `allowed-repo-refs` in `check.leak-scan.yml`. Bare `#N` means this repo. A line with `leak-guard-allow` is exempt and visible in review; use it only for a real false positive.
 - Trust gate: none here. No pull request workflow runs on a self-hosted runner. `lane.yml`, the one self-hosted workflow, refuses any dispatcher outside `LOOM_LANE_DISPATCHERS`.
 - Other guards, where a repo calls them: workflow hygiene, size ratchet, CI config freshness, and close completeness, which reopens an issue closed with unticked boxes.
-- Agent Apps cannot push `.github/workflows` changes.
+- Not every agent App may push `.github/workflows` changes; read the push error before you hand the change off.
 
 **`grug`.** The bot is `grug-tribe[bot]`, driven by slash commands in a PR comment. Its handle takes no at-sign.
 
@@ -239,7 +233,7 @@ Several AI brains work this repo beside the operator: Claude Code, Muse, Dot and
 - A degraded or partial review says `Degraded review (<reason>): not a verdict`. It is not a pass, whether it concludes failure or neutral. Run `/grug improve` once the backend recovers.
 - `Grug - Guard` scans for security problems and is advisory unless the repo turns on blocking. Haunt, once called Sentinel, comments when a PR closes over an unresolved critical finding. It posts no check; answer its comment and re-verify.
 
-**Merge gate.** Rulesets enforce less than this, and this binds: CI green, `Grug - Elder` success on the head (neutral is not enough), `Grug - Chief` success or neutral, up to date with base where a ruleset requires it (behind and GitHub-mergeable passes otherwise), every bot thread answered, and a test that fails without the fix. `gh pr checks` does not show threads, so read `reviewThreads` by GraphQL and `pulls/<n>/reviews`. Anyone merges what they built. Loom merges docs, test and app code tiers alone and holds deploy, security and cross-repo tiers for the operator. A change to how brains merge, close or rewrite needs a fleet chat line and a 5 minute wait. Never use `--admin`.
+**Merge gate.** Rulesets enforce less than this, and this binds: CI green, `Grug - Elder` success on the head (neutral is not enough), `Grug - Chief` success or neutral, up to date with base where a ruleset requires it (behind and GitHub-mergeable passes otherwise), every bot thread answered, and a test that fails without the fix. `gh pr checks` does not show threads, so read `reviewThreads` by GraphQL and `pulls/<n>/reviews`. The gate wants an independent approval: nobody approves their own PR. A change to how brains merge, close or rewrite needs a fleet chat line and a 5 minute wait. Never use `--admin`.
 
 **Human line.** People do: permanent deletion of records, creating, rotating or entering credentials, access grants, new spending, accepting terms. People decide: another brain's role and the fleet goal text. A second brain must agree, in writing, to clear a lane demotion, lift another brain's hold, or reopen a sound close. Everything else needs nobody. Ask with `needs:human` and one exact question. A relayed yes is not a yes. Never print a credential.
 
