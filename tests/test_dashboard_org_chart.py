@@ -282,5 +282,218 @@ class TestPageHtml(unittest.TestCase):
         self.assertIn("Org Chart", html)
 
 
+SNAPSHOT_NOW = 1893499200.0  # 2030-01-01T12:00:00Z
+
+
+class _OrgHandler:
+    """Minimal HTTP handler stub for _dispatch_get tests."""
+
+    def __init__(self, path):
+        self.path = path
+        self.result = None
+
+    def send_page(self, body, code=200):
+        self.result = (code, body)
+
+
+class _NoExternalReadsGH:
+    """Fails the test if any GitHub API read is attempted during rendering."""
+
+    def __getattr__(self, name):
+        raise AssertionError("org chart must not call external reader %s" % name)
+
+
+def _recorded_snapshot():
+    """Recorded home-page snapshot fixture covering all six fixed reasons and
+    both stuck conditions."""
+    payload = _payload(
+        floor_context={
+            "operator": {"login": "op-lead"},
+            "mastermind": {"login": "mm-bot"},
+            "needs_you": 1,
+        },
+        lanes=[
+            {
+                "lane": "engine-paced",
+                "model": "model-p",
+                "state": "idle",
+                "reason": "paced by lane cadence",
+                "account": "acct-alpha",
+                "lead": {"login": "lead-platform"},
+                "last_seen": "2030-01-01T09:00:00Z",
+            },
+            {
+                "lane": "engine-spark",
+                "model": "model-s",
+                "state": "idle",
+                "lead": {"login": "lead-backlog"},
+                "last_seen": "2030-01-01T11:50:00Z",
+            },
+            {
+                "lane": "engine-op",
+                "model": "model-o",
+                "state": "idle",
+                "lead": {"login": "lead-security"},
+                "last_seen": "2030-01-01T11:55:00Z",
+            },
+            {
+                "lane": "engine-review",
+                "model": "model-r",
+                "state": "idle",
+            },
+            {
+                "lane": "engine-idle",
+                "model": "model-i",
+                "state": "idle",
+                "detail": "queue-backlog",
+            },
+            {
+                "lane": "engine-down",
+                "model": "model-d",
+                "state": "down",
+                "account": "acct-gamma",
+            },
+        ],
+        wait_rows=[
+            {"lane": "engine-op", "cause": "waiting on the operator", "ticket": "#420"},
+        ],
+        wait_cause_rows=[
+            {"lane": "engine-review", "cause": "waiting on review", "pr": "PR #430"},
+        ],
+        usage=[
+            {"lane": "engine-spark", "used_pct": 100, "ticket": "#410"},
+        ],
+    )
+    payload["_version"] = 7
+    workers = {
+        "rows": [
+            {
+                "name": "worker-active",
+                "kind": "worker",
+                "state": "running",
+                "started": SNAPSHOT_NOW - 300,
+                "last_state_change": SNAPSHOT_NOW - 60,
+                "last_action": "running checks",
+                "url": "https://example.com/runs/1",
+            },
+            {
+                "name": "worker-stalled",
+                "kind": "worker",
+                "state": "running",
+                "started": SNAPSHOT_NOW - 7200,
+                "last_state_change": SNAPSHOT_NOW - 5400,
+                "last_action": "waiting on check",
+                "url": "",
+            },
+        ],
+        "received_at": SNAPSHOT_NOW,
+    }
+    state = _make_state(workers=workers)
+    state.response.return_value = payload
+    state.context = None
+    state.repos = []
+    state.usage = None
+    state.open_issues = {}
+    state.gh = _NoExternalReadsGH()
+    state.backlog_bytes = b"{}"
+    state.answers = []
+    state._view_cache = None
+    return payload, state
+
+
+class TestRecordedSnapshotOrgChart(unittest.TestCase):
+    """End-to-end org chart tests built from a recorded snapshot."""
+
+    def test_get_org_renders_full_tree_from_snapshot_without_external_reads(self):
+        """GET /org renders operator, mastermind, leads, workers, and engines
+        from the snapshot in a single HTML page with no external reads."""
+        from dashboard.server import _dispatch_get
+
+        _, state = _recorded_snapshot()
+        handler = _OrgHandler("/org")
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch("dashboard.server.time.time", return_value=SNAPSHOT_NOW):
+            _dispatch_get(handler, state)
+        code, body = handler.result
+        self.assertEqual(code, 200)
+        # Single shell document, not double-wrapped by page_html + _send_dashboard_view.
+        self.assertEqual(body.count("<!doctype html>"), 1)
+        self.assertIn('class="org-view"', body)
+        # Source: floor_context.operator.login in _recorded_snapshot().
+        self.assertIn("op-lead", body)
+        # Source: floor_context.mastermind.login in _recorded_snapshot().
+        self.assertIn("mm-bot", body)
+        # Source: lanes[0..2].lead.login in _recorded_snapshot().
+        self.assertIn("lead-platform", body)
+        self.assertIn("lead-backlog", body)
+        self.assertIn("lead-security", body)
+        # Source: workers.rows[0..1].name and url in _recorded_snapshot().
+        self.assertIn("worker-active", body)
+        self.assertIn('href="https://example.com/runs/1"', body)
+        self.assertIn("worker-stalled", body)
+        # Source: lanes[0..5].lane in _recorded_snapshot().
+        for engine_name in ("engine-paced", "engine-spark", "engine-op",
+                            "engine-review", "engine-idle", "engine-down"):
+            self.assertIn(engine_name, body)
+
+    def test_recorded_snapshot_renders_every_fixed_reason_with_specific_target(self):
+        """Every reason in the fixed set appears with its named account, ticket, or PR."""
+        payload, state = _recorded_snapshot()
+        with mock.patch.dict(os.environ, {}, clear=True):
+            nodes = org_chart.build_nodes(payload, state, now=SNAPSHOT_NOW)
+            body = org_chart.body_html(payload, state, now=SNAPSHOT_NOW)
+
+        reasons = {n["reason"] for n in nodes if n.get("reason")}
+        for reason in reasons:
+            self.assertIn(reason, org_chart.REASONS)
+
+        # Source: lanes[0] (engine-paced: reason="paced by lane cadence", account="acct-alpha").
+        self.assertIn("paced: acct-alpha", body)
+        # Source: usage[0] (engine-spark: used_pct=100, ticket="#410").
+        self.assertIn("Spark budget full: #410", body)
+        # Source: wait_rows[0] (engine-op: cause="waiting on the operator", ticket="#420").
+        self.assertIn("waiting on the operator: #420", body)
+        # Source: wait_cause_rows[0] (engine-review: cause="waiting on review", pr="PR #430").
+        self.assertIn("waiting on review: PR #430", body)
+        # Source: lanes[4] (engine-idle: state="idle", detail="queue-backlog").
+        self.assertIn("nothing ready: queue-backlog", body)
+        # Source: lanes[5] (engine-down: state="down", account="acct-gamma").
+        self.assertIn("down: acct-gamma", body)
+
+    def test_recorded_snapshot_marks_stuck_worker_and_stuck_lead(self):
+        """A worker past stall time and a lead past pass cadence are marked stuck."""
+        payload, state = _recorded_snapshot()
+        with mock.patch.dict(os.environ, {}, clear=True):
+            nodes = org_chart.build_nodes(payload, state, now=SNAPSHOT_NOW)
+            body = org_chart.body_html(payload, state, now=SNAPSHOT_NOW)
+
+        # Source: workers.rows[1] (worker-stalled: last_state_change 5400s before SNAPSHOT_NOW > 3600s).
+        stalled_worker = next(n for n in nodes if n.get("name") == "worker-stalled")
+        self.assertTrue(stalled_worker.get("stuck"))
+        # Source: workers.rows[0] (worker-active: last_state_change 60s before SNAPSHOT_NOW <= 3600s).
+        active_worker = next(n for n in nodes if n.get("name") == "worker-active")
+        self.assertFalse(active_worker.get("stuck"))
+        # Source: lanes[0].lead (lead-platform: last_seen 2030-01-01T09:00:00Z, 3h before SNAPSHOT_NOW > 1h).
+        stalled_lead = next(n for n in nodes if n.get("kind") == "lead" and n.get("login") == "lead-platform")
+        self.assertTrue(stalled_lead.get("stuck"))
+        # Source: lanes[1].lead (lead-backlog: last_seen 2030-01-01T11:50:00Z, 10m before SNAPSHOT_NOW <= 1h).
+        fresh_lead = next(n for n in nodes if n.get("kind") == "lead" and n.get("login") == "lead-backlog")
+        self.assertFalse(fresh_lead.get("stuck"))
+        self.assertEqual(body.count('<span class="org-stuck">stuck</span>'), 2)
+
+    def test_home_page_links_to_org_chart(self):
+        """The home page (GET /) links to /org."""
+        from dashboard.server import _dispatch_get
+
+        _, state = _recorded_snapshot()
+        handler = _OrgHandler("/")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            _dispatch_get(handler, state)
+        code, body = handler.result
+        self.assertEqual(code, 200)
+        # Source: dashboard/server.py _floor() Org chart card link.
+        self.assertIn('href="/org"', body)
+
+
 if __name__ == "__main__":
     unittest.main()
