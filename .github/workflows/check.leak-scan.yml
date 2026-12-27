@@ -1,4 +1,5 @@
 name: check.leak-scan
+run-name: leak-scan
 
 # Thin caller for the shared public-repo leak scan. This repo is public:
 # every pull request's diff AND its title and body are scanned for private
@@ -27,7 +28,7 @@ on:
 
 jobs:
   leak-scan:
-    uses: quadseven/infra-public/.github/workflows/_reusable.leak-scan.yml@aff7db398cbfba6dd8c48916dc28679eb7d36492
+    uses: quadseven/infra-public/.github/workflows/_reusable.leak-scan.yml@2c9a73b6d5e4af8f4c0fb9e0e9b8bbebc257daaf
     permissions:
       contents: read
     with:
