@@ -431,7 +431,7 @@ LADDER: Tuple[Tuple[Tuple[str, ...], str], ...] = (
 # repos. A ticket a lane fails still climbs the model ladder, so nothing waits
 # on a cheap lane.
 SPARKS = ("spark",) + tuple("spark-%d" % n for n in range(2, 9))
-# One slot per free provider in the spark-gateway's pool (infra#5617): spark-
+# One slot per free provider in the spark-gateway's pool: spark-
 # type slots whose endpoint is the gateway's route pinned to that provider,
 # never a Spark. Operator 2026-10-19: make every free provider a lane, spend
 # its allowance and wait out each reset. free-ollama Ollama Cloud and free-gemma

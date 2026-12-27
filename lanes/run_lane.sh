@@ -88,7 +88,7 @@ LANE="$SLOT"
 [[ "$SLOT" =~ -[0-9]+$ ]] && LANE="${SLOT%-*}"
 # A free provider slot (free-ollama, free-kilo, ...) is lane free: one
 # OpenAI-compatible route per provider in the spark-gateway's free pool
-# (infra#5617). Not a Spark: it shares the spark lane's endpoint handling.
+# in all. Not a Spark: it shares the spark lane's endpoint handling.
 [[ "$SLOT" =~ ^free-[a-z]+$ ]] && LANE=free
 LOOM_HOME="${LOOM_HOME:-$HOME/loom}"
 export LOOM_HOME

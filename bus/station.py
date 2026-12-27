@@ -2413,7 +2413,7 @@ def needs_public_repo(lane: str, model: str) -> bool:
     """Free lanes, and lanes whose provider trains on prompts, take public
     repos only. A slot named in factory.PUBLIC_ONLY counts before it is mapped
     to its provider: free-nvidia, free-kilo and free-groq are free provider
-    slots that may train (infra#5617), while free-ollama and free-gemma may
+    slots that may train, while free-ollama and free-gemma may
     take private repos."""
     if lane in factory.PUBLIC_ONLY or lane in public_only_slots():
         return True
