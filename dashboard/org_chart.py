@@ -15,9 +15,6 @@ import os
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from bus import brain
-from . import views
-
 # Fixed set of reasons an idle or blocked node can carry.
 REASONS = ("paced", "Spark budget full", "waiting on the operator",
            "waiting on review", "nothing ready", "down")
@@ -115,8 +112,16 @@ def _extract_leads(lanes: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
         lead_login = _login(lead)
         if lead_login and lead_login not in seen:
             seen.add(lead_login)
-            leads.append({"login": lead_login, "kind": "lead", "lane": item.get("lane", ""),
-                          "source": "lanes"})
+            entry: Dict[str, Any] = {
+                "login": lead_login,
+                "kind": "lead",
+                "lane": item.get("lane", ""),
+                "source": "lanes",
+            }
+            for key in ("last_seen", "cadence_seconds"):
+                if item.get(key) is not None:
+                    entry[key] = item[key]
+            leads.append(entry)
     return leads
 
 
@@ -130,7 +135,7 @@ def _extract_workers(state: Any) -> List[Dict[str, Any]]:
     for row in rows:
         if not isinstance(row, dict):
             continue
-        workers.append({
+        entry: Dict[str, Any] = {
             "name": row.get("name", ""),
             "kind": row.get("kind", "worker"),
             "state": row.get("state", ""),
@@ -138,7 +143,12 @@ def _extract_workers(state: Any) -> List[Dict[str, Any]]:
             "last_action": row.get("last_action", ""),
             "url": row.get("url", ""),
             "source": "workers feed",
-        })
+        }
+        for key in ("last_state_change", "stall_seconds", "reason", "detail",
+                    "account", "ticket", "pr"):
+            if row.get(key) is not None:
+                entry[key] = row[key]
+        workers.append(entry)
     return workers
 
 
@@ -154,17 +164,29 @@ def _extract_engines(lanes: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
             "model": item.get("model", ""),
             "state": item.get("state", ""),
             "reason": item.get("reason", ""),
+            "detail": item.get("detail", ""),
+            "account": item.get("account", ""),
             "ticket": item.get("ticket"),
+            "pr": item.get("pr", ""),
             "source": "lanes",
         })
     return engines
 
 
+def _detail_from(row: Dict[str, Any]) -> str:
+    """The specific account, ticket, PR, or detail string carried by a row."""
+    for key in ("detail", "account", "ticket", "pr"):
+        value = row.get(key)
+        if value:
+            return str(value)
+    return ""
+
+
 def _node_reason(node: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
-    """The node's own reason, if it names one that is not a neutral state."""
+    """The node's own reason mapped into REASONS, if not a neutral state."""
     reason = node.get("reason")
     if reason and reason not in ("available", "no reason", ""):
-        return (reason, node.get("detail", ""))
+        return (_map_reason(str(reason)), _detail_from(node))
     return (None, None)
 
 
@@ -176,7 +198,7 @@ def _reason_from_wait_rows(name: str,
             continue
         if row.get("lane") == name or row.get("login") == name or row.get("name") == name:
             cause = row.get("cause") or row.get("reason") or "waiting"
-            return (_map_reason(cause), str(row.get("ticket") or row.get("pr") or ""))
+            return (_map_reason(cause), _detail_from(row))
     return (None, None)
 
 
@@ -187,8 +209,7 @@ def _reason_from_wait_cause_rows(name: str,
         if not isinstance(row, dict):
             continue
         if row.get("lane") == name or row.get("login") == name or row.get("name") == name:
-            return (_map_reason(row.get("cause") or "waiting"),
-                    str(row.get("ticket") or row.get("pr") or ""))
+            return (_map_reason(row.get("cause") or "waiting"), _detail_from(row))
     return (None, None)
 
 
@@ -201,7 +222,15 @@ def _reason_from_usage(name: str,
         if row.get("lane") == name or row.get("provider") == name:
             used = row.get("used_pct")
             if used is not None and float(used) >= 100:
-                return ("Spark budget full", str(row.get("ticket") or ""))
+                return ("Spark budget full", _detail_from(row))
+    return (None, None)
+
+
+def _reason_from_state(node: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    """Fallback reason for an idle, paced, blocked, or down node."""
+    state = str(node.get("state") or "").strip().lower()
+    if state in ("idle", "down", "failed", "paced", "blocked"):
+        return (_map_reason(state), _detail_from(node))
     return (None, None)
 
 
@@ -224,7 +253,11 @@ def _classify_reason(node: Dict[str, Any],
     if reason:
         return (reason, detail)
 
-    return _reason_from_usage(name, usage_rows)
+    reason, detail = _reason_from_usage(name, usage_rows)
+    if reason:
+        return (reason, detail)
+
+    return _reason_from_state(node)
 
 
 def _map_reason(cause: str) -> str:
@@ -243,25 +276,35 @@ def _map_reason(cause: str) -> str:
     return "down"
 
 
+def _worker_stuck(node: Dict[str, Any], now: float, stall_seconds: int) -> bool:
+    """True when a worker has gone past its stall time without a state change."""
+    stall = node.get("stall_seconds") or stall_seconds
+    changed = _stamp(node.get("last_state_change"))
+    if changed is not None:
+        return now - changed.timestamp() > stall
+    started = node.get("started")
+    if started and isinstance(started, (int, float)):
+        return now - started > stall and not node.get("last_action", "")
+    return False
+
+
+def _lead_stuck(node: Dict[str, Any], now: float, cadence_seconds: int) -> bool:
+    """True when a lead's last seen time is past its pass cadence."""
+    cadence = node.get("cadence_seconds") or cadence_seconds
+    then = _stamp(node.get("last_seen"))
+    return bool(then is not None and now - then.timestamp() > cadence)
+
+
 def _is_stuck(node: Dict[str, Any], now: float,
               stall_seconds: int = 3600,
               cadence_seconds: int = 3600) -> bool:
     """True when a worker has no state change past its stall time, or a lead
     is past its pass cadence."""
     kind = node.get("kind", "")
-    started = node.get("started")
-    last_action = node.get("last_action", "")
-
     if kind == "worker":
-        if started and isinstance(started, (int, float)):
-            if now - started > stall_seconds and not last_action:
-                return True
-    elif kind == "lead":
-        last_seen = node.get("last_seen")
-        if last_seen is not None:
-            then = _stamp(last_seen)
-            if then and now - then.timestamp() > cadence_seconds:
-                return True
+        return _worker_stuck(node, now, stall_seconds)
+    if kind == "lead":
+        return _lead_stuck(node, now, cadence_seconds)
     return False
 
 
@@ -341,7 +384,8 @@ def _mark_stuck_nodes(nodes: List[Dict[str, Any]], now: float) -> None:
 
 
 def build_nodes(payload: Dict[str, Any], state: Any,
-                env: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
+                env: Optional[Dict[str, str]] = None,
+                now: Optional[float] = None) -> List[Dict[str, Any]]:
     """Build the org chart's node list from the snapshot payload."""
     env = env or os.environ
     floor_context = payload.get("floor_context", {}) or {}
@@ -359,8 +403,8 @@ def build_nodes(payload: Dict[str, Any], state: Any,
     _add_worker_nodes(nodes, state, wait_rows, wait_cause_rows, usage_rows)
     _add_engine_nodes(nodes, lanes, wait_rows, wait_cause_rows, usage_rows)
 
-    now = datetime.now(timezone.utc).timestamp()
-    _mark_stuck_nodes(nodes, now)
+    current = datetime.now(timezone.utc).timestamp() if now is None else now
+    _mark_stuck_nodes(nodes, current)
 
     return nodes
 
@@ -393,7 +437,7 @@ def _node_html(node: Dict[str, Any], now: float) -> str:
 
     url = node.get("url")
     if url:
-        parts.append('<a href="%s" class="org-link">open</a>' % esc(url, quote=True))
+        parts.append('<a href="%s" class="org-link">open</a>' % esc(url))
 
     started = node.get("started")
     if started and isinstance(started, (int, float)):
@@ -403,12 +447,13 @@ def _node_html(node: Dict[str, Any], now: float) -> str:
     return "".join(parts)
 
 
-def page_html(payload: Dict[str, Any], state: Any, now: float,
+def body_html(payload: Dict[str, Any], state: Any,
+              now: Optional[float] = None,
               env: Optional[Dict[str, str]] = None) -> str:
-    """The whole Org Chart page."""
-    from .shell import page
+    """The Org Chart view fragment rendered inside the dashboard shell."""
     env = env or os.environ
-    nodes = build_nodes(payload, state, env)
+    current = datetime.now(timezone.utc).timestamp() if now is None else now
+    nodes = build_nodes(payload, state, env, now=current)
     esc = html.escape
 
     by_kind: Dict[str, List[Dict[str, Any]]] = {}
@@ -420,7 +465,7 @@ def page_html(payload: Dict[str, Any], state: Any, now: float,
         items = by_kind.get(kind, [])
         if not items:
             continue
-        rows = "".join(_node_html(node, now) for node in items)
+        rows = "".join(_node_html(node, current) for node in items)
         sections.append(
             '<section class="org-section"><h2 class="org-label">%s</h2><div class="org-grid">%s</div></section>'
             % (esc(kind.title()), rows))
@@ -428,5 +473,13 @@ def page_html(payload: Dict[str, Any], state: Any, now: float,
     if not sections:
         sections.append('<p class="empty-state">No org data available yet.</p>')
 
-    return page("Org Chart", "org", '<section class="org-view">%s</section>' % "".join(sections),
+    return '<section class="org-view">%s</section>' % "".join(sections)
+
+
+def page_html(payload: Dict[str, Any], state: Any,
+              now: Optional[float] = None,
+              env: Optional[Dict[str, str]] = None) -> str:
+    """The whole Org Chart page wrapped in the dashboard shell."""
+    from .shell import page
+    return page("Org Chart", "org", body_html(payload, state, now=now, env=env),
                 status="stale" if payload.get("stale") else "live")
