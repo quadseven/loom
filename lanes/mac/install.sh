@@ -63,7 +63,7 @@ LOOM_SPARK_2_URL="${LOOM_SPARK_2_URL:-}"
 LOOM_SPARK_3_URL="${LOOM_SPARK_3_URL:-}"
 LOOM_SPARK_4_URL="${LOOM_SPARK_4_URL:-}"
 # The free lane: one slot per provider in the spark-gateway's free pool
-# in all, not Sparks. Each URL is that provider's pinned free route
+# rather than Sparks. Each URL is that provider's pinned free route
 # (/free/<provider>/v1 for free-ollama and free-gemma, /free-public/<provider>/v1
 # for the rest); each model names its provider for the dashboard. The free
 # models serve about 128K, so the lane's window is smaller than a Spark's.
