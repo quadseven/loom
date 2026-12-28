@@ -81,7 +81,7 @@ SLOTS = ["anthropic-2", "anthropic-3", "anthropic-4", "anthropic-5", "anthropic-
          # several engine slots each and the spark-gateway sends a request to
          # a box with a free one, so eight slots keep both Sparks full.
          "spark-5", "spark-6", "spark-7", "spark-8",
-         # One slot per free provider in the spark-gateway's pool (infra#5617),
+         # One slot per free provider in the spark-gateway's pool,
          # each a spark-type slot at the gateway's pinned free route, waiting
          # out its own provider's reset. Not Sparks. free-ollama Ollama Cloud and
          # free-gemma Gemma (both allowed private code, /free/<provider>/v1);
