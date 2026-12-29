@@ -102,13 +102,14 @@ jobs:
           path: loom
           persist-credentials: false
 
-      # The leak scanner the lane runs before every push to a public repo,
-      # at the commit check.workflow-hygiene.yml pins.
+      # The leak scanner the lane runs before every push to a public repo.
+      # Its pin is its own. The hygiene workflow pins the linter, which
+      # this bump does not move.
       - name: Check out the leak scanner
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: quadseven/infra-public
-          ref: 8b7e75477d319c5fe4fd8f77daa2f666614f50e0
+          ref: cf5a448c3e0eeb9dff01cf16ecd300d09b9c0507
           path: infra-public
           persist-credentials: false
 
