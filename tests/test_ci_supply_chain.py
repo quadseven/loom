@@ -82,5 +82,16 @@ class HygieneLinter(unittest.TestCase):
         self.assertIn("- '.github/**'", text)
 
 
+# The lane checkout of the public leak scanner. The old pin's scanner blob
+# differs; main and the drift report's target share one scanner blob.
+LANE_SCANNER_PIN = "cf5a448c3e0eeb9dff01cf16ecd300d09b9c0507"
+
+
+class LaneScannerPin(unittest.TestCase):
+    def test_the_lane_checks_out_the_current_leak_scanner(self):
+        text = (WORKFLOWS / "lane.yml").read_text()
+        self.assertIn("ref: %s\n" % LANE_SCANNER_PIN, text)
+
+
 if __name__ == "__main__":
     unittest.main()
